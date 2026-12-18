@@ -45,6 +45,13 @@ from .agents.prompts import observer_prompt, paper_observer_prompt
 from .observer.agent import ObserverAgent
 from .pi_model_proxy import ArtifactBudget, PiModelProxy
 from .pi_observer_bridge import PiObserverBridge
+from .pi_security import (
+    install_zombie_reaper,
+    make_pi_ipc_socket_path,
+    read_stdin_secrets_envelope,
+    register_managed_child_pid,
+    unregister_managed_child_pid,
+)
 
 PiObserverError = _pi.PiRunnerError
 
@@ -223,7 +230,12 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
     pi_cli = _pi._resolve_pi_cli(document.get("pi_cli"))
     context_window = document.get("pi_context_window")
     if context_window is None:
-        context_window = os.environ.get(_pi.ENV_PI_CONTEXT_WINDOW)
+        raw_window = os.environ.get(_pi.ENV_PI_CONTEXT_WINDOW)
+        if raw_window is not None and raw_window != "":
+            try:
+                context_window = int(raw_window)
+            except ValueError:
+                raise PiObserverError("HARNESS_PI_CONTEXT_WINDOW must be an integer") from None
     if context_window is None:
         context_window = _pi.DEFAULT_PI_CONTEXT_WINDOW
     if (isinstance(context_window, bool)
@@ -345,7 +357,7 @@ def _observer_command(spec: PiObserverSpec, *, prompt_path: Path, session_dir: P
 
 
 def _child_environment(*, home: Path, bin_dir: Path, tmp_dir: Path,
-                       bridge_url: str,
+                       bridge_url: str = "",
                        preload_guard: Path | None = None) -> dict[str, str]:
     parent = os.environ
     environment: dict[str, str] = {}
@@ -363,7 +375,7 @@ def _child_environment(*, home: Path, bin_dir: Path, tmp_dir: Path,
     environment["TMPDIR"] = str(tmp_dir)
     no_proxy = parent.get("NO_PROXY") or parent.get("no_proxy") or ""
     entries = [item.strip() for item in no_proxy.split(",") if item.strip()]
-    for host in ("127.0.0.1", "localhost", "::1"):
+    for host in ("127.0.0.1", "localhost", "::1", "mcproxy.invalid", "mcbridge.invalid"):
         if host not in entries:
             entries.append(host)
     environment["NO_PROXY"] = ",".join(entries)
@@ -375,7 +387,6 @@ def _child_environment(*, home: Path, bin_dir: Path, tmp_dir: Path,
             parts.append(existing_preload)
         environment["LD_PRELOAD"] = ":".join(parts)
     environment.update({
-        "HARNESS_PI_BRIDGE_URL": bridge_url,
         "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
         "PI_OFFLINE": "1",
         "PI_SKIP_VERSION_CHECK": "1",
@@ -410,6 +421,7 @@ class PreparedPiObserver:
     tools_sha256: str
     command: list[str]
     child_env: dict[str, str]
+    bootstrap_payload: dict[str, Any]
     session_resume: bool
     session_rotated: bool
     ready_params: dict[str, Any]
@@ -485,32 +497,29 @@ def prepare_observer(environment: _pi.PiEnvironment,
         state_path=spec.state_root / "pi-artifact-budget.json",
         rpc_client=client, agent_id=spec.agent_id)
     pi_cli_api_key = secrets.token_urlsafe(32)
+    proxy_socket = make_pi_ipc_socket_path("obs-proxy", fallback_dir=paths.tmp_dir)
+    bridge_socket = make_pi_ipc_socket_path("obs-bridge", fallback_dir=paths.tmp_dir)
 
-    def _on_first_authenticated_request() -> None:
-        _pi._scrub_pi_cli_auth_files(paths.agent_dir)
-        _pi._append_runner_event(client, spec.agent_id, "pi_cli_auth_redacted", {
-            "runtime": "pi-observer", "reason": "local_proxy_key_retired",
-            "models_json_removed": True,
-        })
-
-    proxy = PiModelProxy(spec.pi_model, client, agent_id=spec.agent_id,
-                         role="observer", purpose="observer_review",
-                         artifact_budget=artifact_budget,
-                         client_api_key=pi_cli_api_key,
-                         on_client_authenticated=_on_first_authenticated_request)
+    proxy = PiModelProxy(
+        spec.pi_model, client, agent_id=spec.agent_id,
+        role="observer", purpose="observer_review",
+        socket_path=proxy_socket,
+        artifact_budget=artifact_budget,
+        client_api_key=pi_cli_api_key,
+        forwarder_token=environment.model_forwarder_token,
+        upstream_api_key=environment.upstream_api_key,
+    )
     bridge: PiObserverBridge | None = None
     try:
         proxy_base_url = proxy.start()
         bridge = PiObserverBridge(client, agent_id=spec.agent_id,
-                                  expected_agent_id=environment.agent_id)
-        bridge_url = bridge.start()
+                                  expected_agent_id=environment.agent_id,
+                                  socket_path=bridge_socket)
+        bridge.start()
         extension_path = _extension_path(spec)
         system_prompt = _system_prompt(spec)
+        # Defensively remove any stale auth/models files from older runs.
         _pi._scrub_pi_cli_auth_files(paths.agent_dir)
-        _pi._write_private(paths.models_path,
-                           json.dumps(_pi._models_document(spec, proxy_base_url,
-                                                           pi_cli_api_key),
-                                      ensure_ascii=False, indent=2) + "\n")
         _pi._write_private(paths.system_prompt_path, system_prompt)
         prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
         tools_sha256 = hashlib.sha256(
@@ -524,8 +533,14 @@ def prepare_observer(environment: _pi.PiEnvironment,
                                     extension_path=extension_path)
         child_env = _child_environment(home=paths.home, bin_dir=paths.bin_dir,
                                        tmp_dir=paths.tmp_dir,
-                                       bridge_url=bridge_url,
                                        preload_guard=_pi._prctl_guard_path(spec))
+        bootstrap_payload = {
+            "proxy_socket": proxy.socket_path,
+            "proxy_token": pi_cli_api_key,
+            "bridge_socket": bridge.socket_path,
+            "bridge_token": bridge.token,
+            "model": _pi._pi_model_descriptor(spec, proxy_base_url),
+        }
     except BaseException:
         if bridge is not None:
             bridge.stop()
@@ -547,6 +562,7 @@ def prepare_observer(environment: _pi.PiEnvironment,
         bridge=bridge, artifact_budget=artifact_budget, paths=paths,
         system_prompt=system_prompt, prompt_sha256=prompt_sha256,
         tools_sha256=tools_sha256, command=command, child_env=child_env,
+        bootstrap_payload=bootstrap_payload,
         session_resume=session_resume, session_rotated=session_retention.rotated,
         ready_params=ready_params)
 
@@ -737,23 +753,36 @@ async def _heartbeat_loop(client: Any, state: dict[str, Any],
 def _exit_result(prepared: PreparedPiObserver,
                  process: asyncio.subprocess.Process,
                  state: dict[str, Any], *, reason: str) -> dict[str, Any]:
-    status = "stopped" if state.get("stop_requested") else None
+    status = "infra_failed" if state.get("session_limit") else None
+    reason = "pi_session_size_limit" if state.get("session_limit") else reason
+    if status is None:
+        status = "stopped" if state.get("stop_requested") else None
     if status is None and prepared.proxy.denials > 0:
         status = "budget_exhausted"
     if status is None and prepared.proxy.upstream_errors > 0:
         status = "model_failed"
     if status is None:
         status = "infra_failed"
-    return {"agent_id": prepared.spec.agent_id, "status": status,
-            "turns": _turns(state), "reviews": _reviews(state),
-            "reports": _reports(state), "reason": reason,
-            "pi_returncode": process.returncode,
-            "budget_denials": prepared.proxy.denials,
-            "upstream_errors": prepared.proxy.upstream_errors}
+    result = {"agent_id": prepared.spec.agent_id, "status": status,
+              "turns": _turns(state), "reviews": _reviews(state),
+              "reports": _reports(state), "reason": reason,
+              "pi_returncode": process.returncode,
+              "budget_denials": prepared.proxy.denials,
+              "upstream_errors": prepared.proxy.upstream_errors}
+    if state.get("session_limit"):
+        result.update(session_bytes=state.get("session_bytes"),
+                      session_limit_bytes=prepared.spec.pi_session_max_bytes)
+    return result
 
 
 def _stop_result(prepared: PreparedPiObserver, state: dict[str, Any],
                  reason: str) -> dict[str, Any]:
+    if state.get("session_limit"):
+        return {"agent_id": prepared.spec.agent_id, "status": "infra_failed",
+                "turns": _turns(state), "reviews": _reviews(state),
+                "reports": _reports(state), "reason": "pi_session_size_limit",
+                "session_bytes": state.get("session_bytes"),
+                "session_limit_bytes": prepared.spec.pi_session_max_bytes}
     return {"agent_id": prepared.spec.agent_id, "status": "stopped",
             "turns": _turns(state), "reviews": _reviews(state),
             "reports": _reports(state), "reason": reason}
@@ -785,12 +814,13 @@ async def _abort_and_wait(prepared: PreparedPiObserver,
             break
     await _pi._close_stdin(process)
     await _pi._terminate_process(process, PI_OBSERVER_TERMINATE_GRACE_SECONDS)
+    result = _stop_result(prepared, state, reason)
     prepared.append_event("agent_stopped", {
-        "runtime": "pi-observer", "status": "stopped",
+        "runtime": "pi-observer", "status": result["status"],
         "turns": _turns(state), "reviews": _reviews(state),
-        "reports": _reports(state), "reason": reason,
+        "reports": _reports(state), "reason": result["reason"],
     })
-    return _stop_result(prepared, state, reason)
+    return result
 
 
 async def _finish_terminated(prepared: PreparedPiObserver,
@@ -834,7 +864,8 @@ async def _session_loop(prepared: PreparedPiObserver,
     while True:
         if stop_event.is_set():
             state["stop_requested"] = True
-            reason = "budget_stop" if state.get("budget_stopped") else "signal"
+            reason = ("pi_session_size_limit" if state.get("session_limit")
+                      else "budget_stop" if state.get("budget_stopped") else "signal")
             return await _abort_and_wait(prepared, process, queue, state, reason)
         get_task = asyncio.create_task(queue.get())
         try:
@@ -848,7 +879,8 @@ async def _session_loop(prepared: PreparedPiObserver,
             get_task.cancel()
             await asyncio.gather(get_task, return_exceptions=True)
             state["stop_requested"] = True
-            reason = "budget_stop" if state.get("budget_stopped") else "signal"
+            reason = ("pi_session_size_limit" if state.get("session_limit")
+                      else "budget_stop" if state.get("budget_stopped") else "signal")
             return await _abort_and_wait(prepared, process, queue, state, reason)
         record = get_task.result()
         if record is None:
@@ -928,7 +960,8 @@ async def _session_loop(prepared: PreparedPiObserver,
         trigger = await _wait_for_review_trigger(prepared, process, stop_event, state)
         if trigger == "stop":
             state["stop_requested"] = True
-            reason = "budget_stop" if state.get("budget_stopped") else "signal"
+            reason = ("pi_session_size_limit" if state.get("session_limit")
+                      else "budget_stop" if state.get("budget_stopped") else "signal")
             return await _abort_and_wait(prepared, process, queue, state, reason)
         if trigger == "exit":
             try:
@@ -953,60 +986,60 @@ async def _session_loop(prepared: PreparedPiObserver,
 async def _run_prepared(prepared: PreparedPiObserver,
                         early_stop: threading.Event,
                         real_stdout: Any) -> int:
+    state: dict[str, Any] = {"status": "running", "rounds": 0,
+                             "reviews": 0, "reports": 0, "event_cursor": 0}
     stop_event = asyncio.Event()
-    _pi._install_stop_signal_handlers(stop_event)
+    _pi._install_stop_signal_handlers(stop_event, state)
+    remove_zombie_reaper = install_zombie_reaper()
     if early_stop.is_set():
+        remove_zombie_reaper()
         return 0
     try:
         await prepared.client.call("runner.ready", prepared.ready_params,
                                    timeout_s=PI_OBSERVER_READY_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
+        remove_zombie_reaper()
         raise
     except Exception as exc:
+        remove_zombie_reaper()
         if stop_event.is_set() or early_stop.is_set():
             return 0
         raise PiObserverError(
             f"runner.ready failed: {type(exc).__name__}") from None
-    if stop_event.is_set():
+    if stop_event.is_set() or state.get("signal_stopped"):
         await _pi._deliver_finished(
             prepared.client,
-            _stop_result(prepared, {"rounds": 0}, "signal"), real_stdout)
+            _stop_result(prepared, {"rounds": 0}, "signal"), real_stdout,
+            runner_token=prepared.environment.token)
+        remove_zombie_reaper()
         return 0
 
-    state: dict[str, Any] = {"status": "running", "rounds": 0,
-                             "reviews": 0, "reports": 0, "event_cursor": 0}
     log_handle = open(prepared.paths.log_path, "ab")
     process: asyncio.subprocess.Process | None = None
-    peer_registry: Any = None
     heartbeat_task: asyncio.Task | None = None
     budget_task: asyncio.Task | None = None
     stop_wait: asyncio.Task | None = None
     pump_task: asyncio.Task | None = None
     try:
-        bridge_fd = _pi._create_bridge_token_fd(prepared.bridge.token)
-        peer_read_fd, peer_write_fd = os.pipe()
-        peer_registry = _pi.LoopbackPeerRegistry(peer_read_fd)
+        bootstrap_fd = _pi._create_bootstrap_fd(prepared.bootstrap_payload)
         spawn_env = dict(prepared.child_env)
-        spawn_env[_pi.ENV_PI_BRIDGE_TOKEN_FD] = str(bridge_fd)
-        spawn_env[_pi.PEER_REPORT_FD_ENV] = str(peer_write_fd)
-        prepared.proxy.set_peer_registry(peer_registry)
-        prepared.bridge.set_peer_registry(peer_registry)
+        spawn_env[_pi.ENV_PI_BOOTSTRAP_FD] = str(bootstrap_fd)
         try:
             process = await asyncio.create_subprocess_exec(
                 *prepared.command, cwd=str(prepared.spec.workspace_root),
                 env=spawn_env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=log_handle,
                 limit=PI_OBSERVER_STREAM_LIMIT, start_new_session=True,
-                pass_fds=(bridge_fd, peer_write_fd))
+                pass_fds=(bootstrap_fd,))
         except OSError as exc:
             raise PiObserverError(
                 f"Could not start the Pi CLI: {exc.strerror or type(exc).__name__}") from None
         finally:
-            for descriptor in (bridge_fd, peer_write_fd):
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+            try:
+                os.close(bootstrap_fd)
+            except OSError:
+                pass
+        register_managed_child_pid(process.pid)
         state["pi_pid"] = process.pid
         prepared.proxy.set_allowed_peer_pid(process.pid)
         prepared.bridge.set_allowed_peer_pid(process.pid)
@@ -1038,7 +1071,8 @@ async def _run_prepared(prepared: PreparedPiObserver,
                 "turns": _turns(state), "reviews": _reviews(state),
                 "reports": _reports(state)})
         state["status"] = return_value.get("status", "infra_failed")
-        await _pi._deliver_finished(prepared.client, return_value, real_stdout)
+        await _pi._deliver_finished(prepared.client, return_value, real_stdout,
+                                    runner_token=prepared.environment.token)
         return 0
     finally:
         for task in (pump_task, heartbeat_task, budget_task, stop_wait):
@@ -1053,12 +1087,9 @@ async def _run_prepared(prepared: PreparedPiObserver,
                 await _pi._terminate_process(process, grace=2.0)
             except Exception:
                 pass
+            unregister_managed_child_pid(process.pid)
         prepared.proxy.set_allowed_peer_pid(None)
-        prepared.proxy.set_peer_registry(None)
         prepared.bridge.set_allowed_peer_pid(None)
-        prepared.bridge.set_peer_registry(None)
-        if peer_registry is not None:
-            peer_registry.close()
         try:
             _pi.apply_session_retention(
                 prepared.paths.session_dir, max_bytes=prepared.spec.pi_session_max_bytes,
@@ -1073,6 +1104,7 @@ async def _run_prepared(prepared: PreparedPiObserver,
             _pi._scrub_pi_cli_auth_files(prepared.paths.agent_dir)
         except Exception:
             pass
+        remove_zombie_reaper()
         try:
             log_handle.close()
         except OSError:
@@ -1098,7 +1130,9 @@ def main(argv: list[str] | None = None) -> int:
     with _pi._EarlySignalGuard() as guard:
         prepared: PreparedPiObserver | None = None
         try:
-            environment = _pi.PiEnvironment.from_environment(os.environ)
+            secrets_envelope = read_stdin_secrets_envelope(os.environ)
+            environment = _pi.PiEnvironment.from_environment(
+                os.environ, secrets_envelope=secrets_envelope)
             spec = load_spec(environment)
             prepared = prepare_observer(environment, spec)
         except Exception as exc:

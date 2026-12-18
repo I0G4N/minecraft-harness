@@ -12,14 +12,32 @@ tokens, and turns every failure into a generic JSON error without leaking
 harness internals.
 """
 from __future__ import annotations
-from .pi_security import loopback_peer_pid
 
 import hmac
 import json
+import os
+import re
 import secrets
+import socket
+import socketserver
+import stat
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+
+from .pi_security import PeerCredGate, is_abstract_unix_socket
+
+_UMASK_LOCK = threading.Lock()
+_UNSAFE_ERROR_TEXT = re.compile(
+    r"(?:^|[\s'\"(])/(?:[^\s'\")]+)"
+    r"|(?:^|[\s'\"(])[A-Za-z]:\\"
+    r"|[A-Za-z0-9_.-]*(?:artifacts?|ledger|state|memory)[/\\][^\s]*"
+    r"|(?i:\b(?:api[_-]?key|bearer|token|secret|password|sk-[A-Za-z0-9])\b)"
+    r"|(?i:\bharness_[a-z_]+\b)"
+    r"|(?i:\b(?:runnercontrol|traceback|sqlite|proc/))"
+)
 
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_MEMORY_CONTENT_CHARS = 1_000_000
@@ -50,24 +68,51 @@ class ToolBridgeError(ValueError):
     """A model-visible validation or tool error."""
 
 
+class _BridgeTCPHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+class _BridgeUnixHTTPServer(_BridgeTCPHTTPServer):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "mcbridge.invalid"
+        self.server_port = 0
+
+
 class PiToolBridge:
-    """One authenticated loopback HTTP server per Pi runner process."""
+    """One authenticated AF_UNIX (or optional loopback TCP) server per Pi runner."""
 
     def __init__(self, rpc_client: Any, *, agent_id: str, host: str = "127.0.0.1",
+                 socket_path: str | os.PathLike[str] | None = None,
+                 allowed_peer_pid: int | None = None,
                  max_body_bytes: int = MAX_BODY_BYTES,
                  max_text_chars: int = MAX_TEXT_CHARS) -> None:
         self.rpc = rpc_client
         self.agent_id = agent_id
         self.host = host
+        if socket_path is None:
+            self._socket_path: str | None = None
+        elif is_abstract_unix_socket(socket_path):
+            self._socket_path = str(socket_path)
+        else:
+            self._socket_path = str(Path(socket_path))
+        self.socket_path: str | None = self._socket_path
         self.token = secrets.token_urlsafe(32)
         self.max_body_bytes = int(max_body_bytes)
         self.max_text_chars = int(max_text_chars)
         self.base_url = ""
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        # Loopback peer allowlist: set to the spawned Pi pid right after spawn.
-        self._allowed_peer_pid: int | None = None
-        self._peer_registry: Any = None
+        self._socket_stat: os.stat_result | None = None
+        self._peer_gate = PeerCredGate(allowed_pid=allowed_peer_pid)
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> str:
@@ -77,6 +122,18 @@ class PiToolBridge:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                super().setup()
+                try:
+                    self.connection.settimeout(30.0)
+                except OSError:
+                    pass
+
+            def address_string(self) -> str:
+                if isinstance(self.client_address, tuple) and self.client_address:
+                    return str(self.client_address[0])
+                return "unix"
 
             def log_message(self, *_args: Any) -> None:
                 # Never log headers/body: they contain memory content and token.
@@ -94,10 +151,38 @@ class PiToolBridge:
             def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
                 bridge._handle_post(self)
 
-        server = ThreadingHTTPServer((self.host, 0), Handler)
-        server.daemon_threads = True
-        self._server = server
-        self.base_url = f"http://{self.host}:{int(server.server_address[1])}"
+        if self._socket_path is not None:
+            if is_abstract_unix_socket(self._socket_path):
+                server: ThreadingHTTPServer = _BridgeUnixHTTPServer(
+                    self._socket_path, Handler)
+            else:
+                path = Path(self._socket_path)
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    existing = path.lstat()
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if not stat.S_ISSOCK(existing.st_mode):
+                        raise ValueError("tool bridge socket path is occupied by a non-socket")
+                    path.unlink()
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o077)
+                    try:
+                        server = _BridgeUnixHTTPServer(str(path), Handler)
+                    finally:
+                        os.umask(old_umask)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                self._socket_stat = path.lstat()
+            self._server = server
+            self.base_url = "http://mcbridge.invalid"
+        else:
+            server = _BridgeTCPHTTPServer((self.host, 0), Handler)
+            self._server = server
+            self.base_url = f"http://{self.host}:{int(server.server_address[1])}"
         self._thread = threading.Thread(target=server.serve_forever,
                                         kwargs={"poll_interval": 0.05},
                                         name="pi-tool-bridge", daemon=True)
@@ -118,6 +203,18 @@ class PiToolBridge:
         thread, self._thread = self._thread, None
         if thread is not None and thread.is_alive():
             thread.join(timeout=5)
+        saved, self._socket_stat = self._socket_stat, None
+        if saved is not None and self._socket_path and not is_abstract_unix_socket(self._socket_path):
+            path = Path(self._socket_path)
+            try:
+                current = path.lstat()
+            except FileNotFoundError:
+                current = None
+            if current is not None and current.st_dev == saved.st_dev and current.st_ino == saved.st_ino:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
 
     def __enter__(self) -> "PiToolBridge":
         self.start()
@@ -127,32 +224,21 @@ class PiToolBridge:
         self.stop()
         return False
 
-    # -- loopback peer allowlist ----------------------------------------
+    # -- AF_UNIX SO_PEERCRED allowlist ----------------------------------
     def set_allowed_peer_pid(self, pid: int | None) -> None:
-        self._allowed_peer_pid = int(pid) if pid else None
+        self._peer_gate.set_allowed_pid(pid)
 
     @property
     def allowed_peer_pid(self) -> int | None:
-        return self._allowed_peer_pid
-
-    def set_peer_registry(self, registry: Any) -> None:
-        self._peer_registry = registry
+        return self._peer_gate.allowed_pid
 
     def peer_allowed(self, connection: Any) -> bool:
-        """True when the TCP peer is the spawned Pi process (or before spawn)."""
-        allowed = self._allowed_peer_pid
-        if allowed is None:
+        """Verify peer identity via kernel SO_PEERCRED (fail-closed on UDS)."""
+        if self._socket_path is not None:
+            return self._peer_gate.peer_allowed(connection)
+        if self._peer_gate.allowed_pid is None:
             return True
-        peer_pid = None
-        registry = self._peer_registry
-        if registry is not None:
-            try:
-                peer_pid = registry.lookup(int(connection.getpeername()[1]))
-            except (OSError, TypeError, ValueError):
-                peer_pid = None
-        if peer_pid is None:
-            peer_pid = loopback_peer_pid(connection)
-        return peer_pid == allowed
+        return False
 
     # -- HTTP handling --------------------------------------------------
     def _authorized(self, handler: BaseHTTPRequestHandler) -> bool:
@@ -323,9 +409,13 @@ class PiToolBridge:
 
 
 def _safe_error_message(error: BaseException) -> str:
-    """Only whitelisted, already user-facing tool errors surface verbatim."""
+    """Only whitelisted, path/secret-free user-facing tool errors surface verbatim."""
     error_type = getattr(error, "error_type", type(error).__name__)
-    message = str(error)
-    if error_type in _SAFE_ERROR_TYPES and message:
+    try:
+        message = " ".join(str(error).split())
+    except Exception:
+        message = ""
+    if (error_type in _SAFE_ERROR_TYPES and message
+            and not _UNSAFE_ERROR_TEXT.search(message)):
         return message[:1000]
     return "memory/web tool call failed"

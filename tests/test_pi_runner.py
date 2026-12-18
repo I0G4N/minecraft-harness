@@ -39,8 +39,11 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = REPO / "src"
-PI_CLI = (REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
-          "pi-coding-agent" / "dist" / "bundle" / "cli.js")
+PI_CLI = Path(os.environ.get(
+    "HARNESS_PI_CLI",
+    str(REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
+        "pi-coding-agent" / "dist" / "bundle" / "cli.js"),
+))
 HAVE_PI_RUNTIME = shutil.which("node") is not None and PI_CLI.is_file()
 
 TOKEN = "pi-test-token"
@@ -341,12 +344,6 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                         "printf proof > proof.txt; env > envdump.txt; "
                                         "cat /proc/$PPID/environ > procenv.txt 2>/dev/null; "
                                         "echo $? > proc_exit.txt; "
-                                        "target=${HARNESS_PI_BRIDGE_URL#http://}; "
-                                        "host=${target%%:*}; port=${target##*:}; "
-                                        "exec 3<>/dev/tcp/$host/$port 2>/dev/null; "
-                                        "printf 'GET /tool HTTP/1.0\\r\\n\\r\\n' >&3 2>/dev/null; "
-                                        "head -c 400 <&3 > peer-response.txt 2>/dev/null; "
-                                        "exec 3<&- 2>/dev/null; echo $? > peer_exit.txt; "
                                         "mc --help > mc_help.txt 2>&1; echo $? > mc_exit.txt; "
                                         "echo done"})),
                     finish_reason="tool_calls", usage=openai_usage()),
@@ -418,30 +415,25 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
                               "player-token"):
             self.assertNotIn(secret_marker, envdump, secret_marker)
         self.assertIn("MC_RUNTIME_URL", envdump)  # non-secret CLI routing remains
-        # The bridge token arrived via a one-shot FD and was closed by the
-        # extension, so neither the env nor /proc exposes it.
+        # The bootstrap payload arrived via a one-shot FD and was closed by the
+        # extension, so neither the env nor /proc exposes it, and no TCP URL exists.
+        self.assertNotIn("HARNESS_PI_BOOTSTRAP_FD", envdump)
         self.assertNotIn("HARNESS_PI_BRIDGE_TOKEN_FD", envdump)
+        self.assertNotIn("HARNESS_PI_BRIDGE_URL", envdump)
         # The LD_PRELOAD guard made the Pi process (and bash) non-dumpable, so
         # a model-directed bash cannot read /proc/<Pi>/environ at all.
-        self.assertIn("pi_runtime/prctl_guard.so", envdump)
+        self.assertIn("prctl_guard", envdump)
         self.assertEqual((workspace / "procenv.txt").read_bytes(), b"")
         self.assertNotEqual((workspace / "proc_exit.txt").read_text().strip(), "0")
-        # A direct bash/curl-style loopback connection to the bridge is closed
-        # before any HTTP response (the bridge's peer-PID allowlist rejects it).
-        peer_response = (workspace / "peer-response.txt").read_bytes()
-        self.assertNotIn(b"HTTP/", peer_response)
-        self.assertNotIn(b"401", peer_response)
         # The mc wrapper still works: it sourced the 0600 credential file only
         # for the program_cli child and printed its usage.
         self.assertEqual((workspace / "mc_exit.txt").read_text().strip(), "0")
         self.assertIn("usage", (workspace / "mc_help.txt").read_text().lower())
         self.assertEqual((self.root / "state" / "bin" / "mc-env").stat().st_mode & 0o777,
                          0o600)
-        # The local proxy credential file is removed after the first
-        # authenticated request, so later bash calls cannot read it.
+        # models.json is never written to disk (mcproxy registered in memory via mc-ipc.js).
         agent_dir = self.root / "state" / "home" / ".pi" / "agent"
         self.assertFalse((agent_dir / "models.json").exists())
-        self.assertIn("pi_cli_auth_redacted", kinds)
         state_text = "\n".join(
             path.read_text(errors="replace")
             for path in (self.root / "state").rglob("*")
@@ -647,14 +639,16 @@ class McWrapperCredentialTests(unittest.TestCase):
         self.assertNotIn("MC_RUNTIME_URL", secrets_map)
         self.assertNotIn("MC_AGENT_ID", secrets_map)
 
-    def test_bridge_token_fd_is_an_inheritable_pipe(self):
+    def test_bootstrap_fd_is_an_inheritable_pipe(self):
         from minecraft_harness import pi_runner
 
-        fd = pi_runner._create_bridge_token_fd("bridge-token-value")
+        payload = {"proxy_socket": "\x00mc-pi-proxy", "proxy_token": "tok-1",
+                   "bridge_socket": "\x00mc-pi-bridge", "bridge_token": "tok-2"}
+        fd = pi_runner._create_bootstrap_fd(payload)
         try:
             self.assertTrue(os.get_inheritable(fd))
-            self.assertEqual(os.read(fd, 128).decode("utf-8"),
-                             "bridge-token-value\n")
+            decoded = json.loads(os.read(fd, 4096).decode("utf-8"))
+            self.assertEqual(decoded, payload)
         finally:
             os.close(fd)
 
@@ -675,48 +669,57 @@ class McWrapperCredentialTests(unittest.TestCase):
 
 
 class PrctlGuardTests(unittest.TestCase):
-    """LD_PRELOAD guard: post-exec non-dumpable process + peer report registry."""
+    """LD_PRELOAD guard: on-demand compiled 5-line PR_SET_DUMPABLE=0 + PeerCredGate."""
 
     def test_guard_makes_exec_children_non_dumpable_and_hides_proc_environ(self):
-        from minecraft_harness.pi_security import prctl_guard_path
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux prctl guard test")
+        from minecraft_harness.pi_security import ensure_prctl_guard_so
 
-        guard = prctl_guard_path(REPO / "pi_runtime") if "REPO" in globals() \
-            else Path(__file__).resolve().parents[1] / "pi_runtime" / "prctl_guard.so"
-        if not guard.is_file():
-            self.skipTest("prctl_guard.so is not built")
-        probe = (
-            "import ctypes, time\n"
-            "libc = ctypes.CDLL(None)\n"
-            "libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]\n"
-            "print('DUMPABLE', libc.prctl(3, 0, 0, 0, 0), flush=True)\n"
-            "time.sleep(5)\n"
-        )
-        process = subprocess.Popen(
-            [sys.executable, "-c", probe],
-            env={**os.environ, "LD_PRELOAD": str(guard)},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            line = process.stdout.readline().strip()
-            self.assertEqual(line, "DUMPABLE 0")
-            if sys.platform.startswith("linux"):
+        source = (REPO / "pi_runtime" / "prctl_guard.c" if "REPO" in globals()
+                  else Path(__file__).resolve().parents[1] / "pi_runtime" / "prctl_guard.c")
+        with tempfile.TemporaryDirectory() as cache_dir:
+            guard = ensure_prctl_guard_so(source, cache_dir=cache_dir)
+            self.assertTrue(guard.is_file())
+            self.assertEqual(guard.stat().st_mode & 0o777, 0o755)
+            probe = (
+                "import ctypes, time\n"
+                "libc = ctypes.CDLL(None)\n"
+                "libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]\n"
+                "print('DUMPABLE', libc.prctl(3, 0, 0, 0, 0), flush=True)\n"
+                "time.sleep(5)\n"
+            )
+            process = subprocess.Popen(
+                [sys.executable, "-c", probe],
+                env={**os.environ, "LD_PRELOAD": str(guard)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                line = process.stdout.readline().strip()
+                self.assertEqual(line, "DUMPABLE 0")
                 with self.assertRaises(PermissionError):
                     Path(f"/proc/{process.pid}/environ").read_bytes()
-        finally:
-            process.kill()
-            process.wait(timeout=5)
+            finally:
+                process.kill()
+                process.wait(timeout=5)
 
-    def test_peer_report_registry_maps_source_port_to_pid(self):
-        from minecraft_harness.pi_security import LoopbackPeerRegistry
+    def test_peer_cred_gate_is_fail_closed_and_matches_pid_uid(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux SO_PEERCRED test")
+        import socket
+        from minecraft_harness.pi_security import PeerCredGate
 
-        read_fd, write_fd = os.pipe()
-        registry = LoopbackPeerRegistry(read_fd)
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            os.write(write_fd, struct.pack("<III", 4242, 51000, 2))
-            self.assertEqual(registry.lookup(51000), 4242)
-            self.assertIsNone(registry.lookup(51001, wait_s=0.01))
+            gate = PeerCredGate(wait_s=0.01)
+            # Fail closed before allowed_pid is set.
+            self.assertFalse(gate.peer_allowed(s1))
+            gate.set_allowed_pid(os.getpid() + 1)
+            self.assertFalse(gate.peer_allowed(s1))
+            gate.set_allowed_pid(os.getpid())
+            self.assertTrue(gate.peer_allowed(s1))
         finally:
-            os.close(write_fd)
-            registry.close()
+            s1.close()
+            s2.close()
 
 
 if __name__ == "__main__":

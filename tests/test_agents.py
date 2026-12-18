@@ -484,3 +484,89 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         workspace.remove("source")
         workspace.write("another", "content")
         self.assertEqual(workspace.read("another", offset=2, limit=2)["content"], "nt")
+
+    async def test_dispatch_rejects_tools_not_in_schemas(self):
+        # Under paper_aligned without shell, direct mc_execute / history_read / shell
+        # are absent from self.schemas and must be rejected by _dispatch.
+        agent = self.agent(FakeModel(), profile="paper_aligned", shell_enabled=False)
+        schema_names = {item["function"]["name"] for item in agent.schemas}
+        self.assertNotIn("mc_execute", schema_names)
+        self.assertNotIn("shell", schema_names)
+        with self.assertRaises(PermissionError):
+            await agent._dispatch("mc_execute", {"source": "return 1"}, "c1")
+        with self.assertRaises(PermissionError):
+            await agent._dispatch("shell", {"command": "id"}, "c2")
+        with self.assertRaises(PermissionError):
+            await agent._dispatch("history_read", {"archive": "history-" + "a" * 20 + ".json"}, "c3")
+
+    async def test_webtools_hostname_exact_match_oversize_multicast_and_dns_order(self):
+        import os
+        from unittest.mock import patch
+        from minecraft_harness.agents.web import WebTools
+
+        # 1. Substring spoof like api.deepseek.com.evil.com must NOT trigger DeepSeek auth.
+        seen_calls = []
+
+        async def fake_read(method, url, **kwargs):
+            seen_calls.append((method, url, kwargs))
+            return {"status": "ok", "content": '{"results":[]}'}
+
+        with patch.dict(os.environ, {"DS_TEST_KEY": "sk-never-leak"}):
+            web = WebTools({
+                "enabled": True, "provider": "custom",
+                "search_url": "https://api.deepseek.com.evil.com/search",
+                "api_key_env": "DS_TEST_KEY",
+            })
+            with patch.object(web, "_read", fake_read):
+                await web.search("iron")
+        self.assertEqual(len(seen_calls), 1)
+        self.assertNotIn("authorization", seen_calls[0][2].get("headers", {}))
+
+        # 2. DeepSeek oversize response must NOT be returned as status="ok".
+        with patch.dict(os.environ, {"DS_TEST_KEY": "sk-test"}):
+            web_ds = WebTools({
+                "enabled": True, "provider": "deepseek",
+                "fetch_url": "https://api.deepseek.com/v1/tools/fetch",
+                "api_key_env": "DS_TEST_KEY",
+                "allowed_hosts": ["example.com"],
+            })
+
+            async def oversize_read(method, url, **kwargs):
+                return {"status": "oversize", "truncated": True, "content": '{"partial":'}
+
+            with patch.object(web_ds, "_read", oversize_read):
+                res = await web_ds.fetch("https://example.com/big")
+            self.assertEqual(res["status"], "oversize")
+            self.assertTrue(res.get("truncated"))
+
+        # 3. Multicast IP is rejected AND DNS/IP validation runs BEFORE _admit("web_fetch").
+        admits = []
+
+        class CountingBudget:
+            config = {"max_web_calls": 5}
+            state = {"web_calls": 0}
+
+            def admit_web(self, agent_id, tool="web"):
+                admits.append((agent_id, tool))
+                self.state["web_calls"] += 1
+                return True
+
+        budget = CountingBudget()
+        web_pub = WebTools({"enabled": True, "allowed_hosts": ["example.com"]},
+                           budget=budget, agent_id="alice")
+
+        async def multicast_dns(*args, **kwargs):
+            return [(2, 1, 6, "", ("224.0.0.1", 443))]
+
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", multicast_dns):
+            with self.assertRaises(PermissionError):
+                await web_pub.fetch("https://example.com/mcast")
+        self.assertEqual(admits, [])
+
+        async def failing_dns(*args, **kwargs):
+            raise OSError("nxdomain")
+
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", failing_dns):
+            res = await web_pub.fetch("https://example.com/nx")
+        self.assertEqual(res["status"], "unavailable")
+        self.assertEqual(admits, [])

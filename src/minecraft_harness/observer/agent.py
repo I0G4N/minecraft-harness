@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -57,10 +59,33 @@ class ObserverAgent(AgentCore):
         self.evidence_bytes = min(requested, max(4000, context_chars // 2))
         self.schemas = self._schemas()
         self.issue_index = self.state_dir / "infra-issues.sqlite3"
-        self._issue_db = sqlite3.connect(self.issue_index, check_same_thread=False)
+        self._issue_db: sqlite3.Connection | None = sqlite3.connect(
+            self.issue_index, check_same_thread=False)
         self._issue_db.execute("CREATE TABLE IF NOT EXISTS issues(id TEXT PRIMARY KEY, state TEXT NOT NULL)")
         self._issue_db.execute("CREATE TABLE IF NOT EXISTS seen_events(seq INTEGER PRIMARY KEY)")
         self._issue_db.commit()
+
+    def _db(self) -> sqlite3.Connection:
+        if self._issue_db is None:
+            self._issue_db = sqlite3.connect(self.issue_index, check_same_thread=False)
+            self._issue_db.execute("CREATE TABLE IF NOT EXISTS issues(id TEXT PRIMARY KEY, state TEXT NOT NULL)")
+            self._issue_db.execute("CREATE TABLE IF NOT EXISTS seen_events(seq INTEGER PRIMARY KEY)")
+            self._issue_db.commit()
+        return self._issue_db
+
+    def close(self) -> None:
+        db, self._issue_db = self._issue_db, None
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _prompt(self) -> str:
         return observer_prompt(self.config)
@@ -105,7 +130,7 @@ class ObserverAgent(AgentCore):
     def _grant_record(self, event: dict[str, Any]) -> None:
         sequence = event.get("event_seq")
         if type(sequence) is int:
-            self._issue_db.execute("INSERT OR IGNORE INTO seen_events VALUES(?)", (sequence,))
+            self._db().execute("INSERT OR IGNORE INTO seen_events VALUES(?)", (sequence,))
         def walk(value: Any):
             if isinstance(value, dict):
                 self._grant_artifact(value)
@@ -138,7 +163,8 @@ class ObserverAgent(AgentCore):
             if event.get("kind") == "effective_environment_verified" or (
                     isinstance(payload, dict) and payload.get("operator_only") is True):
                 event = {key: value for key, value in event.items() if key != "payload"}
-                event["payload"] = {"operator_only": True, "redacted": True}
+                payload = {"operator_only": True, "redacted": True}
+                event["payload"] = payload
             original = event
             encoded = json.dumps(event, ensure_ascii=False, default=str)
             if len(encoded) > 8000:
@@ -152,44 +178,72 @@ class ObserverAgent(AgentCore):
             self._grant_record(original)
             size += len(encoded)
             cursor = sequence
-        self._issue_db.commit()
+        self._db().commit()
         return {"events": selected, "next_cursor": cursor,
                 "latest_event_seq": self.recorder.latest_event_seq(), "truncated": truncated}
 
     def _read_evidence(self) -> dict[str, Any]:
         """Collect bounded evidence pages into one model-facing message."""
         events, cursor, size, pages = [], self.event_cursor, 0, 0
+        truncated = False
         while pages < 8:
             page = self._records_read(after=cursor, limit=100)
             pages += 1
             cursor = page["next_cursor"]
             events.extend(page["events"])
             size += sum(len(json.dumps(event, ensure_ascii=False, default=str)) for event in page["events"])
-            if not page["truncated"] or size >= self.evidence_bytes:
+            truncated = bool(page["truncated"])
+            if not truncated or size >= self.evidence_bytes:
                 break
-        return {"events": events, "next_cursor": cursor, "truncated": True,
+        return {"events": events, "next_cursor": cursor, "truncated": truncated,
                 "latest_event_seq": self.recorder.latest_event_seq()}
 
     def _viewed_event_examples(self, limit: int = 40) -> list[int]:
         """Bounded list of event sequences this Observer has already read."""
-        rows = [row[0] for row in self._issue_db.execute(
+        rows = [row[0] for row in self._db().execute(
             "SELECT seq FROM seen_events ORDER BY seq DESC LIMIT ?", (limit,))]
         return sorted(rows)
 
     def _validate_references(self, refs: Any) -> list[Any]:
         if not isinstance(refs, list) or not 1 <= len(refs) <= 20:
             raise ValueError("Each finding/request requires 1 to 20 viewed evidence references")
+        db = self._db()
         for ref in refs:
             sequence = ref if type(ref) is int else ref.get("event_seq") if isinstance(ref, dict) else None
             digest = ref.get("hash", ref.get("sha256")) if isinstance(ref, dict) else None
-            if type(sequence) is int and self._issue_db.execute("SELECT 1 FROM seen_events WHERE seq=?", (sequence,)).fetchone():
+            if type(sequence) is int and db.execute("SELECT 1 FROM seen_events WHERE seq=?", (sequence,)).fetchone():
                 continue
             if isinstance(digest, str) and self._artifact_owned(digest):
                 continue
             raise PermissionError("Evidence reference was not in records viewed by this observer")
         return refs
 
+    def _history_read(self, archive: Any, offset: int = 0, limit: int = 12000) -> dict[str, Any]:
+        if not isinstance(archive, str) or not re.fullmatch(r"history-[a-f0-9]{20}\.json", archive):
+            raise PermissionError("Only this agent's archived conversation is readable")
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit), 32000))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(self.state_dir / archive, flags)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            remaining = offset
+            while remaining:
+                chunk = handle.read(min(remaining, 32000))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            text = handle.read(limit + 1)
+        return {"archive": archive, "content": text[:limit], "offset": offset,
+                "next_offset": offset + limit if len(text) > limit else None}
+
     async def _dispatch(self, name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
+        allowed_tools = {
+            item.get("function", {}).get("name")
+            for item in self.schemas
+            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+        }
+        if name not in allowed_tools:
+            raise PermissionError("Observer tool is not available")
         if name in {"workspace_read", "workspace_write", "workspace_list", "workspace_remove"}:
             method = getattr(self.workspace, name.removeprefix("workspace_"))
             return method(**args)
@@ -198,9 +252,11 @@ class ObserverAgent(AgentCore):
         if name in {"artifact_read", "evidence_read"}:
             return self._artifact_read(**args)
         if name == "history_read":
-            # Reuse the player's read-only, namespace-checked archive accessor.
-            from ..agents.loop import AgentLoop
-            return await AgentLoop._dispatch(self, name, args, call_id)
+            return self._history_read(
+                args.get("archive"),
+                offset=args.get("offset", 0),
+                limit=args.get("limit", 12000),
+            )
         if name in {"web_search", "web_fetch"}:
             result = await (self.web.search(**args) if name == "web_search" else self.web.fetch(**args))
             self._append("reference_access", {"tool": name, "query": args, "result_ref": self._artifact(result)})
@@ -241,12 +297,13 @@ class ObserverAgent(AgentCore):
                 raise ValueError("Only bounded infrastructure requests are allowed")
             refs = self._validate_references(args.get("evidence_refs"))
             issue_id = hashlib.sha256(json.dumps({"kind": kind, "refs": refs}, sort_keys=True).encode()).hexdigest()
-            if self._issue_db.execute("SELECT 1 FROM issues WHERE id=?", (issue_id,)).fetchone():
+            db = self._db()
+            if db.execute("SELECT 1 FROM issues WHERE id=?", (issue_id,)).fetchone():
                 return {"status": "duplicate", "issue_id": issue_id, "replayed": False}
-            if self._issue_db.execute("SELECT COUNT(*) FROM issues").fetchone()[0] >= 4096:
+            if db.execute("SELECT COUNT(*) FROM issues").fetchone()[0] >= 4096:
                 raise ValueError("Observer issue quota exhausted")
-            self._issue_db.execute("INSERT INTO issues VALUES(?,?)", (issue_id, "recorded"))
-            self._issue_db.commit()
+            db.execute("INSERT INTO issues VALUES(?,?)", (issue_id, "recorded"))
+            db.commit()
             issue = {"issue_id": issue_id, "kind": kind, "reason": reason, "evidence_refs": refs}
             event = self._append("observer_infra_issue", issue)
             if self.infra_callback is None:
@@ -256,12 +313,12 @@ class ObserverAgent(AgentCore):
                 if inspect.isawaitable(response):
                     response = await response
             except BaseException:
-                self._issue_db.execute("UPDATE issues SET state='delivery_unknown' WHERE id=?", (issue_id,))
-                self._issue_db.commit()
+                db.execute("UPDATE issues SET state='delivery_unknown' WHERE id=?", (issue_id,))
+                db.commit()
                 self._append("observer_infra_issue_delivery_unknown", {"issue_id": issue_id, "replayed": False})
                 raise
-            self._issue_db.execute("UPDATE issues SET state='submitted' WHERE id=?", (issue_id,))
-            self._issue_db.commit()
+            db.execute("UPDATE issues SET state='submitted' WHERE id=?", (issue_id,))
+            db.commit()
             return {"status": "submitted", "issue_id": issue_id, "supervisor": response}
         raise PermissionError("Observer tool is not available")
 
@@ -417,6 +474,8 @@ class ObserverAgent(AgentCore):
         except Exception as exc:
             status = "model_failed"
             self._append("observer_error", {"error": type(exc).__name__})
+        finally:
+            self.close()
         self._checkpoint(status)
         result = {"agent_id": self.agent_id, "status": status, "turns": self.turns}
         self._append("observer_stopped", result)

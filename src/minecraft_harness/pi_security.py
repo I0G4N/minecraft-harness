@@ -1,34 +1,58 @@
-"""Linux credential-hygiene helpers for Pi/runner processes.
+"""Linux credential-hygiene, AF_UNIX SO_PEERCRED, and lifecycle helpers.
 
-The Pi model proxy and runner RPC client need the upstream model key and the
-runner token in their own environment. A model-directed Pi bash tool runs in a
-child process with the same uid and can normally read
-``/proc/<runner>/environ``. Clearing the process dumpable flag makes that
-environment readable only by processes with CAP_SYS_PTRACE (not by the Pi
-child), while keeping normal child spawning and fd-passing unchanged.
+The Pi runner and builtin runner hold upstream model credentials and harness
+tokens strictly in process memory. Clearing the process dumpable flag makes
+``/proc/<pid>/environ`` and ptrace inaccessible to same-UID child processes.
+IPC between the Pi runner and its Pi CLI child uses kernel-authenticated
+``AF_UNIX`` sockets (abstract namespace on Linux) gated by ``SO_PEERCRED`` and
+a one-shot inherited bootstrap FD, eliminating ``models.json`` and loopback
+TCP entirely.
 """
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import hashlib
+import hmac
+import json
 import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
-import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 
 PR_SET_DUMPABLE = 4
 PR_GET_DUMPABLE = 3
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+_UCRED_STRUCT = struct.Struct("3i")
 
-# NOTE (verified 2026-10-23): PR_SET_DUMPABLE=0 applies to the calling process
-# only. Linux resets the dumpable attribute to 1 on execve(2), so neither a
-# ``preexec_fn`` nor a prctl-then-exec wrapper can leave the Pi CLI child
-# non-dumpable. We therefore keep the runner non-dumpable (it holds the real
-# credentials) and remove every secret from the Pi child environment instead
-# (bridge token via a one-shot inherited FD, MC token via a 0600 file, no model
-# keys). The residual /proc/<pi>/environ exposure then contains only paths and
-# non-secret routing values plus the already-closed bridge FD number.
+PRCTL_GUARD_FILENAME = "prctl_guard.so"
+PRCTL_GUARD_SOURCE_FILENAME = "prctl_guard.c"
+ENV_PRCTL_GUARD_SO = "HARNESS_PRCTL_GUARD_SO"
+ENV_RUNNER_SECRETS_STDIN = "HARNESS_RUNNER_SECRETS_STDIN"
+MAX_SECRETS_ENVELOPE_BYTES = 65536
+
+SECRET_CLI_ENV_KEYS = frozenset({
+    "MC_AGENT_TOKEN",
+    "MC_SUBMISSION_AUTHORITY",
+    "MC_RUNTIME_TOKEN",
+    "HARNESS_RUNNER_TOKEN",
+    "HARNESS_MODEL_FORWARDER_TOKEN",
+})
+
+_managed_child_lock = threading.Lock()
+_managed_child_pids: set[int] = set()
 
 
 class CredentialHygieneError(RuntimeError):
@@ -54,6 +78,22 @@ def set_process_dumpable(dumpable: bool = False) -> bool:
         raise CredentialHygieneError(
             "prctl(PR_SET_DUMPABLE) failed with errno " + str(errno))
     return dumpable
+
+
+def get_process_dumpable() -> int | None:
+    """Read the calling process' dumpable flag on Linux (None elsewhere)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                          ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        result = int(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0))
+    except (OSError, AttributeError, TypeError):
+        return None
+    return result if result >= 0 else None
 
 
 def harden_process_credentials() -> bool:
@@ -82,166 +122,445 @@ def harden_process_credentials() -> bool:
     return True
 
 
-PRCTL_GUARD_FILENAME = "prctl_guard.so"
-
-
 def prctl_guard_path(pi_runtime_root: Path | str) -> Path:
-    """Absolute LD_PRELOAD guard path inside the pinned Pi runtime tree."""
+    """Legacy guard path inside a Pi runtime tree (prefer ensure_prctl_guard_so)."""
     return Path(pi_runtime_root) / PRCTL_GUARD_FILENAME
 
 
-def _split_proc_net_address(value: str) -> tuple[str, int] | None:
+def prctl_guard_source_path(pi_runtime_root: Path | str) -> Path:
+    """Path to ``prctl_guard.c`` inside the pinned Pi runtime tree."""
+    return Path(pi_runtime_root) / PRCTL_GUARD_SOURCE_FILENAME
+
+
+def _default_prctl_guard_cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        base = Path(xdg)
+    else:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        base = Path(tempfile.gettempdir()) / f"mc-harness-cache-{uid}"
+    return base / "minecraft-harness" / "prctl-guard"
+
+
+def ensure_prctl_guard_so(source_path: Path | str,
+                          cache_dir: Path | str | None = None) -> Path:
+    """Compile ``prctl_guard.c`` on demand into a cache outside ``pi_runtime/``.
+
+    The output filename is keyed by source SHA-256 and host architecture and
+    installed atomically with mode ``0755``. On Linux, any missing source,
+    missing compiler, or compilation error fails closed with
+    :class:`CredentialHygieneError`.
+    """
+    if not sys.platform.startswith("linux"):
+        raise CredentialHygieneError(
+            "prctl_guard.so compilation is only supported on Linux")
+    source = Path(source_path)
     try:
-        address, port = value.split(":")
-        return address.lower(), int(port, 16)
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def _proc_net_client_inode(peer_port: int, local_port: int) -> int | None:
-    """Inode of the peer's TCP socket (local=peer_port, remote=local_port)."""
-    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        source_bytes = source.read_bytes()
+    except OSError as exc:
+        raise CredentialHygieneError(
+            f"prctl_guard.c could not be read at {source}: {exc}") from exc
+    digest = hashlib.sha256(source_bytes).hexdigest()[:16]
+    arch = re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")
+    cache = Path(cache_dir) if cache_dir is not None else _default_prctl_guard_cache_dir()
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
         try:
-            lines = Path(name).read_text(encoding="utf-8").splitlines()[1:]
+            os.chmod(cache, 0o700)
         except OSError:
-            continue
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 10:
-                continue
-            local = _split_proc_net_address(fields[1])
-            remote = _split_proc_net_address(fields[2])
-            if local is None or remote is None:
-                continue
-            # The peer holds the client-side socket: its local port is the
-            # remote port we observe and its remote port is our local port.
-            if local[1] != peer_port or remote[1] != local_port:
-                continue
+            pass
+    except OSError as exc:
+        raise CredentialHygieneError(
+            f"cannot prepare prctl_guard cache directory {cache}: {exc}") from exc
+
+    target = cache / f"prctl_guard-{digest}-{arch}.so"
+    try:
+        if not target.is_symlink() and target.is_file() and target.stat().st_size > 0:
             try:
-                inode = int(fields[9])
-            except (TypeError, ValueError):
-                continue
-            if inode > 0:
-                return inode
-    return None
+                os.chmod(target, 0o755)
+            except OSError:
+                pass
+            if os.access(target, os.R_OK | os.X_OK):
+                return target
+    except OSError:
+        pass
+
+    compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not compiler:
+        raise CredentialHygieneError(
+            "no C compiler (cc/gcc/clang) available to build prctl_guard.so")
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(cache), prefix=".prctl_guard.", suffix=".so.tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        completed = subprocess.run(
+            [compiler, "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
+             "-o", str(tmp_path), str(source)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()[:400]
+            raise CredentialHygieneError(
+                f"failed to compile {source} with {compiler}: {detail}")
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, target)
+    except CredentialHygieneError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise CredentialHygieneError(
+            f"prctl_guard.so build failed: {exc}") from exc
+    return target
 
 
-def _pid_owning_socket(inode: int) -> int | None:
-    target = f"socket:[{inode}]"
+def is_abstract_unix_socket(socket_path: str | Path | None) -> bool:
+    return isinstance(socket_path, str) and socket_path.startswith("\0")
+
+
+def abstract_unix_socket_name(role: str) -> str:
+    """Return a unique Linux abstract-namespace AF_UNIX socket address."""
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(role or "ipc"))[:16] or "ipc"
+    return f"\0mc-pi-{clean}-{os.getpid()}-{secrets.token_hex(8)}"
+
+
+def make_pi_ipc_socket_path(role: str,
+                            fallback_dir: Path | str | None = None) -> str:
+    """Choose a secure AF_UNIX socket address for runner <-> Pi CLI IPC.
+
+    On Linux, uses the abstract AF_UNIX namespace so same-UID shells cannot
+    unlink/squat the path and no stale socket files remain after SIGKILL.
+    Elsewhere, creates a socket path inside a private 0700 temp directory.
+    """
+    if sys.platform.startswith("linux"):
+        return abstract_unix_socket_name(role)
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(role or "ipc"))[:16] or "ipc"
+    if fallback_dir is not None:
+        directory = Path(fallback_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    else:
+        directory = Path(tempfile.mkdtemp(prefix=f"mc-pi-{clean}-"))
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    return str(directory / f"{clean}-{os.getpid()}-{secrets.token_hex(6)}.sock")
+
+
+def unix_peer_credentials(connection: Any) -> tuple[int, int, int] | None:
+    """Return kernel-verified ``(pid, uid, gid)`` for a connected AF_UNIX socket."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        if getattr(connection, "family", None) != socket.AF_UNIX:
+            return None
+        raw = connection.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, _UCRED_STRUCT.size)
+    except OSError:
+        return None
+    if len(raw) < _UCRED_STRUCT.size:
+        return None
+    pid, uid, gid = _UCRED_STRUCT.unpack_from(raw)
+    if pid <= 0:
+        return None
+    return int(pid), int(uid), int(gid)
+
+
+class PeerCredGate:
+    """Fail-closed kernel ``SO_PEERCRED`` gate for AF_UNIX servers.
+
+    Requests arriving before ``set_allowed_pid`` is called wait briefly for the
+    child spawn PID to be published and fail closed if the PID is still unset
+    or does not match ``(allowed_pid, allowed_uid)``.
+    """
+
+    def __init__(self, *, allowed_pid: int | None = None,
+                 allowed_uid: int | None = None,
+                 wait_s: float = 0.2) -> None:
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._allowed_pid: int | None = None
+        self._allowed_uid = (
+            int(allowed_uid) if allowed_uid is not None
+            else (os.getuid() if hasattr(os, "getuid") else 0)
+        )
+        self._wait_s = max(0.0, float(wait_s))
+        if allowed_pid is not None:
+            self.set_allowed_pid(allowed_pid)
+
+    @property
+    def allowed_pid(self) -> int | None:
+        with self._lock:
+            return self._allowed_pid
+
+    def set_allowed_pid(self, pid: int | None) -> None:
+        with self._lock:
+            if pid is None:
+                self._allowed_pid = None
+                self._ready.clear()
+            else:
+                self._allowed_pid = int(pid)
+                self._ready.set()
+
+    def clear(self) -> None:
+        self.set_allowed_pid(None)
+
+    def peer_allowed(self, connection: Any) -> bool:
+        if not self._ready.is_set() and self._wait_s > 0:
+            self._ready.wait(timeout=self._wait_s)
+        with self._lock:
+            allowed_pid = self._allowed_pid
+            allowed_uid = self._allowed_uid
+        if allowed_pid is None:
+            return False
+        creds = unix_peer_credentials(connection)
+        if creds is None:
+            return False
+        peer_pid, peer_uid, _peer_gid = creds
+        return peer_pid == allowed_pid and peer_uid == allowed_uid
+
+
+def read_stdin_secrets_envelope(
+    env: Mapping[str, str] | None = None,
+    *,
+    fd: int = 0,
+    max_bytes: int = MAX_SECRETS_ENVELOPE_BYTES,
+) -> dict[str, Any] | None:
+    """Read one-shot JSON secrets from stdin when ``HARNESS_RUNNER_SECRETS_STDIN=1``.
+
+    Returns ``None`` when the flag is unset so direct unit tests may continue
+    supplying credentials via environment variables. When active, reads one
+    bounded newline-terminated JSON object directly from ``fd`` and redirects
+    ``fd`` to ``/dev/null`` in a ``finally`` block before returning.
+    """
+    source_env = os.environ if env is None else env
+    if str(source_env.get(ENV_RUNNER_SECRETS_STDIN, "")).strip() != "1":
+        return None
+    if isinstance(source_env, dict):
+        source_env.pop(ENV_RUNNER_SECRETS_STDIN, None)
+    elif source_env is os.environ:
+        os.environ.pop(ENV_RUNNER_SECRETS_STDIN, None)
+
+    limit = max(1, int(max_bytes))
+    chunks = bytearray()
+    try:
+        while True:
+            remaining = (limit + 1) - len(chunks)
+            if remaining <= 0:
+                raise CredentialHygieneError(
+                    "runner secret envelope exceeds maximum size")
+            chunk = os.read(fd, min(4096, remaining))
+            if not chunk:
+                break
+            newline = chunk.find(b"\n")
+            if newline >= 0:
+                chunks.extend(chunk[:newline])
+                break
+            chunks.extend(chunk)
+            if len(chunks) > limit:
+                raise CredentialHygieneError(
+                    "runner secret envelope exceeds maximum size")
+    except OSError as exc:
+        raise CredentialHygieneError(
+            f"failed to read runner secret envelope from stdin: {exc}") from exc
+    finally:
+        try:
+            devnull = os.open(os.devnull, os.O_RDONLY)
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        else:
+            try:
+                os.dup2(devnull, fd)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(devnull)
+                except OSError:
+                    pass
+
+    raw = bytes(chunks).decode("utf-8", errors="strict").strip()
+    if not raw:
+        raise CredentialHygieneError("runner secret envelope on stdin was empty")
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise CredentialHygieneError(
+            "runner secret envelope on stdin was invalid JSON") from exc
+    if not isinstance(payload, dict):
+        raise CredentialHygieneError(
+            "runner secret envelope on stdin must be a JSON object")
+    return payload
+
+
+def _canonical_result_bytes(result: dict[str, Any]) -> bytes:
+    return json.dumps(
+        result, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+
+
+def sign_runner_result(result: dict[str, Any], runner_token: str) -> str:
+    """Compute an HMAC-SHA256 tag over a ``__runner_result__`` payload."""
+    if not runner_token:
+        return ""
+    return hmac.new(
+        runner_token.encode("utf-8"),
+        _canonical_result_bytes(result),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_runner_result(result: Any, signature: Any, runner_token: str) -> bool:
+    """Verify the HMAC-SHA256 tag on a ``__runner_result__`` fallback payload."""
+    if (not isinstance(result, dict) or not isinstance(signature, str)
+            or not signature or not runner_token):
+        return False
+    expected = sign_runner_result(result, runner_token)
+    return hmac.compare_digest(expected, signature)
+
+
+def register_managed_child_pid(pid: int | None) -> None:
+    if pid is None or int(pid) <= 0:
+        return
+    with _managed_child_lock:
+        _managed_child_pids.add(int(pid))
+
+
+def unregister_managed_child_pid(pid: int | None) -> None:
+    if pid is None:
+        return
+    with _managed_child_lock:
+        _managed_child_pids.discard(int(pid))
+
+
+def _zombie_child_pids(excluded: set[int]) -> list[int]:
+    my_pid = os.getpid()
+    zombies: list[int] = []
     try:
         entries = list(os.scandir("/proc"))
     except OSError:
-        return None
+        return zombies
     for entry in entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        try:
-            descriptors = os.scandir(f"/proc/{pid}/fd")
-        except OSError:
+        if pid in excluded or pid == my_pid:
             continue
         try:
-            for descriptor in descriptors:
-                try:
-                    if os.readlink(descriptor.path) == target:
-                        return pid
-                except OSError:
-                    continue
-        finally:
-            descriptors.close()
-    return None
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            continue
+        fields = stat_text[rparen + 1:].split()
+        if len(fields) < 2:
+            continue
+        state, ppid_raw = fields[0], fields[1]
+        if state != "Z":
+            continue
+        try:
+            ppid = int(ppid_raw)
+        except ValueError:
+            continue
+        if ppid == my_pid:
+            zombies.append(pid)
+    return zombies
 
 
-def loopback_peer_pid(connection, *, attempts: int = 5,
-                      delay_s: float = 0.01) -> int | None:
-    """Resolve the PID that owns the client side of a loopback TCP connection.
-
-    The Pi runner shares the host PID namespace with the Pi CLI, so a robust
-    /proc/net/tcp{,6} inode lookup + /proc/<pid>/fd scan identifies the peer
-    process without trusting the TCP source port (a shell can also connect to
-    loopback). Returns None when the peer cannot be resolved.
-    """
-    try:
-        peer = connection.getpeername()
-        local = connection.getsockname()
-    except OSError:
-        return None
-    if not isinstance(peer, tuple) or not isinstance(local, tuple):
-        return None
-    if len(peer) < 2 or len(local) < 2:
-        return None
-    try:
-        peer_port = int(peer[1])
-        local_port = int(local[1])
-    except (TypeError, ValueError):
-        return None
-    for attempt in range(max(1, int(attempts))):
-        inode = _proc_net_client_inode(peer_port, local_port)
-        if inode is not None:
-            pid = _pid_owning_socket(inode)
-            if pid is not None:
-                return pid
-        if attempt + 1 < max(1, int(attempts)):
-            time.sleep(max(0.0, float(delay_s)))
-    return None
-
-
-# The prctl guard library reports successful loopback connects as
-# (pid, local_port, family) 12-byte records on an inherited, CLOEXEC pipe.
-PEER_REPORT_FD_ENV = "HARNESS_PRCTL_GUARD_REPORT_FD"
-_PEER_REPORT_RECORD = struct.Struct("<III")
-
-
-class LoopbackPeerRegistry:
-    """Map loopback source ports to the process that opened them.
-
-    The LD_PRELOAD guard in the Pi process writes one record per successful
-    loopback connect over an inherited pipe. The guard sets FD_CLOEXEC on the
-    pipe in the constructor, so exec'd tool children cannot inherit (or forge)
-    their writes; a shell that bypasses the guard simply never registers and is
-    rejected by the allowlist.
-    """
-
-    def __init__(self, read_fd: int) -> None:
-        self._fd = int(read_fd)
-        self._lock = threading.Lock()
-        self._ports: dict[int, int] = {}
-        self._closed = False
-        self._thread = threading.Thread(target=self._read_loop,
-                                        name="pi-peer-registry", daemon=True)
-        self._thread.start()
-
-    def _read_loop(self) -> None:
-        buffer = b""
+def reap_orphaned_zombies(*, exclude_pids: set[int] | None = None) -> list[int]:
+    """Reap orphaned zombie children without stealing managed asyncio children."""
+    if not hasattr(os, "waitpid") or not hasattr(os, "WNOHANG"):
+        return []
+    with _managed_child_lock:
+        excluded = set(_managed_child_pids)
+    if exclude_pids:
+        excluded.update(int(pid) for pid in exclude_pids)
+    reaped: list[int] = []
+    if not excluded:
         while True:
             try:
-                chunk = os.read(self._fd, 4096)
+                pid, _status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
             except OSError:
                 break
-            if not chunk:
+            if pid <= 0:
                 break
-            buffer += chunk
-            while len(buffer) >= _PEER_REPORT_RECORD.size:
-                pid, port, _family = _PEER_REPORT_RECORD.unpack_from(buffer)
-                with self._lock:
-                    self._ports[port] = pid
-                buffer = buffer[_PEER_REPORT_RECORD.size:]
-        with self._lock:
-            self._closed = True
-
-    def lookup(self, port: int, *, wait_s: float = 0.2) -> int | None:
-        """PID that registered ``port``; short wait covers connect-report races."""
-        deadline = time.monotonic() + max(0.0, wait_s)
-        while True:
-            with self._lock:
-                pid = self._ports.get(int(port))
-                closed = self._closed
-            if pid is not None or closed or time.monotonic() >= deadline:
-                return pid
-            time.sleep(0.001)
-
-    def close(self) -> None:
+            reaped.append(pid)
+        return reaped
+    for pid in _zombie_child_pids(excluded):
         try:
-            os.close(self._fd)
-        except OSError:
+            reaped_pid, _status = os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            continue
+        if reaped_pid > 0:
+            reaped.append(reaped_pid)
+    return reaped
+
+
+def install_zombie_reaper(loop: asyncio.AbstractEventLoop | None = None,
+                          *, force: bool = False) -> Callable[[], None]:
+    """Install a SIGCHLD orphan zombie reaper when running as container PID 1."""
+    if not sys.platform.startswith("linux") or not hasattr(signal, "SIGCHLD"):
+        return lambda: None
+    if os.getpid() != 1 and not force:
+        return lambda: None
+    active_loop = loop or asyncio.get_running_loop()
+
+    def _on_sigchld() -> None:
+        reap_orphaned_zombies()
+
+    try:
+        active_loop.add_signal_handler(signal.SIGCHLD, _on_sigchld)
+    except (NotImplementedError, RuntimeError, ValueError):
+        return lambda: None
+
+    def _cleanup() -> None:
+        try:
+            active_loop.remove_signal_handler(signal.SIGCHLD)
+        except (NotImplementedError, RuntimeError, ValueError):
             pass
+        reap_orphaned_zombies()
+
+    return _cleanup
+
+
+def signal_process_group(pid: int | None, sig: int) -> bool:
+    """Signal a child's process group when isolated from our own, else ``pid``."""
+    if pid is None or int(pid) <= 0:
+        return False
+    target_pid = int(pid)
+    try:
+        pgid = os.getpgid(target_pid)
+        own_pgid = os.getpgrp()
+    except OSError:
+        pgid = -1
+        own_pgid = -1
+    if pgid > 1 and pgid != own_pgid and hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    try:
+        os.kill(target_pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False

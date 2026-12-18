@@ -231,6 +231,13 @@ class AgentLoop(AgentCore):
         return result
 
     async def _dispatch(self, name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
+        allowed_tools = {
+            item.get("function", {}).get("name")
+            for item in self.schemas
+            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+        }
+        if name not in allowed_tools:
+            raise PermissionError(f"Tool is not enabled for this agent: {name}")
         # Intent is durable before any side effect can happen.
         self._record_tool_intent(name, args, call_id)
         if name == "artifact_read":

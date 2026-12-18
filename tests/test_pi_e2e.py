@@ -33,6 +33,7 @@ import re
 import shutil
 import signal
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -42,9 +43,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SRC = REPO / "src"
-VENV_SITE_PACKAGES = REPO / ".venv" / "lib" / "python3.11" / "site-packages"
-PI_CLI = (REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
-          "pi-coding-agent" / "dist" / "bundle" / "cli.js")
+_venv_sites = sorted(REPO.glob(".venv/lib/python3.*/site-packages"))
+VENV_SITE_PACKAGES = (_venv_sites[0] if _venv_sites
+                      else Path(sysconfig.get_path("purelib") or ""))
+PI_CLI = Path(os.environ.get(
+    "HARNESS_PI_CLI",
+    str(REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
+        "pi-coding-agent" / "dist" / "bundle" / "cli.js"),
+))
 NODE = shutil.which("node")
 
 MODEL_API_KEY = "sk-pi-e2e-secret-that-must-never-leak"
@@ -182,7 +188,10 @@ class _PiE2EBase(unittest.IsolatedAsyncioTestCase):
         spec["role"] = role
         spec_path.write_text(json.dumps(spec), encoding="utf-8")
         spec_path.chmod(0o600)
-        pythonpath = os.pathsep.join([str(SRC), str(VENV_SITE_PACKAGES)])
+        pythonpath_entries = [str(SRC)]
+        if VENV_SITE_PACKAGES and VENV_SITE_PACKAGES.is_dir():
+            pythonpath_entries.append(str(VENV_SITE_PACKAGES))
+        pythonpath = os.pathsep.join(pythonpath_entries)
         environment = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "PYTHONPATH": pythonpath,
@@ -441,12 +450,7 @@ class PiE2ERuntimeTests(_PiE2EBase):
                 f"printf %s {PROOF_TEXT} > {PROOF_NAME}; "
                 "cat /proc/$PPID/environ > proc-env-copy.txt 2>/dev/null; "
                 "echo $? > proc-env-exit.txt; "
-                "target=${HARNESS_PI_BRIDGE_URL#http://}; "
-                "host=${target%%:*}; port=${target##*:}; "
-                "exec 3<>/dev/tcp/$host/$port 2>/dev/null; "
-                "printf 'GET /tool HTTP/1.0\r\n\r\n' >&3 2>/dev/null; "
-                "head -c 400 <&3 > peer-response.txt 2>/dev/null; "
-                "exec 3<&- 2>/dev/null; "
+                "env > envdump.txt; "
                 "echo done"
             )
             return {"chunks": [{
@@ -519,9 +523,9 @@ class PiE2ERuntimeTests(_PiE2EBase):
         self.assertEqual((self.workspace / "proc-env-copy.txt").read_bytes(), b"")
         self.assertNotEqual(
             (self.workspace / "proc-env-exit.txt").read_text().strip(), "0")
-        peer_response = (self.workspace / "peer-response.txt").read_bytes()
-        self.assertNotIn(b"HTTP/", peer_response)
-        self.assertNotIn(b"401", peer_response)
+        envdump = (self.workspace / "envdump.txt").read_text(encoding="utf-8")
+        self.assertNotIn("HARNESS_PI_BRIDGE_URL", envdump)
+        self.assertNotIn("HARNESS_PI_BOOTSTRAP_FD", envdump)
 
         # 4. Tool + model events are durable in the ledger with the bound actor.
         kinds = [event["kind"] for event in hub.events]
@@ -572,12 +576,9 @@ class PiE2ERuntimeTests(_PiE2EBase):
         # The Pi environment itself is no longer readable by a same-uid sibling
         # (checked live above), and Pi's local credential file was removed.
 
-        # 7. Loopback-only wiring: Pi's local credential file was removed after
-        #    the first authenticated request, and the redaction is ledgered.
+        # 7. AF_UNIX wiring: models.json is never written to disk at all.
         models_path = self.state / "home" / ".pi" / "agent" / "models.json"
         self.assertFalse(models_path.exists())
-        self.assertIn("pi_cli_auth_redacted",
-                      [event["kind"] for event in hub.events])
         system_prompt = (self.state / "system-prompt.txt").read_text(encoding="utf-8")
         self.assertEqual(hub.ready.get("prompt_sha256"),
                          hashlib.sha256(system_prompt.encode()).hexdigest())

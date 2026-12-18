@@ -40,7 +40,9 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from .pi_security import loopback_peer_pid
+from .pi_security import PeerCredGate, is_abstract_unix_socket
+
+_UMASK_LOCK = threading.Lock()
 
 # Conservative unknown-usage marker: the budget charges the admission-time
 # reservation when token usage cannot be established.
@@ -254,9 +256,7 @@ class ArtifactBudget:
             return
         limit = document.get("limit_bytes")
         used = document["used_bytes"]
-        if type(limit) is int and limit != self.max_bytes:
-            # A cap change across restarts must not credit the old usage away.
-            self.state_status = "limit_changed"
+        limit_changed = type(limit) is int and limit != self.max_bytes
         # Metadata projections are charged and may legitimately push usage
         # past the full-artifact cap; preserve the exact persisted total.
         self._used = used
@@ -266,7 +266,8 @@ class ArtifactBudget:
         self._pressure_recorded = bool(document.get("pressure_recorded"))
         if self._pressure_recorded and self._used < self.max_bytes:
             pass
-        self.state_status = "restored"
+        # A cap change across restarts must not credit the old usage away.
+        self.state_status = "limit_changed" if limit_changed else "restored"
 
     def _conservative_state(self, reason: str) -> None:
         # Fail-safe: a damaged marker means we cannot know how much was already
@@ -515,6 +516,71 @@ class _SSECapture:
         self._tool_calls: dict[int, dict[str, Any]] = {}
         self._tool_call_chars = 0
 
+    def _process_line(self, line: bytes) -> None:
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            return
+        data = line[5:].strip()
+        if not data:
+            return
+        if data == b"[DONE]":
+            self.done = True
+            return
+        try:
+            record = json.loads(data)
+        except (UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(record, dict):
+            return
+        self.chunks += 1
+        if isinstance(record.get("usage"), dict):
+            self.usage = dict(record["usage"])
+        model = record.get("model")
+        if isinstance(model, str) and model:
+            self.model = model
+        choices = record.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str):
+                self.finish_reason = reason
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            content = delta.get("content")
+            if isinstance(content, str) and content and not self.truncated:
+                self._content.append(content)
+                self._content_chars += len(content)
+                if self._content_chars > MAX_CAPTURE_CHARS:
+                    self.truncated = True
+            tool_calls = delta.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    index = call.get("index")
+                    if not isinstance(index, int):
+                        index = len(self._tool_calls)
+                    target = self._tool_calls.setdefault(
+                        index, {"id": None, "type": "function",
+                                "function": {"name": None, "arguments": ""}})
+                    if isinstance(call.get("id"), str):
+                        target["id"] = call["id"]
+                    function = call.get("function")
+                    if isinstance(function, dict):
+                        if isinstance(function.get("name"), str):
+                            target["function"]["name"] = function["name"]
+                        arguments = function.get("arguments")
+                        if isinstance(arguments, str):
+                            if self._tool_call_chars <= MAX_CAPTURE_CHARS:
+                                target["function"]["arguments"] += arguments
+                                self._tool_call_chars += len(arguments)
+                            else:
+                                self.truncated = True
+
     def feed(self, chunk: bytes) -> None:
         self._buffer += chunk
         while True:
@@ -522,69 +588,13 @@ class _SSECapture:
             if index < 0:
                 break
             line, self._buffer = self._buffer[:index], self._buffer[index + 1:]
-            line = line.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if not data:
-                continue
-            if data == b"[DONE]":
-                self.done = True
-                continue
-            try:
-                record = json.loads(data)
-            except (UnicodeDecodeError, ValueError):
-                continue
-            if not isinstance(record, dict):
-                continue
-            self.chunks += 1
-            if isinstance(record.get("usage"), dict):
-                self.usage = dict(record["usage"])
-            model = record.get("model")
-            if isinstance(model, str) and model:
-                self.model = model
-            choices = record.get("choices")
-            if not isinstance(choices, list):
-                continue
-            for choice in choices:
-                if not isinstance(choice, dict):
-                    continue
-                reason = choice.get("finish_reason")
-                if isinstance(reason, str):
-                    self.finish_reason = reason
-                delta = choice.get("delta")
-                if not isinstance(delta, dict):
-                    continue
-                content = delta.get("content")
-                if isinstance(content, str) and content and not self.truncated:
-                    self._content.append(content)
-                    self._content_chars += len(content)
-                    if self._content_chars > MAX_CAPTURE_CHARS:
-                        self.truncated = True
-                tool_calls = delta.get("tool_calls")
-                if isinstance(tool_calls, list):
-                    for call in tool_calls:
-                        if not isinstance(call, dict):
-                            continue
-                        index = call.get("index")
-                        if not isinstance(index, int):
-                            index = len(self._tool_calls)
-                        target = self._tool_calls.setdefault(
-                            index, {"id": None, "type": "function",
-                                    "function": {"name": None, "arguments": ""}})
-                        if isinstance(call.get("id"), str):
-                            target["id"] = call["id"]
-                        function = call.get("function")
-                        if isinstance(function, dict):
-                            if isinstance(function.get("name"), str):
-                                target["function"]["name"] = function["name"]
-                            arguments = function.get("arguments")
-                            if isinstance(arguments, str):
-                                if self._tool_call_chars <= MAX_CAPTURE_CHARS:
-                                    target["function"]["arguments"] += arguments
-                                    self._tool_call_chars += len(arguments)
-                                else:
-                                    self.truncated = True
+            self._process_line(line)
+
+    def finish(self) -> None:
+        """Flush a final SSE line that was not terminated by a trailing newline."""
+        if self._buffer:
+            line, self._buffer = self._buffer, b""
+            self._process_line(line)
 
     def document(self) -> dict[str, Any]:
         content = "".join(self._content)
@@ -608,12 +618,14 @@ class PiModelProxy:
                  agent_id: str, role: str = "player",
                  purpose: str = "agent_decision",
                  host: str = "127.0.0.1",
+                 socket_path: str | os.PathLike[str] | None = None,
                  transport: httpx.BaseTransport | None = None,
                  artifact_budget: ArtifactBudget | None = None,
                  client_api_key: str | None = None,
                  on_client_authenticated: Any = None,
                  allowed_peer_pid: int | None = None,
-                 peer_registry: Any = None) -> None:
+                 forwarder_token: str | None = None,
+                 upstream_api_key: str | None = None) -> None:
         if not isinstance(model, dict):
             raise ValueError("Pi model config must be an object")
         self.model = model
@@ -624,7 +636,8 @@ class PiModelProxy:
         if forwarder_socket is not None:
             if not isinstance(forwarder_socket, str) or not forwarder_socket:
                 raise ValueError("Pi model forwarder socket must be a path")
-            token = os.environ.get(ENV_MODEL_FORWARDER_TOKEN)
+            token = (forwarder_token if isinstance(forwarder_token, str) and forwarder_token
+                     else os.environ.get(ENV_MODEL_FORWARDER_TOKEN))
             if not isinstance(token, str) or not token:
                 raise ProxyInfraError(
                     "model forwarder token is missing from the runner environment")
@@ -643,6 +656,13 @@ class PiModelProxy:
         self.purpose = purpose if purpose in {"agent_decision", "observer_review",
                                               "context_compaction"} else "agent_decision"
         self.host = host
+        if socket_path is None:
+            self._socket_path: str | None = None
+        elif is_abstract_unix_socket(socket_path):
+            self._socket_path = str(socket_path)
+        else:
+            self._socket_path = str(Path(socket_path))
+        self.socket_path: str | None = self._socket_path
         if self.forwarder_socket is None:
             self._transport = transport
         timeout = model.get("timeout_s", DEFAULT_TIMEOUT_S)
@@ -651,14 +671,14 @@ class PiModelProxy:
         except (TypeError, ValueError):
             self.timeout_s = DEFAULT_TIMEOUT_S
         self.api_key_env = model.get("api_key_env")
+        self.upstream_api_key = (
+            str(upstream_api_key) if isinstance(upstream_api_key, str) and upstream_api_key
+            else None
+        )
         self.client_api_key = (str(client_api_key) if client_api_key else None)
         self._on_client_authenticated = on_client_authenticated
-        # Loopback peer allowlist: set to the spawned Pi CLI pid right after
-        # spawn; until then (startup race) connections are accepted.
-        self._allowed_peer_pid = (int(allowed_peer_pid) if allowed_peer_pid else None)
-        self._peer_registry = peer_registry
-        self._peer_registry_lock = threading.Lock()
-        self._peer_lock = threading.Lock()
+        # Fail-closed kernel SO_PEERCRED gate for AF_UNIX mode.
+        self._peer_gate = PeerCredGate(allowed_pid=allowed_peer_pid)
         self._client_authenticated = False
         self._auth_lock = threading.Lock()
         self.artifact_budget = (artifact_budget if artifact_budget is not None
@@ -674,20 +694,50 @@ class PiModelProxy:
         self.closed = False
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._socket_stat: os.stat_result | None = None
         self._http_client: httpx.Client | None = None
         self._http_client_lock = threading.Lock()
         self.base_url = ""
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> str:
-        """Bind on 127.0.0.1 with an OS-assigned port and serve in a thread."""
+        """Bind on AF_UNIX (preferred) or optional loopback TCP and serve."""
         if self._server is not None:
             return self.base_url
         handler_class = type("BoundProxyHandler", (_ProxyHandler,), {"proxy": self})
-        server = _ProxyHTTPServer((self.host, 0), handler_class)
-        port = int(server.server_address[1])
-        self._server = server
-        self.base_url = f"http://{self.host}:{port}/v1"
+        if self._socket_path is not None:
+            if is_abstract_unix_socket(self._socket_path):
+                server: ThreadingHTTPServer = _ProxyUnixHTTPServer(
+                    self._socket_path, handler_class)
+            else:
+                path = Path(self._socket_path)
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    existing = path.lstat()
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if not stat.S_ISSOCK(existing.st_mode):
+                        raise ValueError("model proxy socket path is occupied by a non-socket")
+                    path.unlink()
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o077)
+                    try:
+                        server = _ProxyUnixHTTPServer(str(path), handler_class)
+                    finally:
+                        os.umask(old_umask)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                self._socket_stat = path.lstat()
+            self._server = server
+            self.base_url = "http://mcproxy.invalid/v1"
+        else:
+            server = _ProxyHTTPServer((self.host, 0), handler_class)
+            port = int(server.server_address[1])
+            self._server = server
+            self.base_url = f"http://{self.host}:{port}/v1"
         thread = threading.Thread(target=server.serve_forever,
                                   kwargs={"poll_interval": 0.1},
                                   name="pi-model-proxy", daemon=True)
@@ -732,6 +782,18 @@ class PiModelProxy:
         thread, self._thread = self._thread, None
         if thread is not None and thread.is_alive():
             thread.join(timeout=5)
+        saved, self._socket_stat = self._socket_stat, None
+        if saved is not None and self._socket_path and not is_abstract_unix_socket(self._socket_path):
+            path = Path(self._socket_path)
+            try:
+                current = path.lstat()
+            except FileNotFoundError:
+                current = None
+            if current is not None and current.st_dev == saved.st_dev and current.st_ino == saved.st_ino:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
 
     def __enter__(self) -> "PiModelProxy":
         self.start()
@@ -805,49 +867,25 @@ class PiModelProxy:
         with self._lock:
             self.ledger_errors += 1
 
-    # -- loopback peer allowlist ----------------------------------------
+    # -- AF_UNIX SO_PEERCRED allowlist ----------------------------------
     def set_allowed_peer_pid(self, pid: int | None) -> None:
-        with self._peer_lock:
-            self._allowed_peer_pid = int(pid) if pid else None
-
-    def set_peer_registry(self, registry: Any) -> None:
-        with self._peer_registry_lock:
-            self._peer_registry = registry
+        self._peer_gate.set_allowed_pid(pid)
 
     @property
     def allowed_peer_pid(self) -> int | None:
-        with self._peer_lock:
-            return self._allowed_peer_pid
+        return self._peer_gate.allowed_pid
 
     def peer_allowed(self, connection: Any) -> bool:
-        """True when the TCP peer is the spawned Pi process (or before spawn)."""
-        allowed = self.allowed_peer_pid
-        if allowed is None:
+        """Verify peer identity via kernel SO_PEERCRED (fail-closed on UDS)."""
+        if self._socket_path is not None:
+            return self._peer_gate.peer_allowed(connection)
+        # Optional loopback TCP mode (used only by legacy unit tests when
+        # socket_path is None): allow only when no PID allowlist was requested.
+        if self._peer_gate.allowed_pid is None:
             return True
-        with self._peer_registry_lock:
-            registry = self._peer_registry
-        peer_pid = None
-        if registry is not None:
-            try:
-                peer_pid = registry.lookup(int(connection.getpeername()[1]))
-            except (OSError, TypeError, ValueError):
-                peer_pid = None
-        if peer_pid is None:
-            # Fallback for dumpable peers / tests without the LD_PRELOAD guard.
-            peer_pid = loopback_peer_pid(connection)
-        return peer_pid == allowed
+        return False
 
     # -- HTTP handling --------------------------------------------------
-    def rearm_client_auth_scrub(self) -> None:
-        """Re-arm the one-shot auth-file scrub after an in-place Pi rotation.
-
-        Pi's new_session keeps the process and model registry alive, but it may
-        need the loopback models.json again to bind a model. Re-write that file
-        before new_session, then scrub it after the first authenticated model
-        request of the fresh session.
-        """
-        with self._auth_lock:
-            self._client_authenticated = False
 
     def _authenticate_client(self, handler: "_ProxyHandler") -> bool:
         """Validate the per-run Pi CLI credential on local model requests.
@@ -991,12 +1029,14 @@ class PiModelProxy:
 
         turn = self._next_turn()
         started = time.monotonic()
-        usage: dict[str, Any] = dict(UNKNOWN_USAGE)
+        usage: dict[str, Any] = dict(ZERO_USAGE)
         response_document: dict[str, Any] | None = None
         sent = False
         client_gone = False
         response_started = False
         stream_error: BaseException | None = None
+        upstream_error_status: int | None = None
+        upstream_error_excerpt = ""
         try:
             # 3. Durable request evidence before invoking the provider. A ledger
             #    failure is fail-closed: never spend budget without the record.
@@ -1023,7 +1063,10 @@ class PiModelProxy:
                 # never enters the runner container environment.
                 headers[FORWARDER_TOKEN_HEADER] = self.forwarder_token
             else:
-                api_key = os.environ.get(str(self.api_key_env)) if self.api_key_env else None
+                api_key = (
+                    self.upstream_api_key
+                    or (os.environ.get(str(self.api_key_env)) if self.api_key_env else None)
+                )
                 if api_key:
                     headers["authorization"] = "Bearer " + api_key
             try:
@@ -1034,9 +1077,11 @@ class PiModelProxy:
                     with client.stream("POST", self.upstream_url, content=encoded,
                                        headers=headers) as response:
                         sent = True
+                        usage = dict(UNKNOWN_USAGE)
                         content_type = response.headers.get("content-type", "")
                         if response.status_code >= 400:
                             self._note_upstream_error(response.status_code)
+                            upstream_error_status = response.status_code
                             # No completion was produced; do not charge the
                             # worst-case reservation for the failed attempt.
                             usage = dict(ZERO_USAGE)
@@ -1044,9 +1089,9 @@ class PiModelProxy:
                             for chunk in response.iter_bytes():
                                 if len(payload) < 256 * 1024:
                                     payload += chunk[:256 * 1024 - len(payload)]
-                            response_document = {"upstream_status": response.status_code,
-                                                 "body_excerpt":
-                                                     payload.decode("utf-8", errors="replace")[:4000]}
+                            upstream_error_excerpt = payload.decode(
+                                "utf-8", errors="replace")[:400]
+                            response_document = None
                             handler._send_raw(response.status_code,
                                               {"content-type": "application/json",
                                                "connection": "close"},
@@ -1070,6 +1115,7 @@ class PiModelProxy:
                                 # HTTP response would corrupt Pi's SSE parser.
                                 stream_error = exc
                                 self._note_upstream_error(None)
+                            capture.finish()
                             if stream_error is None and not capture.done:
                                 stream_error = RuntimeError(
                                     "upstream SSE stream ended before the [DONE] terminator")
@@ -1118,18 +1164,23 @@ class PiModelProxy:
                 return
         finally:
             latency_ms = (time.monotonic() - started) * 1000
-            # 5. Settle exactly once. Unknown usage is conservative (the budget
-            #    charges the admission-time reservation).
-            settle_usage = dict(usage) if isinstance(usage, dict) else dict(UNKNOWN_USAGE)
-            if client_gone:
+            # 5. Settle exactly once. Pre-send failures (sent=False) never
+            #    incurred upstream work and settle ZERO_USAGE; sent failures
+            #    settle conservative UNKNOWN_USAGE (except explicit HTTP >= 400
+            #    which already set ZERO_USAGE).
+            if not sent:
+                settle_usage = dict(ZERO_USAGE)
+            elif client_gone:
                 settle_usage = dict(UNKNOWN_USAGE)
+            else:
+                settle_usage = dict(usage) if isinstance(usage, dict) else dict(UNKNOWN_USAGE)
             try:
                 self._call("budget.settle", {"reservation_id": reservation,
                                              "usage": settle_usage})
             except Exception:
                 self._note_ledger_error()
             if sent and not client_gone and response_document is not None \
-                    and stream_error is None:
+                    and stream_error is None and upstream_error_status is None:
                 try:
                     response_ref = self._put_artifact(response_document,
                                                       MAX_RESPONSE_ARTIFACT_BYTES,
@@ -1140,13 +1191,31 @@ class PiModelProxy:
                         "role": self.role, "reservation_id": reservation, "runtime": "pi"})
                 except Exception:
                     self._note_ledger_error()
-            elif sent and not client_gone:
+            elif upstream_error_status is not None and not client_gone:
                 try:
-                    error = stream_error
                     self._append("model_error", {
                         "turn": turn,
                         "runtime": "pi",
-                        "phase": "upstream_stream",
+                        "phase": "upstream_http",
+                        "status_code": upstream_error_status,
+                        "error": f"HTTP{upstream_error_status}",
+                        "message": (upstream_error_excerpt
+                                    or f"upstream model returned HTTP {upstream_error_status}"),
+                        "latency_ms": round(latency_ms, 3),
+                        "purpose": self.purpose,
+                        "role": self.role,
+                        "reservation_id": reservation,
+                    })
+                except Exception:
+                    self._note_ledger_error()
+            elif (sent or stream_error is not None) and not client_gone:
+                try:
+                    error = stream_error
+                    phase = "upstream_stream" if sent else "upstream_request"
+                    self._append("model_error", {
+                        "turn": turn,
+                        "runtime": "pi",
+                        "phase": phase,
                         "error": type(error).__name__ if error is not None else "IncompleteUpstreamStream",
                         "message": (str(error)[:300] if error is not None else
                                     "upstream stream ended before completion"),
@@ -1163,6 +1232,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     proxy: "PiModelProxy"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(max(30.0, self.proxy.timeout_s + 30.0))
+        except OSError:
+            pass
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix"
 
     def log_message(self, *_args: Any) -> None:
         # Never log request/response bodies or headers: they can contain
@@ -1207,7 +1288,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("cache-control", "no-cache")
-        self.send_header("connection", "keep-alive")
+        self.send_header("connection", "close" if self.close_connection else "keep-alive")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
 
@@ -1243,11 +1324,34 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+class _ProxyUnixHTTPServer(_ProxyHTTPServer):
+    """Proxy HTTP server bound to an AF_UNIX socket (abstract or filesystem)."""
+
+    address_family = socket.AF_UNIX
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "mcproxy.invalid"
+        self.server_port = 0
+
+
 class _ForwarderHandler(BaseHTTPRequestHandler):
     """One HTTP request relayed to the configured provider by the host."""
 
     protocol_version = "HTTP/1.1"
     forwarder: "PiModelForwarder"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(max(30.0, self.forwarder.timeout_s + 30.0))
+        except OSError:
+            pass
+
+    def address_string(self) -> str:
+        if isinstance(self.client_address, tuple) and self.client_address:
+            return str(self.client_address[0])
+        return "unix"
 
     def log_message(self, *_args: Any) -> None:
         return
@@ -1311,6 +1415,12 @@ class _ThreadingUnixHTTPServer(ThreadingHTTPServer):
         self.server_name = "model-forwarder"
         self.server_port = 0
 
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class PiModelForwarder:
     """Loopback-free egress allowlist for Pi runner containers.
@@ -1364,6 +1474,16 @@ class PiModelForwarder:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._socket_stat: os.stat_result | None = None
+        self._http_client: httpx.Client | None = None
+        self._http_client_lock = threading.Lock()
+
+    def _upstream_client(self) -> httpx.Client:
+        with self._http_client_lock:
+            if self._http_client is None:
+                self._http_client = httpx.Client(
+                    timeout=self.timeout_s, transport=self._transport,
+                    trust_env=False)
+            return self._http_client
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> str:
@@ -1390,7 +1510,12 @@ class PiModelForwarder:
             path.unlink()
         handler_class = type("BoundForwarderHandler", (_ForwarderHandler,),
                              {"forwarder": self})
-        server = _ThreadingUnixHTTPServer(str(path), handler_class)
+        with _UMASK_LOCK:
+            old_umask = os.umask(0o077)
+            try:
+                server = _ThreadingUnixHTTPServer(str(path), handler_class)
+            finally:
+                os.umask(old_umask)
         os.chmod(path, 0o600)
         if self.owner_uid is not None and self.owner_gid is not None:
             try:
@@ -1406,6 +1531,13 @@ class PiModelForwarder:
         return str(path)
 
     def stop(self) -> None:
+        with self._http_client_lock:
+            client, self._http_client = self._http_client, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
         server, self._server = self._server, None
         if server is not None:
             try:
@@ -1473,11 +1605,9 @@ class PiModelForwarder:
             headers["authorization"] = "Bearer " + api_key
         response_started = False
         try:
-            with httpx.Client(timeout=self.timeout_s, transport=self._transport,
-                              trust_env=False) as client:
+            with contextlib.nullcontext(self._upstream_client()) as client:
                 with client.stream("POST", self.upstream_url, content=raw,
                                    headers=headers) as response:
-                    response_started = True
                     content_type = response.headers.get("content-type", "")
                     if response.status_code >= 400:
                         payload = bytearray()
@@ -1485,12 +1615,14 @@ class PiModelForwarder:
                             if len(payload) < self.max_response_bytes:
                                 payload.extend(
                                     chunk[:self.max_response_bytes - len(payload)])
+                        response_started = True
                         handler._send_raw(
                             response.status_code,
                             {"content-type": content_type or "application/json",
                              "content-length": str(len(payload))}, bytes(payload))
                         return
                     if "text/event-stream" in content_type.lower():
+                        response_started = True
                         handler._send_stream_headers(content_type)
                         try:
                             for chunk in response.iter_bytes():
@@ -1502,11 +1634,14 @@ class PiModelForwarder:
                     else:
                         payload = bytearray()
                         for chunk in response.iter_bytes():
-                            if len(payload) < self.max_response_bytes:
-                                payload.extend(
-                                    chunk[:self.max_response_bytes - len(payload)])
-                            if len(payload) >= self.max_response_bytes:
-                                break
+                            if len(payload) + len(chunk) > self.max_response_bytes:
+                                response_started = True
+                                handler._send_json(502, {
+                                    "error": {"message": "upstream model response exceeded size limit",
+                                              "type": "upstream_error"}})
+                                return
+                            payload.extend(chunk)
+                        response_started = True
                         handler._send_raw(200, {
                             "content-type": content_type or "application/json",
                             "content-length": str(len(payload))}, bytes(payload))

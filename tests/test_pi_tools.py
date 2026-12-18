@@ -34,8 +34,11 @@ from minecraft_harness.pi_tool_bridge import PiToolBridge
 
 REPO = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = REPO / "src"
-PI_CLI = (REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
-          "pi-coding-agent" / "dist" / "bundle" / "cli.js")
+PI_CLI = Path(os.environ.get(
+    "HARNESS_PI_CLI",
+    str(REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
+        "pi-coding-agent" / "dist" / "bundle" / "cli.js"),
+))
 HAVE_PI_RUNTIME = shutil.which("node") is not None and PI_CLI.is_file()
 
 TOKEN = "pi-tools-test-token"
@@ -501,13 +504,18 @@ class PiToolsExtensionRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 class BridgePeerAllowlistTests(unittest.TestCase):
     def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.socket_path = Path(self.temp.name) / "bridge.sock"
         self.rpc = FakeBridgeRpc()
-        self.bridge = PiToolBridge(self.rpc, agent_id="player1")
+        self.bridge = PiToolBridge(self.rpc, agent_id="player1",
+                                   socket_path=self.socket_path)
         self.bridge.start()
         self.addCleanup(self.bridge.stop)
 
     def _post(self) -> httpx.Response:
-        client = httpx.Client(trust_env=False, timeout=5)
+        client = httpx.Client(transport=httpx.HTTPTransport(uds=str(self.socket_path)),
+                              trust_env=False, timeout=5)
         try:
             return client.post(self.bridge.base_url + "/tool",
                                json={"tool": "memory_list", "arguments": {}},

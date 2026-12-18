@@ -45,6 +45,61 @@ class WebTools:
             # Metering must never raise into the agent loop or stop the run.
             return False
 
+    def _web_budget_exhausted(self) -> bool:
+        """Non-consuming pre-check so exhausted caps never trigger DNS."""
+        if self.budget is None:
+            return False
+        config = getattr(self.budget, "config", None)
+        state = getattr(self.budget, "state", None)
+        if not isinstance(config, dict) or not isinstance(state, dict):
+            return False
+        cap = config.get("max_web_calls")
+        if cap is None:
+            return False
+        try:
+            cap_value = int(cap)
+            current = int(state.get("web_calls", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        return current >= cap_value
+
+    @staticmethod
+    def _is_public_ip(address: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return bool(
+            ip.is_global
+            and not ip.is_multicast
+            and not ip.is_private
+            and not ip.is_loopback
+            and not ip.is_link_local
+            and not ip.is_reserved
+            and not ip.is_unspecified
+        )
+
+    @staticmethod
+    def _is_deepseek_host(hostname: str | None) -> bool:
+        return isinstance(hostname, str) and hostname.lower() == "api.deepseek.com"
+
+    @staticmethod
+    def _validate_service_url(url: Any, label: str) -> Any:
+        if not isinstance(url, str) or not url or len(url) > 4096:
+            raise ValueError(f"Configured {label} URL is invalid")
+        parsed = urlsplit(url)
+        local_adapter = (
+            parsed.scheme == "http"
+            and parsed.hostname in {"127.0.0.1", "localhost"}
+            and parsed.port not in (None, 443)
+        )
+        if (parsed.scheme != "https" and not local_adapter) or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+            raise ValueError(f"Configured {label} service requires HTTPS, or loopback HTTP for an operator-local adapter")
+        return parsed
+
     def _key(self, variable):
         if not variable:
             return None
@@ -93,13 +148,9 @@ class WebTools:
         if not isinstance(query, str) or not 1 <= len(query) <= 1000:
             raise ValueError("Search query must contain 1 to 1000 characters")
         url = self.config["search_url"]
-        parsed = urlsplit(url)
-        local_search = (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
-                        and parsed.port not in (None, 443))
-        if (parsed.scheme != "https" and not local_search) or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
-            raise ValueError("Configured search service requires HTTPS, or loopback HTTP for an operator-local adapter")
+        parsed = self._validate_service_url(url, "search")
         headers = {"content-type": "application/json"}
-        official = self.provider == "deepseek" or "api.deepseek.com" in (parsed.hostname or "")
+        official = self.provider == "deepseek" or self._is_deepseek_host(parsed.hostname)
         if official:
             if len(query) > 128:
                 return {"status": "unavailable", "backend": "deepseek-search",
@@ -113,7 +164,7 @@ class WebTools:
                         "reason": "web call budget exhausted"}
             payload = {"query": query, "count": self.count, "need_content": self.need_content}
             document = await self._official(url, payload, self.api_key_env, "deepseek-search")
-            if document.get("status") == "unavailable":
+            if document.get("status") in {"unavailable", "oversize"}:
                 return document
             results = document.get("results")
             if not isinstance(results, list):
@@ -149,9 +200,10 @@ class WebTools:
                 or parsed.fragment or parsed.port not in (None, 443)
                 or parsed.hostname.lower() not in self.allowed_hosts):
             raise PermissionError("Fetch requires an explicitly allowed public HTTPS host")
-        if self.provider == "deepseek" or "api.deepseek.com" in (parsed.hostname or ""):
+        if self.provider == "deepseek" or self._is_deepseek_host(parsed.hostname):
             if not self.fetch_url:
                 return {"status": "unavailable", "backend": "deepseek-fetch", "reason": "Fetch API URL is unset"}
+            self._validate_service_url(self.fetch_url, "fetch")
             if not self._key(self.fetch_key_env):
                 return {"status": "unavailable", "backend": "deepseek-fetch",
                         "reason": "API key is unset"}
@@ -159,12 +211,12 @@ class WebTools:
                 return {"status": "unavailable", "capability": "web_fetch",
                         "reason": "web call budget exhausted"}
             document = await self._official(self.fetch_url, {"url": url}, self.fetch_key_env, "deepseek-fetch")
-            if document.get("status") == "unavailable":
+            if document.get("status") in {"unavailable", "oversize"}:
                 return document
             return {"status": "ok", "backend": "deepseek-fetch", "source": url,
                     "title": str(document.get("title", ""))[:1000],
                     "content": str(document.get("content", ""))}
-        if not self._admit("web_fetch"):
+        if self._web_budget_exhausted():
             return {"status": "unavailable", "capability": "web_fetch",
                     "reason": "web call budget exhausted"}
         try:
@@ -172,8 +224,11 @@ class WebTools:
                 parsed.hostname, 443, type=socket.SOCK_STREAM), self.timeout_s)
         except (OSError, TimeoutError):
             return {"status": "unavailable", "source": url, "error": "Reference hostname could not be resolved"}
-        if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
+        if not addresses or any(not self._is_public_ip(item[4][0]) for item in addresses):
             raise PermissionError("Private or local fetch destinations are forbidden")
+        if not self._admit("web_fetch"):
+            return {"status": "unavailable", "capability": "web_fetch",
+                    "reason": "web call budget exhausted"}
         # Use the already-validated address, retaining Host and TLS SNI. A second
         # DNS resolution must not rebind the request to a private destination.
         address = addresses[0][4][0]

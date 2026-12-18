@@ -37,13 +37,25 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
 from .agents.prompts import paper_player_prompt, player_prompt
-from .pi_security import (CredentialHygieneError, LoopbackPeerRegistry,
-                          PEER_REPORT_FD_ENV, harden_process_credentials)
+from .pi_security import (
+    CredentialHygieneError,
+    ENV_PRCTL_GUARD_SO,
+    ensure_prctl_guard_so,
+    harden_process_credentials,
+    install_zombie_reaper,
+    make_pi_ipc_socket_path,
+    prctl_guard_source_path,
+    read_stdin_secrets_envelope,
+    register_managed_child_pid,
+    signal_process_group,
+    sign_runner_result,
+    unregister_managed_child_pid,
+)
 from .pi_model_proxy import (ArtifactBudget, PiModelProxy,
                              budgeted_artifact_text)
 from .pi_tool_bridge import PiToolBridge
@@ -64,9 +76,9 @@ ENV_RUNNER_RPC_TIMEOUT_S = "HARNESS_RUNNER_RPC_TIMEOUT_S"
 ENV_PI_CLI = "HARNESS_PI_CLI"
 ENV_PI_CONTEXT_WINDOW = "HARNESS_PI_CONTEXT_WINDOW"
 ENV_NODE = "HARNESS_NODE"
-# The bridge token is passed through an inherited one-shot FD; only the FD
-# number (not a secret) is in the Pi environment.
-ENV_PI_BRIDGE_TOKEN_FD = "HARNESS_PI_BRIDGE_TOKEN_FD"
+# The AF_UNIX sockets, per-run tokens, and model descriptor arrive through ONE
+# inherited one-shot pipe FD; only the FD number (never a secret) is in env.
+ENV_PI_BOOTSTRAP_FD = "HARNESS_PI_BOOTSTRAP_FD"
 _PI_PRCTL_GUARD_FILENAME = "prctl_guard.so"
 # Provider apiKeys under these command-line environment entries are secrets and
 # stay out of the Pi environment: the mc wrapper sources them from a 0600 file.
@@ -184,19 +196,35 @@ class PiEnvironment:
     role: str
     spec_path: Path
     run_id: str | None = None
+    model_forwarder_token: str | None = None
+    upstream_api_key: str | None = None
+    upstream_api_key_env: str | None = None
+    cli_secrets: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def from_environment(cls, environment: Mapping[str, str]) -> "PiEnvironment":
+    def from_environment(
+        cls,
+        environment: Mapping[str, str],
+        *,
+        secrets_envelope: Mapping[str, Any] | None = None,
+    ) -> "PiEnvironment":
         raw: dict[str, str] = {}
-        for name in (ENV_RUNNER_SOCKET, ENV_RUNNER_TOKEN, ENV_RUNNER_AGENT,
+        for name in (ENV_RUNNER_SOCKET, ENV_RUNNER_AGENT,
                      ENV_RUNNER_ROLE, ENV_RUNNER_SPEC):
             value = environment.get(name)
             if not isinstance(value, str) or not value:
                 raise PiRunnerError(f"Missing required runner environment variable {name}")
             raw[name] = value
+        if secrets_envelope is not None:
+            token = secrets_envelope.get("runner_token")
+            if not isinstance(token, str) or not token:
+                raise PiRunnerError("Missing runner_token in stdin secret envelope")
+        else:
+            token = environment.get(ENV_RUNNER_TOKEN)
+            if not isinstance(token, str) or not token:
+                raise PiRunnerError(f"Missing required runner environment variable {ENV_RUNNER_TOKEN}")
         socket_path = _absolute_path(raw[ENV_RUNNER_SOCKET], ENV_RUNNER_SOCKET)
         spec_path = _absolute_path(raw[ENV_RUNNER_SPEC], ENV_RUNNER_SPEC)
-        token = raw[ENV_RUNNER_TOKEN]
         if len(token) > MAX_TOKEN_CHARS or "\x00" in token:
             raise PiRunnerError("HARNESS_RUNNER_TOKEN is not a usable token")
         agent_id = raw[ENV_RUNNER_AGENT]
@@ -208,8 +236,38 @@ class PiEnvironment:
         run_id = environment.get(ENV_RUNNER_RUN_ID)
         if run_id is not None and not isinstance(run_id, str):
             raise PiRunnerError("HARNESS_RUNNER_RUN_ID must be a string")
-        return cls(socket_path=socket_path, token=token, agent_id=agent_id,
-                   role=role, spec_path=spec_path, run_id=run_id or None)
+
+        model_forwarder_token: str | None = None
+        upstream_api_key: str | None = None
+        upstream_api_key_env: str | None = None
+        cli_secrets: dict[str, str] = {}
+        if secrets_envelope is not None:
+            raw_fwd = secrets_envelope.get("model_forwarder_token")
+            if raw_fwd is not None:
+                if not isinstance(raw_fwd, str) or len(raw_fwd) > MAX_TOKEN_CHARS or "\x00" in raw_fwd:
+                    raise PiRunnerError("Invalid model_forwarder_token in stdin secret envelope")
+                if raw_fwd:
+                    model_forwarder_token = raw_fwd
+            raw_key = secrets_envelope.get("upstream_api_key")
+            if raw_key is not None:
+                if not isinstance(raw_key, str) or len(raw_key) > MAX_TOKEN_CHARS or "\x00" in raw_key:
+                    raise PiRunnerError("Invalid upstream_api_key in stdin secret envelope")
+                if raw_key:
+                    upstream_api_key = raw_key
+            raw_key_env = secrets_envelope.get("upstream_api_key_env")
+            if isinstance(raw_key_env, str) and raw_key_env:
+                upstream_api_key_env = raw_key_env
+            raw_cli_secrets = secrets_envelope.get("cli_secrets")
+            if raw_cli_secrets is not None:
+                cli_secrets = _validate_cli_environment(raw_cli_secrets)
+        return cls(
+            socket_path=socket_path, token=token, agent_id=agent_id,
+            role=role, spec_path=spec_path, run_id=run_id or None,
+            model_forwarder_token=model_forwarder_token,
+            upstream_api_key=upstream_api_key,
+            upstream_api_key_env=upstream_api_key_env,
+            cli_secrets=cli_secrets,
+        )
 
 
 @dataclass(frozen=True)
@@ -326,7 +384,12 @@ def _validate_spec(document: Any, environment: PiEnvironment) -> PiSpec:
     pi_cli = _resolve_pi_cli(document.get("pi_cli"))
     context_window = document.get("pi_context_window")
     if context_window is None:
-        context_window = os.environ.get(ENV_PI_CONTEXT_WINDOW)
+        raw_window = os.environ.get(ENV_PI_CONTEXT_WINDOW)
+        if raw_window is not None and raw_window != "":
+            try:
+                context_window = int(raw_window)
+            except ValueError:
+                raise PiRunnerError("HARNESS_PI_CONTEXT_WINDOW must be an integer") from None
     if context_window is None:
         context_window = DEFAULT_PI_CONTEXT_WINDOW
     if (isinstance(context_window, bool)
@@ -477,8 +540,8 @@ def _system_prompt(spec: PiSpec) -> str:
     return base.rstrip() + "\n\n" + _pi_environment_appendix(spec)
 
 
-def _models_document(spec: PiSpec, proxy_base_url: str,
-                     api_key: str = "mcproxy-local") -> dict[str, Any]:
+def _pi_model_descriptor(spec: Any, proxy_base_url: str = "http://mcproxy.invalid/v1") -> dict[str, Any]:
+    """Build the in-memory Pi model descriptor registered via mc-ipc.js."""
     prices = spec.pi_model.get("prices_per_million")
     prices = prices if isinstance(prices, dict) else {}
 
@@ -489,16 +552,18 @@ def _models_document(spec: PiSpec, proxy_base_url: str,
         return float(value)
 
     model_id = str(spec.pi_model["model"])
-    model = {
+    model: dict[str, Any] = {
         "id": model_id,
         "name": str(spec.pi_model.get("name") or model_id),
+        "api": "openai-completions",
+        "provider": "mcproxy",
+        "baseUrl": proxy_base_url,
         "reasoning": False,
         "input": ["text"],
         "cost": {"input": price("input"), "output": price("output"),
                  "cacheRead": price("cacheRead"), "cacheWrite": price("cacheWrite")},
         "contextWindow": spec.pi_context_window,
         "maxTokens": spec.pi_model["max_output_tokens"],
-        # The proxy is loopback, so Pi cannot auto-detect DeepSeek from the URL.
         # Pin the compatibility flags the upstream API needs and forward the
         # operator's extra_body (for example DeepSeek thinking disabled) as
         # samplingParams, which Pi merges into every OpenAI-compatible request.
@@ -515,12 +580,16 @@ def _models_document(spec: PiSpec, proxy_base_url: str,
             model["samplingParams"] = json.loads(json.dumps(extra_body, allow_nan=False))
         except (TypeError, ValueError):
             pass
+    return model
+
+
+def _models_document(spec: Any, proxy_base_url: str,
+                     api_key: str = "mcproxy-local") -> dict[str, Any]:
+    """Legacy helper retained for unit inspection; never written to disk."""
+    model = _pi_model_descriptor(spec, proxy_base_url)
     return {"providers": {"mcproxy": {
         "baseUrl": proxy_base_url,
         "api": "openai-completions",
-        # Random per-run loopback credential validated by PiModelProxy. It is
-        # not an upstream secret: the file is deleted after the first
-        # authenticated request so a model-directed shell cannot reuse it.
         "apiKey": api_key,
         "models": [model],
     }}}
@@ -554,13 +623,29 @@ def _mc_wrapper_text(python_executable: str, env_path: Path) -> str:
     )
 
 
-def _create_bridge_token_fd(token: str) -> int:
-    """Pipe the bridge token to the Pi child as an inheritable read FD."""
+def _create_bootstrap_fd(payload: Mapping[str, Any]) -> int:
+    """Pipe the AF_UNIX IPC bootstrap JSON to Pi as one inheritable read FD."""
+    encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     read_fd, write_fd = os.pipe()
     try:
-        os.write(write_fd, (str(token) + "\n").encode("utf-8"))
+        view = memoryview(encoded)
+        offset = 0
+        while offset < len(view):
+            written = os.write(write_fd, view[offset:])
+            if written <= 0:
+                raise PiRunnerError("failed to write Pi bootstrap pipe")
+            offset += written
+    except BaseException:
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        raise
     finally:
-        os.close(write_fd)
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
     os.set_inheritable(read_fd, True)
     return read_fd
 
@@ -701,7 +786,7 @@ def apply_session_retention(session_dir: Path, *, max_bytes: int,
     if total > max_bytes and len(survivors) == 1:
         newest = survivors[0]
         archive_root = _archive_root(state_root)
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
         destination_dir = archive_root / stamp
         try:
             destination_dir.mkdir(parents=True, exist_ok=True)
@@ -836,7 +921,7 @@ def _archive_session_path(path: Path, session_dir: Path,
     """Atomically move one Pi session JSONL into the bounded archive."""
     metadata = path.stat()
     archive_root = _archive_root(state_root)
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
     destination_dir = archive_root / stamp
     destination_dir.mkdir(parents=True, exist_ok=True)
     relative = path.relative_to(session_dir)
@@ -1016,7 +1101,7 @@ def _write_private(path: Path, text: str, mode: int = 0o600) -> None:
 
 
 def _child_environment(spec: PiSpec, *, home: Path, bin_dir: Path,
-                       tmp_dir: Path, bridge_url: str,
+                       tmp_dir: Path, bridge_url: str = "",
                        preload_guard: Path | None = None) -> dict[str, str]:
     parent = os.environ
     environment: dict[str, str] = {}
@@ -1031,11 +1116,10 @@ def _child_environment(spec: PiSpec, *, home: Path, bin_dir: Path,
     environment["PATH"] = str(bin_dir) + os.pathsep + environment.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     environment["HOME"] = str(home)
     environment["TMPDIR"] = str(tmp_dir)
-    # Pi only talks to the loopback proxy: do not route that through an
-    # operator HTTP proxy, and never inherit one for model traffic.
+    # Never inherit an operator HTTP proxy into the Pi child process.
     no_proxy = parent.get("NO_PROXY") or parent.get("no_proxy") or ""
     entries = [item.strip() for item in no_proxy.split(",") if item.strip()]
-    for host in ("127.0.0.1", "localhost", "::1"):
+    for host in ("127.0.0.1", "localhost", "::1", "mcproxy.invalid", "mcbridge.invalid"):
         if host not in entries:
             entries.append(host)
     environment["NO_PROXY"] = ",".join(entries)
@@ -1059,7 +1143,6 @@ def _child_environment(spec: PiSpec, *, home: Path, bin_dir: Path,
             parts.append(existing_preload)
         environment["LD_PRELOAD"] = ":".join(parts)
     environment.update({
-        "HARNESS_PI_BRIDGE_URL": bridge_url,
         "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
         "PI_OFFLINE": "1",
         "PI_SKIP_VERSION_CHECK": "1",
@@ -1096,20 +1179,37 @@ def _pi_extension_path(spec: PiSpec) -> Path:
     return fallback
 
 
-def _prctl_guard_path(spec: PiSpec) -> Path | None:
-    """Locate the LD_PRELOAD prctl guard inside the pinned pi_runtime tree.
+def _prctl_guard_path(spec: Any) -> Path | None:
+    """Resolve or compile the LD_PRELOAD ``PR_SET_DUMPABLE=0`` guard on Linux.
 
-    The guard fires a constructor after execve so the Pi CLI (and every child it
-    spawns) becomes non-dumpable, which no pre-exec hook can achieve. Missing
-    guard is non-fatal: credential isolation still relies on env scrubbing.
+    In container mode, the host compiles ``prctl_guard.c`` and bind-mounts the
+    ``.so`` read-only via ``HARNESS_PRCTL_GUARD_SO``. Outside containers, the
+    runner compiles ``prctl_guard.c`` on demand into a cache directory outside
+    ``pi_runtime/``. On Linux, any missing/broken guard fails closed.
     """
+    if not sys.platform.startswith("linux"):
+        return None
+    env_guard = os.environ.get(ENV_PRCTL_GUARD_SO)
+    if env_guard:
+        path = Path(env_guard)
+        if path.is_file() and not path.is_symlink():
+            return path
+        raise PiRunnerError(
+            f"{ENV_PRCTL_GUARD_SO} does not point to a readable guard shared object")
+    source_candidates: list[Path] = []
     for parent in spec.pi_cli.parents:
         if parent.name == "pi_runtime":
-            candidate = parent / _PI_PRCTL_GUARD_FILENAME
-            if candidate.is_file():
-                return candidate
-    fallback = _repo_root() / "pi_runtime" / _PI_PRCTL_GUARD_FILENAME
-    return fallback if fallback.is_file() else None
+            source_candidates.append(prctl_guard_source_path(parent))
+            break
+    source_candidates.append(prctl_guard_source_path(_repo_root() / "pi_runtime"))
+    for source in source_candidates:
+        if source.is_file():
+            try:
+                return ensure_prctl_guard_so(source)
+            except CredentialHygieneError as exc:
+                raise PiRunnerError(str(exc)) from None
+    raise PiRunnerError(
+        "prctl_guard.c is missing from pi_runtime; cannot enforce PR_SET_DUMPABLE=0")
 
 
 def _pi_command(spec: PiSpec, *, prompt_path: Path, session_dir: Path,
@@ -1164,6 +1264,7 @@ class PreparedPiRunner:
     artifact_budget: ArtifactBudget
     command: list[str]
     child_env: dict[str, str]
+    bootstrap_payload: dict[str, Any]
     session_resume: bool
     session_rotated: bool
     ready_params: dict[str, Any]
@@ -1248,38 +1349,35 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
         spec.pi_artifact_max_bytes, event=_record_budget_event,
         state_path=spec.state_root / "pi-artifact-budget.json",
         rpc_client=client, agent_id=spec.agent_id)
-    # Random per-run credential for the loopback model proxy. It only protects
-    # the local endpoint from a model-directed shell; the upstream provider key
-    # stays host-side in the runner environment.
+    # Random per-run credential for the AF_UNIX model proxy. Passed only via the
+    # one-shot bootstrap pipe FD; models.json is never written to disk.
     pi_cli_api_key = secrets.token_urlsafe(32)
+    proxy_socket = make_pi_ipc_socket_path("proxy", fallback_dir=paths.tmp_dir)
+    bridge_socket = make_pi_ipc_socket_path("bridge", fallback_dir=paths.tmp_dir)
 
-    def _on_first_authenticated_request() -> None:
-        _scrub_pi_cli_auth_files(paths.agent_dir)
-        _append_runner_event(client, spec.agent_id, "pi_cli_auth_redacted", {
-            "runtime": "pi", "reason": "local_proxy_key_retired",
-            "models_json_removed": True,
-        })
-
-    proxy = PiModelProxy(spec.pi_model, client, agent_id=spec.agent_id,
-                         role="player", purpose="agent_decision",
-                         artifact_budget=artifact_budget,
-                         client_api_key=pi_cli_api_key,
-                         on_client_authenticated=_on_first_authenticated_request)
+    proxy = PiModelProxy(
+        spec.pi_model, client, agent_id=spec.agent_id,
+        role="player", purpose="agent_decision",
+        socket_path=proxy_socket,
+        artifact_budget=artifact_budget,
+        client_api_key=pi_cli_api_key,
+        forwarder_token=environment.model_forwarder_token,
+        upstream_api_key=environment.upstream_api_key,
+    )
     bridge: PiToolBridge | None = None
     try:
         proxy_base_url = proxy.start()
-        bridge = PiToolBridge(client, agent_id=spec.agent_id)
-        bridge_url = bridge.start()
+        bridge = PiToolBridge(client, agent_id=spec.agent_id,
+                              socket_path=bridge_socket)
+        bridge.start()
         extension_path = _pi_extension_path(spec)
         system_prompt = _system_prompt(spec)
+        # Defensively remove any stale auth/models files from older runs.
         _scrub_pi_cli_auth_files(paths.agent_dir)
-        _write_private(paths.models_path,
-                       json.dumps(_models_document(spec, proxy_base_url,
-                                                   pi_cli_api_key),
-                                  ensure_ascii=False, indent=2) + "\n")
         _write_private(paths.system_prompt_path, system_prompt)
-        _write_mc_env_file(paths.mc_env_path,
-                           _cli_environment_secrets(spec.cli_environment))
+        merged_cli_secrets = dict(_cli_environment_secrets(spec.cli_environment))
+        merged_cli_secrets.update(environment.cli_secrets)
+        _write_mc_env_file(paths.mc_env_path, merged_cli_secrets)
         os.chmod(paths.mc_env_path, 0o600)
         _write_private(paths.mc_wrapper_path,
                        _mc_wrapper_text(sys.executable, paths.mc_env_path), mode=0o700)
@@ -1295,8 +1393,14 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
                               extension_path=extension_path)
         child_env = _child_environment(spec, home=paths.home,
                                        bin_dir=paths.bin_dir, tmp_dir=paths.tmp_dir,
-                                       bridge_url=bridge_url,
                                        preload_guard=_prctl_guard_path(spec))
+        bootstrap_payload = {
+            "proxy_socket": proxy.socket_path,
+            "proxy_token": pi_cli_api_key,
+            "bridge_socket": bridge.socket_path,
+            "bridge_token": bridge.token,
+            "model": _pi_model_descriptor(spec, proxy_base_url),
+        }
     except BaseException:
         if bridge is not None:
             bridge.stop()
@@ -1315,7 +1419,9 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
         bridge=bridge, artifact_budget=artifact_budget, paths=paths,
         system_prompt=system_prompt,
         prompt_sha256=prompt_sha256, tools_sha256=tools_sha256,
-        command=command, child_env=child_env, session_resume=session_resume,
+        command=command, child_env=child_env,
+        bootstrap_payload=bootstrap_payload,
+        session_resume=session_resume,
         session_rotated=session_retention.rotated, ready_params=ready_params)
 
 
@@ -1358,17 +1464,24 @@ class _EarlySignalGuard:
         return False
 
 
-def _install_stop_signal_handlers(stop_event: asyncio.Event) -> None:
+def _install_stop_signal_handlers(stop_event: asyncio.Event,
+                                  state: dict[str, Any] | None = None) -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # pragma: no cover - only outside a loop
         return
+
+    def _on_signal() -> None:
+        if state is not None:
+            state["signal_stopped"] = True
+        stop_event.set()
+
     for signum in _stop_signals():
         try:
-            loop.add_signal_handler(signum, stop_event.set)
+            loop.add_signal_handler(signum, _on_signal)
         except (NotImplementedError, RuntimeError, ValueError):
             try:
-                signal.signal(signum, lambda _signum, _frame: stop_event.set())
+                signal.signal(signum, lambda _signum, _frame: _on_signal())
             except (ValueError, OSError, TypeError):
                 continue
 
@@ -1448,7 +1561,8 @@ async def _session_guard_loop(prepared: PreparedPiRunner,
 
 
 async def _deliver_finished(client: RpcClient, result: dict[str, Any],
-                            real_stdout: Any) -> bool:
+                            real_stdout: Any,
+                            *, runner_token: str | None = None) -> bool:
     params = {"result": result}
     for attempt in range(2):
         try:
@@ -1466,7 +1580,11 @@ async def _deliver_finished(client: RpcClient, result: dict[str, Any],
             continue
     if real_stdout is not None:
         try:
-            real_stdout.write(json.dumps({"__runner_result__": result},
+            token = runner_token or getattr(client, "token", "") or ""
+            envelope: dict[str, Any] = {"__runner_result__": result}
+            if token:
+                envelope["__runner_result_hmac__"] = sign_runner_result(result, token)
+            real_stdout.write(json.dumps(envelope,
                                          ensure_ascii=False, default=str) + "\n")
             real_stdout.flush()
         except (OSError, ValueError, TypeError):
@@ -1538,19 +1656,13 @@ async def _terminate_process(process: asyncio.subprocess.Process,
                              grace: float = PI_TERMINATE_GRACE_SECONDS) -> None:
     if process.returncode is not None:
         return
-    try:
-        process.terminate()
-    except (ProcessLookupError, OSError):
-        pass
+    signal_process_group(process.pid, signal.SIGTERM)
     try:
         await asyncio.wait_for(process.wait(), grace)
         return
     except asyncio.TimeoutError:
         pass
-    try:
-        process.kill()
-    except (ProcessLookupError, OSError):
-        pass
+    signal_process_group(process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
     try:
         await asyncio.wait_for(process.wait(), 3)
     except (asyncio.TimeoutError, ProcessLookupError):
@@ -1648,7 +1760,8 @@ async def _abort_and_wait(prepared: PreparedPiRunner,
         if record.get("type") == "agent_settled":
             settled = True
             break
-    if state.get("session_rotation_requested") and state.get("rotation_allowed"):
+    if (state.get("session_rotation_requested") and state.get("rotation_allowed")
+            and not state.get("signal_stopped") and not state.get("budget_stopped")):
         if not settled or process.returncode is not None:
             # The process is unusable for an in-place new_session rotation; fall
             # back to the hard stop rather than claiming a successful rotation.
@@ -1716,7 +1829,7 @@ async def _session_loop(prepared: PreparedPiRunner,
     stdin = process.stdin
     if stdin is None:
         raise PiRunnerError("Pi subprocess has no stdin pipe")
-    prompt_counter = 0
+    prompt_counter = _turns(state)
 
     async def send_prompt(message: str) -> None:
         nonlocal prompt_counter
@@ -1851,20 +1964,29 @@ async def _session_loop(prepared: PreparedPiRunner,
 
 async def _run_prepared(prepared: PreparedPiRunner, early_stop: threading.Event,
                         real_stdout: Any) -> int:
+    state: dict[str, Any] = {
+        "status": "running", "rounds": 0, "session_rotations": 0,
+        "session_alerted": [], "session_last_sample_at": time.monotonic(),
+        "session_last_sample_bytes": None,
+    }
     stop_event = asyncio.Event()
-    _install_stop_signal_handlers(stop_event)
+    _install_stop_signal_handlers(stop_event, state)
+    remove_zombie_reaper = install_zombie_reaper()
     if early_stop.is_set():
+        remove_zombie_reaper()
         return 0
     try:
         await prepared.client.call("runner.ready", prepared.ready_params,
                                    timeout_s=READY_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
+        remove_zombie_reaper()
         raise
     except Exception as exc:
+        remove_zombie_reaper()
         if stop_event.is_set() or early_stop.is_set():
             return 0
         raise PiRunnerError(f"runner.ready failed: {type(exc).__name__}") from None
-    if stop_event.is_set():
+    if stop_event.is_set() or state.get("signal_stopped"):
         _apply_shutdown_retention(prepared)
         snapshot = prepared.artifact_budget.snapshot()
         await _deliver_finished(prepared.client, {
@@ -1872,54 +1994,41 @@ async def _run_prepared(prepared: PreparedPiRunner, early_stop: threading.Event,
             "artifact_bytes": snapshot["used_bytes"],
             "artifact_limit_bytes": snapshot["limit_bytes"],
             "artifact_retained_count": snapshot["retained_count"],
-        }, real_stdout)
+        }, real_stdout, runner_token=prepared.environment.token)
+        remove_zombie_reaper()
         return 0
 
-    state: dict[str, Any] = {
-        "status": "running", "rounds": 0, "session_rotations": 0,
-        "session_alerted": [], "session_last_sample_at": time.monotonic(),
-        "session_last_sample_bytes": None,
-    }
     rotation_limit = max(0, int(getattr(prepared.spec, "pi_session_rotation_limit", 0) or 0))
     log_handle = open(prepared.paths.log_path, "ab")
     process: asyncio.subprocess.Process | None = None
-    peer_registry: LoopbackPeerRegistry | None = None
     heartbeat_task: asyncio.Task | None = None
     budget_task: asyncio.Task | None = None
     guard_task: asyncio.Task | None = None
     stop_wait: asyncio.Task | None = None
     pump_task: asyncio.Task | None = None
     try:
-        bridge_fd = _create_bridge_token_fd(prepared.bridge.token)
-        # The LD_PRELOAD guard reports (pid, source_port) for loopback connects
-        # so the proxy/bridge can allowlist the spawned Pi process even though a
-        # non-dumpable Pi's /proc/<pid>/fd is not readable by the runner.
-        peer_read_fd, peer_write_fd = os.pipe()
-        peer_registry = LoopbackPeerRegistry(peer_read_fd)
+        bootstrap_fd = _create_bootstrap_fd(prepared.bootstrap_payload)
         spawn_env = dict(prepared.child_env)
-        spawn_env[ENV_PI_BRIDGE_TOKEN_FD] = str(bridge_fd)
-        spawn_env[PEER_REPORT_FD_ENV] = str(peer_write_fd)
-        prepared.proxy.set_peer_registry(peer_registry)
-        prepared.bridge.set_peer_registry(peer_registry)
+        spawn_env[ENV_PI_BOOTSTRAP_FD] = str(bootstrap_fd)
         try:
             process = await asyncio.create_subprocess_exec(
                 *prepared.command, cwd=str(prepared.spec.workspace_root),
                 env=spawn_env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=log_handle,
                 limit=PI_STREAM_LIMIT, start_new_session=True,
-                pass_fds=(bridge_fd, peer_write_fd))
+                pass_fds=(bootstrap_fd,))
         except OSError as exc:
             raise PiRunnerError(
                 f"Could not start the Pi CLI: {exc.strerror or type(exc).__name__}") from None
         finally:
-            for descriptor in (bridge_fd, peer_write_fd):
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+            try:
+                os.close(bootstrap_fd)
+            except OSError:
+                pass
+        register_managed_child_pid(process.pid)
         state["pi_pid"] = process.pid
-        # Only the spawned Pi process may use the loopback model proxy/bridge;
-        # direct shell/curl connections are closed before any HTTP response.
+        # Only the spawned Pi process may connect to the AF_UNIX model proxy
+        # and tool bridge (verified via kernel SO_PEERCRED before HTTP bytes).
         prepared.proxy.set_allowed_peer_pid(process.pid)
         prepared.bridge.set_allowed_peer_pid(process.pid)
         queue: asyncio.Queue = asyncio.Queue()
@@ -1934,53 +2043,53 @@ async def _run_prepared(prepared: PreparedPiRunner, early_stop: threading.Event,
             name="pi-budget-watch")
         initial_prompt = _initial_prompt(prepared)
         while True:
-            stop_event.clear()
-            state["rotation_allowed"] = rotation_limit > 0
-            guard_task = asyncio.create_task(
-                _session_guard_loop(prepared, stop_event, state),
-                name="pi-session-guard")
-            stop_wait = asyncio.create_task(stop_event.wait(), name="pi-stop")
-            try:
-                return_value = await _session_loop(prepared, process, queue,
-                                                   stop_event, stop_wait, state,
-                                                   initial_prompt=initial_prompt)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                # Readiness was already announced: report a terminal infra failure so
-                # the supervisor does not have to restart the runner to learn it.
-                return_value = {"agent_id": prepared.spec.agent_id,
-                                "status": "infra_failed", "turns": _turns(state),
-                                "error": type(exc).__name__}
-                prepared.append_event("agent_error", {
-                    "runtime": "pi", "error": type(exc).__name__})
-                prepared.append_event("agent_stopped", {
-                    "runtime": "pi", "status": "infra_failed", "turns": _turns(state)})
-            for task in (guard_task, stop_wait):
-                if task is not None and not task.done():
-                    task.cancel()
-            await asyncio.gather(*[task for task in (guard_task, stop_wait)
-                                   if task is not None], return_exceptions=True)
-            guard_task = stop_wait = None
-            if return_value.get("status") == "session_rotate":
+            if state.get("signal_stopped") or state.get("budget_stopped") or early_stop.is_set():
+                state["stop_requested"] = True
+                reason = "budget_stop" if state.get("budget_stopped") else "signal"
+                return_value = await _abort_and_wait(
+                    prepared, process, queue, state, reason)
+            else:
+                stop_event.clear()
+                state["rotation_allowed"] = rotation_limit > 0
+                guard_task = asyncio.create_task(
+                    _session_guard_loop(prepared, stop_event, state),
+                    name="pi-session-guard")
+                stop_wait = asyncio.create_task(stop_event.wait(), name="pi-stop")
+                try:
+                    return_value = await _session_loop(prepared, process, queue,
+                                                       stop_event, stop_wait, state,
+                                                       initial_prompt=initial_prompt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # Readiness was already announced: report a terminal infra failure so
+                    # the supervisor does not have to restart the runner to learn it.
+                    return_value = {"agent_id": prepared.spec.agent_id,
+                                    "status": "infra_failed", "turns": _turns(state),
+                                    "error": type(exc).__name__}
+                    prepared.append_event("agent_error", {
+                        "runtime": "pi", "error": type(exc).__name__})
+                    prepared.append_event("agent_stopped", {
+                        "runtime": "pi", "status": "infra_failed", "turns": _turns(state)})
+                for task in (guard_task, stop_wait):
+                    if task is not None and not task.done():
+                        task.cancel()
+                await asyncio.gather(*[task for task in (guard_task, stop_wait)
+                                       if task is not None], return_exceptions=True)
+                guard_task = stop_wait = None
+            if (return_value.get("status") == "session_rotate"
+                    and not state.get("signal_stopped")
+                    and not state.get("budget_stopped")
+                    and not early_stop.is_set()):
                 if state["session_rotations"] < rotation_limit:
                     old_files = [item["path"] for item in
                                  _session_files(prepared.paths.session_dir)]
-                    handoff = _rotation_handoff(prepared)
+                    handoff = await asyncio.to_thread(_rotation_handoff, prepared)
                     old_bytes = int(state.get("session_bytes") or 0)
                     try:
-                        # A fresh Pi session must re-bind the loopback model
-                        # provider. Restore the 0600 models.json before
-                        # new_session; re-arm the one-shot scrub so the next
-                        # authenticated model request removes it again.
-                        if prepared.proxy.client_api_key:
-                            _write_private(
-                                prepared.paths.models_path,
-                                json.dumps(_models_document(
-                                    prepared.spec, prepared.proxy.base_url,
-                                    prepared.proxy.client_api_key),
-                                    ensure_ascii=False, indent=2) + "\n")
-                            prepared.proxy.rearm_client_auth_scrub()
+                        # mc-ipc.js caches the AF_UNIX bootstrap on globalThis
+                        # and re-registers the mcproxy provider on new_session;
+                        # models.json is never written to disk.
                         response = await _pi_command_response(
                             prepared, process, queue, state,
                             {"type": "new_session"}, timeout_s=30.0)
@@ -2057,6 +2166,18 @@ async def _run_prepared(prepared: PreparedPiRunner, early_stop: threading.Event,
                         "runtime": "pi", "status": "infra_failed",
                         "reason": "pi_session_rotation_exhausted",
                         "turns": _turns(state)})
+            elif return_value.get("status") == "session_rotate":
+                # SIGTERM or budget_stop arrived while preparing rotation.
+                state["stop_requested"] = True
+                reason = "budget_stop" if state.get("budget_stopped") else "signal"
+                await _close_stdin(process)
+                await _terminate_process(process)
+                return_value = {"agent_id": prepared.spec.agent_id,
+                                "status": "stopped", "turns": _turns(state),
+                                "reason": reason}
+                prepared.append_event("agent_stopped", {
+                    "runtime": "pi", "status": "stopped",
+                    "turns": _turns(state), "reason": reason})
             state["status"] = return_value.get("status", "infra_failed")
             snapshot = prepared.artifact_budget.snapshot()
             return_value.setdefault("artifact_bytes", snapshot["used_bytes"])
@@ -2066,7 +2187,8 @@ async def _run_prepared(prepared: PreparedPiRunner, early_stop: threading.Event,
             return_value.setdefault("artifact_pressure", bool(snapshot["pressure_recorded"]))
             return_value.setdefault("artifact_budget_state", snapshot["state"])
             return_value.setdefault("session_rotations", state["session_rotations"])
-            await _deliver_finished(prepared.client, return_value, real_stdout)
+            await _deliver_finished(prepared.client, return_value, real_stdout,
+                                    runner_token=prepared.environment.token)
             return 0
 
     finally:
@@ -2083,13 +2205,11 @@ async def _run_prepared(prepared: PreparedPiRunner, early_stop: threading.Event,
                 await _terminate_process(process, grace=2.0)
             except Exception:
                 pass
+            unregister_managed_child_pid(process.pid)
         prepared.proxy.set_allowed_peer_pid(None)
-        prepared.proxy.set_peer_registry(None)
         prepared.bridge.set_allowed_peer_pid(None)
-        prepared.bridge.set_peer_registry(None)
-        if peer_registry is not None:
-            peer_registry.close()
         _apply_shutdown_retention(prepared)
+        remove_zombie_reaper()
         try:
             log_handle.close()
         except OSError:
@@ -2114,7 +2234,9 @@ def main(argv: list[str] | None = None) -> int:
     with _EarlySignalGuard() as guard:
         prepared: PreparedPiRunner | None = None
         try:
-            environment = PiEnvironment.from_environment(os.environ)
+            secrets_envelope = read_stdin_secrets_envelope(os.environ)
+            environment = PiEnvironment.from_environment(
+                os.environ, secrets_envelope=secrets_envelope)
             spec = load_spec(environment)
             prepared = prepare_runner(environment, spec)
         except Exception as exc:

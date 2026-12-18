@@ -369,9 +369,10 @@ class ModelProxyTests(unittest.TestCase):
         self.assertEqual(self.rpc.settlements[0]["usage"], {
             "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
         self.assertEqual(proxy.upstream_errors, 1)
-        response_event = self.rpc.events[1]["payload"]
-        self.assertEqual(response_event["usage"], {
-            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+        error_event = self.rpc.events[1]
+        self.assertEqual(error_event["kind"], "model_error")
+        self.assertEqual(error_event["payload"]["phase"], "upstream_http")
+        self.assertEqual(error_event["payload"]["status_code"], 500)
 
     def test_auth_upstream_error_is_fatal(self):
         self.upstream.script = [{"kind": "error", "status": 401,
@@ -406,8 +407,9 @@ class ModelProxyTests(unittest.TestCase):
         status, _headers, _body = self.post(proxy, request_body())
         self.assertEqual(status, 503)
         self.assertEqual(self.upstream.requests, [])
-        self.wait_settled()  # the reservation must still be settled (unknown usage)
-        self.assertEqual(self.rpc.settlements[0]["usage"], UNKNOWN_USAGE)
+        self.wait_settled()  # pre-send failure never reached upstream -> settle zero usage
+        self.assertEqual(self.rpc.settlements[0]["usage"], {
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
 
     # -- secret hygiene --------------------------------------------------
     def test_upstream_credential_is_never_exposed_to_client_ledger_or_logs(self):
@@ -1029,9 +1031,12 @@ class LocalProxyAuthTests(unittest.TestCase):
 
 
 class PeerAllowlistTests(unittest.TestCase):
-    """Only the spawned Pi pid may use the loopback proxy."""
+    """Only the spawned Pi pid may use the AF_UNIX proxy (SO_PEERCRED)."""
 
     def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.socket_path = Path(self.temp.name) / "proxy.sock"
         self.rpc = FakeRpc()
         self.upstream = FakeUpstream()
         self.upstream.start()
@@ -1040,7 +1045,8 @@ class PeerAllowlistTests(unittest.TestCase):
     def proxy(self) -> PiModelProxy:
         proxy = PiModelProxy(
             {"base_url": self.upstream.base_url, "model": "upstream-model",
-             "timeout_s": 10}, self.rpc, agent_id="player1")
+             "timeout_s": 10}, self.rpc, agent_id="player1",
+            socket_path=self.socket_path)
         proxy.start()
         self.addCleanup(proxy.stop)
         return proxy
@@ -1048,7 +1054,8 @@ class PeerAllowlistTests(unittest.TestCase):
     def test_foreign_peer_is_closed_before_any_http_response(self):
         proxy = self.proxy()
         proxy.set_allowed_peer_pid(os.getpid() + 1)
-        client = httpx.Client(trust_env=False, timeout=5)
+        client = httpx.Client(transport=httpx.HTTPTransport(uds=str(self.socket_path)),
+                              trust_env=False, timeout=5)
         try:
             with self.assertRaises(httpx.TransportError):
                 client.post(proxy.base_url + "/chat/completions",
@@ -1064,7 +1071,8 @@ class PeerAllowlistTests(unittest.TestCase):
             "hello", usage=openai_usage(3, 2))}]
         proxy = self.proxy()
         proxy.set_allowed_peer_pid(os.getpid())
-        client = httpx.Client(trust_env=False, timeout=5)
+        client = httpx.Client(transport=httpx.HTTPTransport(uds=str(self.socket_path)),
+                              trust_env=False, timeout=5)
         try:
             response = client.post(proxy.base_url + "/chat/completions",
                                    json=request_body(stream=False))

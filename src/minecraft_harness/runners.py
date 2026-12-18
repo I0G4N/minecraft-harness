@@ -32,8 +32,50 @@ from .pi_model_proxy import (ENV_MODEL_FORWARDER_TOKEN,
                              MODEL_FORWARDER_CONTAINER_DIRECTORY,
                              MODEL_FORWARDER_CONTAINER_SOCKET,
                              MODEL_FORWARDER_SOCKET_NAME)
+from .pi_security import (
+    CredentialHygieneError,
+    ENV_PRCTL_GUARD_SO,
+    ENV_RUNNER_SECRETS_STDIN,
+    SECRET_CLI_ENV_KEYS,
+    ensure_prctl_guard_so,
+    signal_process_group,
+    verify_runner_result,
+)
 from .recorder import StorageLimitError, atomic_json
 from .runner_rpc import RpcError, RpcServer
+
+
+class _FallbackContainerEngine:
+    """Docker fallback used when container_runtime.py is not yet present."""
+
+    kind = "docker"
+
+    def __init__(self, binary: str | None = None) -> None:
+        self.binary = binary or shutil.which("docker") or "docker"
+
+    def env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        source = os.environ if base_env is None else base_env
+        out = {"PATH": source.get("PATH", os.environ.get("PATH", ""))}
+        docker_host = source.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST")
+        if docker_host:
+            out["DOCKER_HOST"] = docker_host
+        return out
+
+    def user_args(self, uid: int, gid: int) -> list[str]:
+        return ["--user", f"{uid}:{gid}"]
+
+    def readonly_args(self) -> list[str]:
+        return ["--read-only"]
+
+    def default_egress_network(self) -> str:
+        return "bridge"
+
+
+try:
+    from .container_runtime import resolve_container_engine
+except ImportError:
+    def resolve_container_engine(config: Any) -> _FallbackContainerEngine:
+        return _FallbackContainerEngine()
 
 
 _ARTIFACT_DIRECTORY = "artifacts"
@@ -101,6 +143,31 @@ def resolve_runner_egress(config):
     return _RUNNER_EGRESS_BRIDGE
 _PI_CLI_ENVIRONMENT_KEYS = ("MC_RUNTIME_URL", "MC_AGENT_ID", "MC_AGENT_TOKEN",
                             "MC_SUBMISSION_AUTHORITY", "MC_RUNTIME_SOCKET")
+_PI_CLI_PUBLIC_ENVIRONMENT_KEYS = ("MC_RUNTIME_URL", "MC_AGENT_ID", "MC_RUNTIME_SOCKET")
+_SENSITIVE_CLI_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "AUTHORITY")
+
+# Role-scoped ledger event allowlists enforced by ServiceHub on recorder.append.
+_SHARED_RUNNER_EVENT_KINDS = frozenset({
+    "model_request", "model_response", "model_error",
+    "tool_intent", "tool_result", "tool_effect_unknown",
+    "context_compacted", "context_handoff", "context_handoff_incomplete",
+    "context_branch_summary",
+    "agent_started", "agent_turn", "agent_stopped", "agent_error",
+    "reference_access",
+    "pi_artifact_retention", "pi_retention_pressure",
+    "pi_session_rotated", "pi_session_pruned", "pi_session_alert",
+    "pi_session_sample", "pi_session_rotation_started",
+    "pi_session_size_limit", "pi_session_rotation_failed",
+    "pi_session_rotation_exhausted", "pi_cli_auth_redacted",
+})
+_PLAYER_RUNNER_EVENT_KINDS = _SHARED_RUNNER_EVENT_KINDS | frozenset({
+    "agent_budget_exhausted", "agent_event_transport_error",
+})
+_OBSERVER_RUNNER_EVENT_KINDS = _SHARED_RUNNER_EVENT_KINDS | frozenset({
+    "observer_report", "observer_infra_issue",
+    "observer_infra_issue_delivery_unknown", "observer_model_error",
+    "observer_review_missing_report", "observer_error", "observer_stopped",
+})
 # Observer RPC (Pi observer runner). Mirrors ObserverAgent review semantics: a
 # bounded, redacting ledger page whose embedded artifact digests are granted to
 # the observer, typed evidence reads, and advisory-only report publication.
@@ -320,7 +387,7 @@ class ServiceHub:
                          "pi.budget.snapshot")
     WORKSPACE_METHODS = ("workspace.read", "workspace.write", "workspace.remove",
                          "workspace.list", "workspace.shell")
-    ARTIFACT_METHODS = ("artifact.grant", "artifact.owned", "artifact.read")
+    ARTIFACT_METHODS = ("artifact.owned", "artifact.read")
     GATEWAY_METHODS = ("gateway.execute", "gateway.submit", "gateway.status",
                        "gateway.cancel", "gateway.wait", "gateway.jobs",
                        "gateway.cancel_job", "gateway.read_events")
@@ -369,12 +436,46 @@ class ServiceHub:
             if self.manager is None:
                 raise RunnerControlError("runner control plane is not ready")
             return await self.manager.handle_runner(agent_id, role, method, params)
+        if method == "artifact.grant":
+            raise PermissionError("Runners may not self-grant arbitrary artifact hashes")
         handler = self._handlers.get(method)
         if handler is None:
             raise ValueError("unknown RPC method")
         if not isinstance(params, dict):
             raise ValueError("RPC params must be an object")
         return await handler(agent_id, role, params)
+
+    def _current_world_epoch(self) -> int:
+        world_epoch = getattr(self.gateway, "world_epoch", 0)
+        return world_epoch if type(world_epoch) is int and world_epoch >= 0 else 0
+
+    @staticmethod
+    def _require_player(role: str, surface: str) -> None:
+        if role != "player":
+            raise PermissionError(f"Only player runners may access {surface} RPC methods")
+
+    def _grant_result_artifacts_sync(self, agent_id: str, value: Any) -> None:
+        if self.artifacts is None or value is None:
+            return
+        digests: set[str] = set()
+
+        def walk(item: Any) -> None:
+            if isinstance(item, dict):
+                digest = item.get("hash", item.get("sha256"))
+                if isinstance(digest, str) and _ARTIFACT_DIGEST_PATTERN.fullmatch(digest):
+                    digests.add(digest)
+                for child in item.values():
+                    walk(child)
+            elif isinstance(item, list):
+                for child in item:
+                    walk(child)
+
+        walk(value)
+        for digest in sorted(digests):
+            try:
+                self.artifacts.grant(agent_id, digest)
+            except Exception:
+                pass
 
     # ---- recorder -----------------------------------------------------
     async def _handle_recorder_append(self, agent_id, role, params):
@@ -384,19 +485,27 @@ class ServiceHub:
             raise ValueError("Invalid ledger event kind")
         if not isinstance(payload, dict):
             raise ValueError("Ledger payload must be an object")
+        allowed_kinds = (
+            _OBSERVER_RUNNER_EVENT_KINDS if role == "observer"
+            else (_PLAYER_RUNNER_EVENT_KINDS if role == "player" else frozenset())
+        )
+        if kind not in allowed_kinds:
+            raise PermissionError(
+                f"Runner role {role!r} is not permitted to append ledger kind {kind!r}")
         kwargs = params.get("kwargs") or {}
         if not isinstance(kwargs, dict):
             raise ValueError("Ledger kwargs must be an object")
-        allowed = {"source", "world_epoch", "runtime_epoch", "execution_id", "model_call_id"}
+        # Strip caller-supplied source and world_epoch; force server-side values.
+        allowed = {"runtime_epoch", "execution_id", "model_call_id"}
         extra = {}
         for key, value in kwargs.items():
             if key in allowed:
                 extra[key] = value
-        for key in ("world_epoch", "runtime_epoch"):
-            if key in extra and (type(extra[key]) is not int or extra[key] < 0):
-                raise ValueError(f"Invalid {key}")
-        if "source" in extra and (not isinstance(extra["source"], str) or len(extra["source"]) > 64):
-            raise ValueError("Invalid event source")
+        if "runtime_epoch" in extra and (
+                type(extra["runtime_epoch"]) is not int or extra["runtime_epoch"] < 0):
+            raise ValueError("Invalid runtime_epoch")
+        extra["source"] = "runner"
+        extra["world_epoch"] = self._current_world_epoch()
         # The bound connection identity always wins over model-shaped fields.
         return await asyncio.to_thread(self.recorder.append, kind, payload,
                                        actor_id=agent_id, **extra)
@@ -419,7 +528,11 @@ class ServiceHub:
                 raise ValueError("Artifact base64 is invalid") from None
         if len(data) > self._max_artifact_bytes:
             raise StorageLimitError("artifact exceeds the runner RPC frame limit")
-        return await asyncio.to_thread(self.recorder.put_artifact, data)
+        reference = await asyncio.to_thread(self.recorder.put_artifact, data)
+        if (self.artifacts is not None and isinstance(reference, dict)
+                and isinstance(reference.get("hash"), str)):
+            await asyncio.to_thread(self.artifacts.grant, agent_id, reference["hash"])
+        return reference
 
     async def _handle_recorder_read_events(self, agent_id, role, params):
         if role != "observer":
@@ -429,7 +542,32 @@ class ServiceHub:
             raise ValueError("Recorder cursor must be nonnegative")
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Recorder limit must be between 1 and 1000")
-        return await asyncio.to_thread(self.recorder.read_events, after=after, limit=limit)
+        return await asyncio.to_thread(self._observer_raw_events, after, limit)
+
+    def _observer_raw_events(self, after: int, limit: int) -> list[dict[str, Any]]:
+        events = self.recorder.read_events(after=after, limit=limit)
+        sanitized: list[dict[str, Any]] = []
+        seen_seqs: list[int] = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            payload = event.get("payload")
+            if (event.get("kind") == "effective_environment_verified"
+                    or (isinstance(payload, dict) and payload.get("operator_only") is True)):
+                redacted = {key: value for key, value in event.items() if key != "payload"}
+                redacted["payload"] = {"operator_only": True, "redacted": True}
+                sanitized.append(redacted)
+            else:
+                sanitized.append(event)
+                if self.artifacts is not None:
+                    self._grant_observer_artifacts(
+                        event.get("actor_id"), payload, self.artifacts)
+            seq = event.get("event_seq")
+            if type(seq) is int:
+                seen_seqs.append(seq)
+        if seen_seqs:
+            self._observer_mark_seen(seen_seqs)
+        return sanitized
 
     async def _handle_recorder_latest_event_seq(self, agent_id, role, params):
         if role != "observer":
@@ -469,6 +607,7 @@ class ServiceHub:
 
     async def _handle_budget_admit_web(self, agent_id, role, params):
         """Durably meter one web search/fetch call for the bound runner agent."""
+        self._require_player(role, "web")
         tool = params.get("tool", "web")
         if not isinstance(tool, str) or not 1 <= len(tool) <= 64:
             raise ValueError("web tool name must be a short string")
@@ -516,6 +655,7 @@ class ServiceHub:
             raise PermissionError("Runner cannot use web tools for another agent")
 
     async def _handle_web_search(self, agent_id, role, params):
+        self._require_player(role, "web")
         self._reject_claimed_agent(params, agent_id)
         query = params.get("query")
         if not isinstance(query, str) or not 1 <= len(query) <= 1000:
@@ -525,6 +665,7 @@ class ServiceHub:
         return result
 
     async def _handle_web_fetch(self, agent_id, role, params):
+        self._require_player(role, "web")
         self._reject_claimed_agent(params, agent_id)
         url = params.get("url")
         if not isinstance(url, str) or not 1 <= len(url) <= 4096:
@@ -605,12 +746,12 @@ class ServiceHub:
         if path is None:
             return
         try:
-            with self._observer_seen_lock, sqlite3.connect(path, timeout=10) as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA synchronous=FULL")
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS seen_events (event_seq INTEGER PRIMARY KEY)")
-                connection.commit()
+            with self._observer_seen_lock, closing(sqlite3.connect(path, timeout=10)) as connection:
+                with connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("PRAGMA synchronous=FULL")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS seen_events (event_seq INTEGER PRIMARY KEY)")
             try:
                 os.chmod(path, 0o600)
             except OSError:
@@ -629,11 +770,11 @@ class ServiceHub:
             self._observer_seen_memory.update(values)
             return
         try:
-            with self._observer_seen_lock, sqlite3.connect(path, timeout=10) as connection:
-                connection.executemany(
-                    "INSERT OR IGNORE INTO seen_events(event_seq) VALUES(?)",
-                    [(sequence,) for sequence in values])
-                connection.commit()
+            with self._observer_seen_lock, closing(sqlite3.connect(path, timeout=10)) as connection:
+                with connection:
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO seen_events(event_seq) VALUES(?)",
+                        [(sequence,) for sequence in values])
         except sqlite3.Error as exc:
             raise RunnerControlError(
                 "could not persist the observer seen-event index: " + str(exc)) from exc
@@ -648,7 +789,7 @@ class ServiceHub:
             return {sequence for sequence in wanted if sequence in self._observer_seen_memory}
         seen: set[int] = set()
         try:
-            with self._observer_seen_lock, sqlite3.connect(path, timeout=10) as connection:
+            with self._observer_seen_lock, closing(sqlite3.connect(path, timeout=10)) as connection:
                 for offset in range(0, len(wanted), 500):
                     chunk = wanted[offset:offset + 500]
                     placeholders = ",".join("?" * len(chunk))
@@ -665,7 +806,7 @@ class ServiceHub:
         if path is None:
             return max(self._observer_seen_memory, default=0)
         try:
-            with self._observer_seen_lock, sqlite3.connect(path, timeout=10) as connection:
+            with self._observer_seen_lock, closing(sqlite3.connect(path, timeout=10)) as connection:
                 row = connection.execute(
                     "SELECT COALESCE(MAX(event_seq), 0) FROM seen_events").fetchone()
         except sqlite3.Error as exc:
@@ -706,7 +847,8 @@ class ServiceHub:
                 # Operator-only records keep their cursor visible but leak no
                 # payload and grant no embedded artifacts.
                 event = {key: value for key, value in event.items() if key != "payload"}
-                event["payload"] = {"operator_only": True, "redacted": True}
+                payload = {"operator_only": True, "redacted": True}
+                event["payload"] = payload
                 original = None
             encoded = json.dumps(event, ensure_ascii=False, default=str)
             if isinstance(payload, dict) and len(encoded) > _OBSERVER_EVENT_JSON_LIMIT:
@@ -764,17 +906,10 @@ class ServiceHub:
             if artifacts.owned(_OBSERVER_AGENT_ID, digest):
                 continue
             if actor_is_runner:
+                # Strictly require actor ownership: never auto-grant unowned
+                # digests that a runner may have planted inside its own payload.
                 if artifacts.owned(actor_id, digest):
                     artifacts.grant(_OBSERVER_AGENT_ID, digest)
-                    continue
-                if any(artifacts.owned(other, digest) for other in runner_ids
-                       if other not in {_OBSERVER_AGENT_ID, actor_id}):
-                    # Another runner's artifact planted in this event: do not
-                    # widen the Observer ACL.
-                    continue
-                # Unowned artifact referenced by the runner (e.g. a gateway
-                # execution source/result artifact created by the control plane).
-                artifacts.grant(_OBSERVER_AGENT_ID, digest)
                 continue
             if isinstance(actor_id, str):
                 # Trusted control-plane authored record.
@@ -938,18 +1073,18 @@ class ServiceHub:
         if path is None:
             return
         try:
-            with self._pi_budget_lock, sqlite3.connect(path, timeout=15) as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA synchronous=FULL")
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS pi_budget ("
-                    "agent_id TEXT PRIMARY KEY,"
-                    "used_bytes INTEGER NOT NULL DEFAULT 0,"
-                    "metadata_bytes INTEGER NOT NULL DEFAULT 0,"
-                    "retained_count INTEGER NOT NULL DEFAULT 0,"
-                    "retention_recorded INTEGER NOT NULL DEFAULT 0,"
-                    "pressure_recorded INTEGER NOT NULL DEFAULT 0)")
-                connection.commit()
+            with self._pi_budget_lock, closing(sqlite3.connect(path, timeout=15)) as connection:
+                with connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("PRAGMA synchronous=FULL")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS pi_budget ("
+                        "agent_id TEXT PRIMARY KEY,"
+                        "used_bytes INTEGER NOT NULL DEFAULT 0,"
+                        "metadata_bytes INTEGER NOT NULL DEFAULT 0,"
+                        "retained_count INTEGER NOT NULL DEFAULT 0,"
+                        "retention_recorded INTEGER NOT NULL DEFAULT 0,"
+                        "pressure_recorded INTEGER NOT NULL DEFAULT 0)")
             try:
                 os.chmod(path, 0o600)
             except OSError:
@@ -1250,18 +1385,23 @@ class ServiceHub:
 
     # ---- memory -------------------------------------------------------
     async def _handle_memory_read(self, agent_id, role, params):
+        self._require_player(role, "memory")
         kwargs = {key: value for key, value in params.items() if key != "actor_id"}
         return await asyncio.to_thread(self.memory.read, agent_id, **kwargs)
 
     async def _handle_memory_write(self, agent_id, role, params):
-        kwargs = {key: value for key, value in params.items() if key != "actor_id"}
+        self._require_player(role, "memory")
+        kwargs = {key: value for key, value in params.items()
+                  if key not in {"actor_id", "world_epoch"}}
         return await asyncio.to_thread(self.memory.write, agent_id, **kwargs)
 
     async def _handle_memory_list(self, agent_id, role, params):
+        self._require_player(role, "memory")
         kwargs = {key: value for key, value in params.items() if key != "actor_id"}
         return await asyncio.to_thread(self.memory.list, agent_id, **kwargs)
 
     async def _handle_memory_search(self, agent_id, role, params):
+        self._require_player(role, "memory")
         kwargs = {key: value for key, value in params.items() if key != "actor_id"}
         return await asyncio.to_thread(self.memory.search, agent_id, **kwargs)
 
@@ -1288,10 +1428,6 @@ class ServiceHub:
         return await self._workspace(agent_id).shell(**params)
 
     # ---- artifacts ----------------------------------------------------
-    async def _handle_artifact_grant(self, agent_id, role, params):
-        digest = params.get("hash")
-        return await asyncio.to_thread(self.artifacts.grant, agent_id, digest)
-
     async def _handle_artifact_owned(self, agent_id, role, params):
         digest = params.get("hash")
         return await asyncio.to_thread(self.artifacts.owned, agent_id, digest)
@@ -1304,35 +1440,55 @@ class ServiceHub:
 
     # ---- execution gateway -------------------------------------------
     async def _handle_gateway_execute(self, agent_id, role, params):
-        return await self.gateway.execute(
+        self._require_player(role, "gateway")
+        result = await self.gateway.execute(
             agent_id, params.get("source"), timeout_ms=params.get("timeout_ms", 60000),
             request_id=params.get("request_id"))
+        await asyncio.to_thread(self._grant_result_artifacts_sync, agent_id, result)
+        return result
 
     async def _handle_gateway_submit(self, agent_id, role, params):
-        return await self.gateway.submit(
+        self._require_player(role, "gateway")
+        result = await self.gateway.submit(
             agent_id, params.get("source"), timeout_ms=params.get("timeout_ms", 60000),
             request_id=params.get("request_id"))
+        await asyncio.to_thread(self._grant_result_artifacts_sync, agent_id, result)
+        return result
 
     async def _handle_gateway_status(self, agent_id, role, params):
-        return await self.gateway.status(agent_id, params.get("execution_id"))
+        self._require_player(role, "gateway")
+        result = await self.gateway.status(agent_id, params.get("execution_id"))
+        await asyncio.to_thread(self._grant_result_artifacts_sync, agent_id, result)
+        return result
 
     async def _handle_gateway_cancel(self, agent_id, role, params):
-        return await self.gateway.cancel(agent_id, params.get("execution_id"))
+        self._require_player(role, "gateway")
+        result = await self.gateway.cancel(agent_id, params.get("execution_id"))
+        await asyncio.to_thread(self._grant_result_artifacts_sync, agent_id, result)
+        return result
 
     async def _handle_gateway_wait(self, agent_id, role, params):
-        return await self.gateway.wait(agent_id, params.get("execution_id"),
-                                       wait_ms=params.get("wait_ms", 1000))
+        self._require_player(role, "gateway")
+        result = await self.gateway.wait(agent_id, params.get("execution_id"),
+                                         wait_ms=params.get("wait_ms", 1000))
+        await asyncio.to_thread(self._grant_result_artifacts_sync, agent_id, result)
+        return result
 
     async def _handle_gateway_jobs(self, agent_id, role, params):
+        self._require_player(role, "gateway")
         return await self.gateway.jobs(agent_id)
 
     async def _handle_gateway_cancel_job(self, agent_id, role, params):
+        self._require_player(role, "gateway")
         return await self.gateway.cancel_job(agent_id, params.get("job_id"))
 
     async def _handle_gateway_read_events(self, agent_id, role, params):
-        return await self.gateway.read_events(
+        self._require_player(role, "gateway")
+        result = await self.gateway.read_events(
             agent_id, after_cursor=params.get("after_cursor", 0),
             limit=params.get("limit", 100))
+        await asyncio.to_thread(self._grant_result_artifacts_sync, agent_id, result)
+        return result
 
     # ---- supervisor ---------------------------------------------------
     async def _handle_supervisor_observer_infra_issue(self, agent_id, role, params):
@@ -1392,9 +1548,13 @@ class RunnerManager:
             raise RunnerControlError("RunnerManager requires process or container runner_mode")
         self.run_id = str(next(iter(self.specs.values())).get("run_id", self.run_dir.name))
         self._run_slug = hashlib.sha256(self.run_id.encode("utf-8")).hexdigest()[:10]
+        self.container_engine = resolve_container_engine(config)
         self.container_image = runtime.get(
             "runner_container_image", "minecraft-harness-workspace:local")
-        self.container_network = runtime.get("runner_container_network", "bridge")
+        self.container_network = (
+            runtime.get("runner_container_network")
+            or self.container_engine.default_egress_network()
+        )
         self.runner_egress = resolve_runner_egress(config)
         self.model_forwarder_socket = (
             Path(model_forwarder_socket).resolve()
@@ -1412,7 +1572,18 @@ class RunnerManager:
             except OSError:
                 configured_user = None
         self.container_user = configured_user
-        self.docker_bin = docker_bin or shutil.which("docker")
+        if docker_bin:
+            self.docker_bin = docker_bin
+        else:
+            candidate_bin = getattr(self.container_engine, "binary", None)
+            if isinstance(candidate_bin, str) and candidate_bin:
+                if os.path.isabs(candidate_bin):
+                    self.docker_bin = candidate_bin if os.path.exists(candidate_bin) else None
+                else:
+                    self.docker_bin = shutil.which(candidate_bin)
+            else:
+                self.docker_bin = shutil.which("docker")
+        self._prctl_guard_so: Path | None = None
         self.container_source_root = Path(
             container_source_root or Path(__file__).resolve().parents[2]).resolve()
         self.container_python = str(
@@ -1537,12 +1708,16 @@ class RunnerManager:
             "set runtime.runner_container_shared_dir to a path mounted at the same "
             "absolute path inside the supervisor and visible to the Docker daemon")
 
+    def _container_cli_env(self) -> dict[str, str]:
+        env = dict(self.container_engine.env(self.runner_env))
+        if not env.get("PATH"):
+            env["PATH"] = self.runner_env.get("PATH", os.environ.get("PATH", ""))
+        return env
+
     async def _docker(self, *arguments, timeout=60):
         if not self.docker_bin:
-            raise RunnerControlError("Docker CLI is required for container runners")
-        environment = {"PATH": self.runner_env.get("PATH", os.environ.get("PATH", ""))}
-        if os.environ.get("DOCKER_HOST"):
-            environment["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
+            raise RunnerControlError("Container CLI is required for container runners")
+        environment = self._container_cli_env()
         process = await asyncio.create_subprocess_exec(
             self.docker_bin, *arguments,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -1938,18 +2113,104 @@ class RunnerManager:
             entries.append(entry)
         return os.pathsep.join(entries)
 
+    def _secret_env_names_for_agent(self, agent: str) -> set[str]:
+        names = set(SECRET_CLI_ENV_KEYS) | {
+            "HARNESS_RUNNER_TOKEN", ENV_MODEL_FORWARDER_TOKEN,
+            "MC_AGENT_TOKEN", "MC_SUBMISSION_AUTHORITY",
+        }
+        groups: list[Any] = []
+        if isinstance(self.config, dict):
+            groups.append(self.config.get("model"))
+        spec = self.specs.get(agent)
+        if isinstance(spec, dict):
+            groups.append(spec.get("model"))
+            groups.append(spec.get("pi_model"))
+        for group in groups:
+            if isinstance(group, dict):
+                key_name = group.get("api_key_env")
+                if isinstance(key_name, str) and key_name:
+                    names.add(key_name)
+        return names
+
+    def _upstream_api_key_for_agent(self, agent: str) -> tuple[str | None, str | None]:
+        if self._agent_egress(agent) == _RUNNER_EGRESS_MODEL_ONLY:
+            return None, None
+        spec = self.specs.get(agent, {})
+        candidates = (
+            spec.get("pi_model") if isinstance(spec, dict) else None,
+            spec.get("model") if isinstance(spec, dict) else None,
+            self.config.get("model") if isinstance(self.config, dict) else None,
+        )
+        key_env = None
+        for model_cfg in candidates:
+            if isinstance(model_cfg, dict):
+                candidate = model_cfg.get("api_key_env")
+                if isinstance(candidate, str) and candidate:
+                    key_env = candidate
+                    break
+        if not key_env:
+            return None, None
+        value = self.runner_env.get(key_env)
+        if not isinstance(value, str) or not value:
+            return None, key_env
+        return value, key_env
+
+    def _runner_secret_envelope(self, agent: str) -> dict[str, Any]:
+        envelope: dict[str, Any] = {
+            "runner_token": self.token_by_agent[agent],
+        }
+        if self._agent_egress(agent) == _RUNNER_EGRESS_MODEL_ONLY:
+            envelope["model_forwarder_token"] = self.model_forwarder_token
+        else:
+            api_key, api_key_env = self._upstream_api_key_for_agent(agent)
+            if api_key is not None:
+                envelope["upstream_api_key"] = api_key
+                envelope["upstream_api_key_env"] = api_key_env
+        if self._agent_runtime(agent) == "pi" and self.roles.get(agent) != "observer":
+            cli_secrets = self._pi_cli_secret_environment(agent)
+            if cli_secrets:
+                envelope["cli_secrets"] = cli_secrets
+        return envelope
+
+    @staticmethod
+    async def _deliver_stdin_secrets(process: asyncio.subprocess.Process,
+                                     envelope: dict[str, Any]) -> None:
+        stdin = process.stdin
+        if stdin is None:
+            return
+        payload = (
+            json.dumps(envelope, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("utf-8")
+        try:
+            stdin.write(payload)
+            await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                stdin.close()
+            except OSError:
+                pass
+
     def _process_environment(self, agent, spec_path):
         """Environment for a process-mode runner; source resolution is frozen."""
         state = self.states[agent]
-        environment = dict(self.runner_env)
+        runtime = self.config.get("runtime", {}) if isinstance(self.config, dict) else {}
+        secret_names = self._secret_env_names_for_agent(agent)
+        environment = {
+            key: value for key, value in self.runner_env.items()
+            if key not in secret_names
+        }
         environment["PYTHONPATH"] = self._runner_pythonpath(environment.get("PYTHONPATH"))
         environment.update({
             "HARNESS_RUNNER_SOCKET": str(self.socket_path),
-            "HARNESS_RUNNER_TOKEN": self.token_by_agent[agent],
             "HARNESS_RUNNER_AGENT": agent,
             "HARNESS_RUNNER_ROLE": state["role"],
             "HARNESS_RUNNER_SPEC": str(spec_path),
             "HARNESS_RUNNER_RUN_ID": self.run_id,
+            ENV_RUNNER_SECRETS_STDIN: "1",
+            "HARNESS_RUNNER_RPC_TIMEOUT_S": str(
+                runtime.get("runner_rpc_timeout_s", 120)),
             "PYTHONUNBUFFERED": "1",
             # Keep bytecode caches out of the frozen snapshot subtree.
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -1958,10 +2219,13 @@ class RunnerManager:
             spec = self._pi_spec(agent)
             environment["HARNESS_PI_CLI"] = spec["pi_cli"]
             environment["HARNESS_PI_CONTEXT_WINDOW"] = str(spec["pi_context_window"])
+            guard_so = self._resolve_host_prctl_guard()
+            if guard_so is not None:
+                environment[ENV_PRCTL_GUARD_SO] = str(guard_so)
             if self.roles.get(agent) != "observer":
-                # Only player runtimes have the game CLI bridge; the Observer has
-                # no game client and must never receive MC_* credentials.
-                environment.update(spec.get("cli_environment") or {})
+                # Only non-secret game CLI routing keys enter the environment;
+                # MC_AGENT_TOKEN / MC_SUBMISSION_AUTHORITY arrive via stdin.
+                environment.update(self._pi_cli_public_environment(agent))
         return environment
 
     # ---- Pi runtime selection -----------------------------------------
@@ -2044,8 +2308,14 @@ class RunnerManager:
                 "Pi runner model configuration must not contain an inline api_key")
         return copied
 
+    @staticmethod
+    def _is_secret_cli_key(key: str) -> bool:
+        upper = key.upper()
+        return key in SECRET_CLI_ENV_KEYS or any(
+            marker in upper for marker in _SENSITIVE_CLI_ENV_MARKERS)
+
     def _pi_cli_environment(self, agent):
-        """MC_* environment for the Pi bash tool and the ``mc`` CLI wrapper."""
+        """Full MC_* environment for the Pi bash tool and ``mc`` wrapper."""
         container = self.runner_mode == "container"
         supplied = self.specs[agent].get("cli_environment")
         environment = {}
@@ -2059,6 +2329,22 @@ class RunnerManager:
         environment["MC_RUNTIME_SOCKET"] = (
             "/run/mc-broker/socket" if container else str(self._pi_host_broker_socket()))
         return environment
+
+    def _pi_cli_public_environment(self, agent) -> dict[str, str]:
+        """Non-secret MC_* routing vars safe for spec.json and container env."""
+        full = self._pi_cli_environment(agent)
+        return {
+            key: value for key, value in full.items()
+            if key in _PI_CLI_PUBLIC_ENVIRONMENT_KEYS and not self._is_secret_cli_key(key)
+        }
+
+    def _pi_cli_secret_environment(self, agent) -> dict[str, str]:
+        """Secret MC_* credentials delivered strictly via the stdin envelope."""
+        full = self._pi_cli_environment(agent)
+        return {
+            key: value for key, value in full.items()
+            if self._is_secret_cli_key(key)
+        }
 
     def _pi_retention_limits(self):
         storage = self.config.get("storage", {}) if isinstance(self.config, dict) else {}
@@ -2094,7 +2380,7 @@ class RunnerManager:
         if self.roles.get(agent) == "observer":
             return self._pi_observer_spec(agent)
         container = self.runner_mode == "container"
-        cli_environment = self._pi_cli_environment(agent)
+        public_cli_environment = self._pi_cli_public_environment(agent)
         spec = {
             "runner_runtime": "pi",
             "pi_cli": str(self.pi_cli),
@@ -2102,8 +2388,8 @@ class RunnerManager:
             "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
             "reference_root": "/reference" if container else str(self._pi_host_reference()),
             "team_memory_root": "/memory/team" if container else str(self._pi_host_team_memory()),
-            "broker_socket": cli_environment.get("MC_RUNTIME_SOCKET"),
-            "cli_environment": cli_environment,
+            "broker_socket": public_cli_environment.get("MC_RUNTIME_SOCKET"),
+            "cli_environment": public_cli_environment,
             "pi_model": self._pi_model_with_forwarder(agent),
         }
         spec.update(self._pi_retention_limits())
@@ -2154,6 +2440,11 @@ class RunnerManager:
                 spec["cli_environment"] = {}
                 spec["broker_socket"] = None
                 spec.pop("team_memory_root", None)
+        elif isinstance(spec.get("cli_environment"), dict):
+            spec["cli_environment"] = {
+                key: value for key, value in spec["cli_environment"].items()
+                if not self._is_secret_cli_key(str(key))
+            }
         return spec
 
     def _process_cwd(self, agent):
@@ -2161,6 +2452,32 @@ class RunnerManager:
         if self._agent_runtime(agent) == "pi":
             return self._pi_host_workspace(agent)
         return self.run_dir
+
+    def _resolve_host_prctl_guard(self) -> Path | None:
+        """Compile or resolve the host ``prctl_guard.so`` outside ``pi_runtime/``."""
+        if not sys.platform.startswith("linux"):
+            return None
+        if self._prctl_guard_so is not None and self._prctl_guard_so.is_file():
+            return self._prctl_guard_so
+        try:
+            tree = self._pi_runtime_tree()
+        except RunnerControlError:
+            return None
+        source = tree / "prctl_guard.c"
+        if source.is_file():
+            cache_dir = self.runners_dir / "prctl-guard"
+            self.runners_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                compiled = ensure_prctl_guard_so(source, cache_dir=cache_dir)
+            except CredentialHygieneError as exc:
+                raise RunnerControlError(str(exc)) from None
+            self._prctl_guard_so = compiled
+            return compiled
+        legacy = tree / "prctl_guard.so"
+        if legacy.is_file():
+            self._prctl_guard_so = legacy
+            return legacy
+        return None
 
     def _validate_pi_runtime(self):
         """Fail closed before spawning Pi runners when the pinned runtime is absent."""
@@ -2194,11 +2511,11 @@ class RunnerManager:
                 raise RunnerControlError(
                     "the pinned Pi " + role + " extension is missing: " + str(extension))
         if sys.platform.startswith("linux"):
-            guard = tree / "prctl_guard.so"
-            if not guard.is_file():
+            guard = self._resolve_host_prctl_guard()
+            if guard is None or not guard.is_file():
                 raise RunnerControlError(
-                    "the pinned Pi prctl guard is missing: " + str(guard) +
-                    " (build pi_runtime/prctl_guard.so)")
+                    "the pinned Pi prctl guard source is missing: " +
+                    str(tree / "prctl_guard.c"))
 
     # ---- lifecycle ----------------------------------------------------
     async def start(self):
@@ -2215,10 +2532,13 @@ class RunnerManager:
         os.chmod(self.runners_dir, 0o700)
         await self.server.start()
         self._started = True
-        starters = [asyncio.create_task(self._start_one(agent),
-                                        name=f"runner-start-{agent}") for agent in self.agents]
+        starters: list[asyncio.Task] = []
         try:
+            # Always fence stale processes/containers BEFORE scheduling new spawns
+            # so a racing fence cannot kill a freshly spawned runner.
             await self._fence_stale()
+            starters = [asyncio.create_task(self._start_one(agent),
+                                            name=f"runner-start-{agent}") for agent in self.agents]
             await asyncio.gather(*starters)
             self._write_process_state()
             return {agent: self.states[agent]["ready_info"] for agent in self.agents}
@@ -2226,7 +2546,8 @@ class RunnerManager:
             for task in starters:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*starters, return_exceptions=True)
+            if starters:
+                await asyncio.gather(*starters, return_exceptions=True)
             await self.stop(grace=5)
             raise
 
@@ -2236,6 +2557,7 @@ class RunnerManager:
         saved = await asyncio.to_thread(self.recorder.get_state, "runner_processes", {})
         if not isinstance(saved, dict):
             return
+        extra_modules = (self.runner_module,) if self.runner_module else ()
         for agent, info in saved.items():
             if agent not in self.states or not isinstance(info, dict):
                 continue
@@ -2248,13 +2570,10 @@ class RunnerManager:
             pid = info.get("pid")
             if type(pid) is not int or pid <= 1:
                 continue
-            if not self._pid_is_runner(pid, agent):
+            if not self._pid_is_runner(pid, agent, saved_info=info,
+                                       extra_modules=extra_modules):
                 continue
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                continue
-            except OSError:
+            if not signal_process_group(pid, signal.SIGKILL):
                 continue
             self._record("stale_runner_fenced", {"agent_id": agent, "pid": pid})
             deadline = time.monotonic() + 5
@@ -2272,13 +2591,51 @@ class RunnerManager:
             return True
 
     @staticmethod
-    def _pid_is_runner(pid, agent):
+    def _pid_start_ticks(pid: int) -> int | None:
         try:
-            command = Path(f"/proc/{pid}/cmdline").read_bytes()
-            if not any(module.encode() in command for module in _PI_RUNNER_MODULES):
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return None
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat_text[rparen + 1:].split()
+        # Field 22 (starttime) is index 19 after the closing ')' of comm.
+        if len(fields) <= 19:
+            return None
+        try:
+            return int(fields[19])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _pid_is_runner(pid, agent, *, saved_info: dict[str, Any] | None = None,
+                       extra_modules: tuple[str, ...] = ()):
+        try:
+            proc_dir = Path(f"/proc/{pid}")
+            command = (proc_dir / "cmdline").read_bytes()
+        except (OSError, ValueError):
+            return False
+        modules = _PI_RUNNER_MODULES + tuple(m for m in extra_modules if m)
+        if not any(module.encode() in command for module in modules):
+            return False
+        if hasattr(os, "getuid"):
+            try:
+                if proc_dir.stat().st_uid != os.getuid():
+                    return False
+            except OSError:
                 return False
-            environment = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        try:
+            environment = (proc_dir / "environ").read_bytes().split(b"\0")
             return f"HARNESS_RUNNER_AGENT={agent}".encode() in environment
+        except PermissionError:
+            # Hardened runners clear PR_SET_DUMPABLE=0 so /proc/<pid>/environ is
+            # unreadable even for the same UID. Fall back to cmdline + UID +
+            # kernel start_ticks saved when we spawned the process.
+            if isinstance(saved_info, dict) and type(saved_info.get("start_ticks")) is int:
+                current_ticks = RunnerManager._pid_start_ticks(pid)
+                return current_ticks == saved_info["start_ticks"]
+            return True
         except (OSError, ValueError):
             return False
 
@@ -2329,22 +2686,13 @@ class RunnerManager:
 
     def _container_environment(self, agent):
         runtime = self.config.get("runtime", {}) if isinstance(self.config, dict) else {}
-        restricted = self._agent_egress(agent) == _RUNNER_EGRESS_MODEL_ONLY
+        secret_names = self._secret_env_names_for_agent(agent)
         allowed = {"PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
                    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
                    "http_proxy", "https_proxy", "no_proxy",
                    "HARNESS_RUNNER_RPC_TIMEOUT_S"}
-        if not restricted:
-            # Restricted-egress runners never receive provider/web credentials:
-            # the host-side forwarder injects the provider key and the web tools
-            # run in the Supervisor, so the container environment carries neither.
-            for group in (self.config.get("model", {}), self.config.get("web", {})):
-                for key in ("api_key_env", "search_key_env", "fetch_key_env"):
-                    name = group.get(key) if isinstance(group, dict) else None
-                    if isinstance(name, str):
-                        allowed.add(name)
         environment = {key: value for key, value in self.runner_env.items()
-                       if key in allowed}
+                       if key in allowed and key not in secret_names}
         environment["PATH"] = environment.get(
             "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         # The frozen source snapshot is bind-mounted over this same absolute path,
@@ -2360,42 +2708,51 @@ class RunnerManager:
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment.update({
             "HARNESS_RUNNER_SOCKET": "/run/mc-runner-rpc/control.sock",
-            "HARNESS_RUNNER_TOKEN": self.token_by_agent[agent],
             "HARNESS_RUNNER_AGENT": agent,
             "HARNESS_RUNNER_ROLE": self.states[agent]["role"],
             "HARNESS_RUNNER_SPEC": "/run/mc-runner/spec.json",
             "HARNESS_RUNNER_RUN_ID": self.run_id,
+            ENV_RUNNER_SECRETS_STDIN: "1",
             # Container runners get the same per-call RPC bound as process
             # runners instead of silently using the transport default.
             "HARNESS_RUNNER_RPC_TIMEOUT_S": str(
                 runtime.get("runner_rpc_timeout_s", 120)),
         })
-        if restricted:
-            # Capability for the host model forwarder only. pi_runner does not
-            # forward this key into the Pi child/bash environment, and the
-            # hardened PID 1 env is not readable through /proc by the same uid.
-            environment[ENV_MODEL_FORWARDER_TOKEN] = self.model_forwarder_token
         if self._agent_runtime(agent) == "pi":
             spec = self._pi_spec(agent)
             environment["HARNESS_PI_CLI"] = spec["pi_cli"]
             environment["HARNESS_PI_CONTEXT_WINDOW"] = str(spec["pi_context_window"])
+            guard_so = self._resolve_host_prctl_guard()
+            if guard_so is not None:
+                environment[ENV_PRCTL_GUARD_SO] = "/run/mc-runner/prctl_guard.so"
             if self.roles.get(agent) != "observer":
-                # Only the players' Pi runtime has the game CLI: put the wrapper
-                # dir on PATH and forward the bound MC_* broker credentials. The
-                # Observer has no shell/game client and gets none of these.
+                # Only non-secret game CLI routing vars enter -e; MC_AGENT_TOKEN
+                # and MC_SUBMISSION_AUTHORITY arrive via the one-shot stdin pipe.
                 environment["PATH"] = "/state/bin" + os.pathsep + environment["PATH"]
-                environment.update(spec.get("cli_environment") or {})
+                environment.update(self._pi_cli_public_environment(agent))
         return environment
 
+    def _container_user_flags(self) -> list[str]:
+        if not self.container_user:
+            return []
+        text = str(self.container_user)
+        if ":" in text:
+            uid_part, gid_part = text.split(":", 1)
+            if uid_part.isdigit() and gid_part.isdigit():
+                return list(self.container_engine.user_args(int(uid_part), int(gid_part)))
+        if getattr(self.container_engine, "kind", "docker") == "podman":
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            gid = os.getgid() if hasattr(os, "getgid") else 0
+            return list(self.container_engine.user_args(uid, gid))
+        return ["--user", text]
+
     def _container_args(self, agent, spec_path, state_dir):
-        state = self.states[agent]
         name = self._container_name(agent)
         args = [
-            # SECURITY: no `--init`. The hardened Python runner (PR_SET_DUMPABLE=0
-            # plus signal handlers) is PID 1 so container env secrets are not
-            # inherited by an unhardened tini PID 1 that model-directed
-            # `/proc/1/environ` reads could disclose.
-            "run", "--rm", "--name", name,
+            # SECURITY: no `--init`, pass `-i` for one-shot stdin secrets. The
+            # hardened Python runner (PR_SET_DUMPABLE=0 + SIGCHLD zombie reaper)
+            # is PID 1, so zero secrets appear in CLI argv, inspect, or disk.
+            "run", "--rm", "-i", "--name", name,
             "--label", "minecraft-harness.runner=1",
             "--label", f"minecraft-harness.run={self.run_id}",
             "--label", f"minecraft-harness.agent={agent}",
@@ -2405,7 +2762,7 @@ class RunnerManager:
             "--cpus", str(self.container_cpus),
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            *(["--user", self.container_user] if self.container_user else []),
+            *self._container_user_flags(),
             "--workdir", "/state",
             "--mount", f"type=bind,src={self._frozen_source_path()},"
                        f"dst={self.container_source_root / 'src'},readonly",
@@ -2430,6 +2787,12 @@ class RunnerManager:
                 "--mount", f"type=bind,src={pi_runtime_tree},"
                            f"dst={pi_runtime_tree},readonly",
             ]
+            guard_so = self._resolve_host_prctl_guard()
+            if guard_so is not None:
+                args += [
+                    "--mount", f"type=bind,src={guard_so},"
+                               "dst=/run/mc-runner/prctl_guard.so,readonly",
+                ]
             if self.roles.get(agent) != "observer":
                 args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
                                    f"dst={pi['team_memory_root']}"]
@@ -2442,7 +2805,10 @@ class RunnerManager:
         args += ["--mount", f"type=bind,src={self.socket_path},"
                            "dst=/run/mc-runner-rpc/control.sock"]
         if self.container_read_only:
-            args += ["--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m"]
+            args += [
+                *self.container_engine.readonly_args(),
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
+            ]
         # runc rejects a symlinked venv python as an OCI entrypoint on this
         # host; /bin/sh exec keeps the venv semantics and has no extra process.
         args += ["--entrypoint", "/bin/sh"]
@@ -2461,21 +2827,25 @@ class RunnerManager:
         (state_dir / "home").mkdir(exist_ok=True, mode=0o700)
         (state_dir / "tmp").mkdir(exist_ok=True, mode=0o700)
         arguments = self._container_args(agent, spec_path, state_dir)
-        environment = {"PATH": self.runner_env.get("PATH", os.environ.get("PATH", ""))}
-        if os.environ.get("DOCKER_HOST"):
-            environment["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
+        environment = self._container_cli_env()
         state["container"] = name
         try:
             process = await asyncio.create_subprocess_exec(
                 self.docker_bin, *arguments,
                 cwd=str(self.run_dir), env=environment,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=log, stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True)
+            await self._deliver_stdin_secrets(
+                process, self._runner_secret_envelope(agent))
         except BaseException:
             state["container"] = None
             raise
         return process
+
+    def _runner_log_path(self, agent: str) -> Path:
+        """Host-only runner log inside 0700 runners_dir (never mounted RW)."""
+        return self.runners_dir / f"{agent}.log"
 
     async def _spawn(self, agent):
         if self.closing:
@@ -2489,11 +2859,11 @@ class RunnerManager:
             await asyncio.to_thread(self._ensure_pi_roots, agent)
         spec = self._runner_spec(agent)
         await asyncio.to_thread(atomic_json, spec_path, spec)
-        log_path = self.run_dir / "agents" / agent / "runner.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path = self._runner_log_path(agent)
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             if log_path.stat().st_size > self.log_max_bytes:
-                rotated = log_path.with_name("runner.log.1")
+                rotated = log_path.with_name(f"{agent}.log.1")
                 try:
                     rotated.unlink()
                 except FileNotFoundError:
@@ -2515,14 +2885,18 @@ class RunnerManager:
                 process = await asyncio.create_subprocess_exec(
                     self.python, "-m", self._agent_module(agent),
                     cwd=str(self._process_cwd(agent)), env=environment,
-                    stdin=asyncio.subprocess.DEVNULL,
+                    stdin=asyncio.subprocess.PIPE,
                     stdout=log, stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True)
+                await self._deliver_stdin_secrets(
+                    process, self._runner_secret_envelope(agent))
         except BaseException:
             log.close()
             state["container"] = None
             raise
-        state.update(process=process, log=log, pid=process.pid, ready_event=asyncio.Event(),
+        state.update(process=process, log=log, pid=process.pid,
+                     start_ticks=self._pid_start_ticks(process.pid),
+                     ready_event=asyncio.Event(),
                      finished_event=asyncio.Event(), result=None,
                      started_at=time.time(), last_heartbeat=time.monotonic())
         state["ready_info"] = None
@@ -2583,17 +2957,12 @@ class RunnerManager:
                         pass
         else:
             if process is not None and process.returncode is None:
-                try:
-                    process.terminate()
-                except ProcessLookupError:
-                    pass
+                signal_process_group(process.pid, signal.SIGTERM)
                 try:
                     await asyncio.wait_for(process.wait(), 5)
                 except TimeoutError:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
+                    signal_process_group(
+                        process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
                     try:
                         await asyncio.wait_for(process.wait(), 5)
                     except TimeoutError:
@@ -2618,6 +2987,7 @@ class RunnerManager:
                 value[agent] = {"pid": state["process"].pid, "role": state["role"],
                                 "container": state.get("container"),
                                 "started_at": state.get("started_at"),
+                                "start_ticks": state.get("start_ticks"),
                                 "attempts": state.get("attempts", 0)}
         try:
             self.recorder.set_state("runner_processes", value)
@@ -2731,6 +3101,12 @@ class RunnerManager:
             # The configured restart limit is a consecutive-failure bound, not a
             # lifetime crash quota for a 54-hour run.
             state["attempts"] = 0
+            state["last_heartbeat"] = time.monotonic()
+            old_hb = state.get("heartbeat_task")
+            if old_hb is not None and not old_hb.done():
+                old_hb.cancel()
+            state["heartbeat_task"] = asyncio.create_task(
+                self._heartbeat_watch(agent), name=f"runner-heartbeat-{agent}")
             return
         for task in (exit_task, ready_task):
             if not task.done():
@@ -2740,14 +3116,15 @@ class RunnerManager:
         raise RunnerControlError("restarted runner did not become ready")
 
     def _stdout_fallback(self, agent):
-        """Read the runner's one documented stdout fallback line, if any.
+        """Read the runner's authenticated stdout fallback line, if any.
 
-        Only the current process attempt is considered: the log is append-only
-        across restarts and a stale fallback from an earlier attempt must never
-        be attributed to the current one.
+        Only the current process attempt is considered, the log lives inside
+        host-only 0700 ``runners_dir`` (never mounted RW into containers), and
+        every fallback record must carry a valid HMAC-SHA256 keyed by the
+        bound ``runner_token`` so child/stderr output cannot spoof a result.
         """
         state = self.states[agent]
-        path = self.run_dir / "agents" / agent / "runner.log"
+        path = self._runner_log_path(agent)
         try:
             with path.open("rb") as stream:
                 stream.seek(0, os.SEEK_END)
@@ -2757,6 +3134,7 @@ class RunnerManager:
                 data = stream.read()
         except OSError:
             return None
+        token = self.token_by_agent.get(agent, "")
         for line in reversed(data.splitlines()):
             if b"__runner_result__" not in line:
                 continue
@@ -2765,9 +3143,12 @@ class RunnerManager:
             except (UnicodeError, ValueError):
                 continue
             result = document.get("__runner_result__") if isinstance(document, dict) else None
+            signature = document.get("__runner_result_hmac__") if isinstance(document, dict) else None
             if isinstance(result, dict) and isinstance(result.get("status"), str):
                 claimed = result.get("agent_id")
                 if claimed is not None and claimed != agent:
+                    continue
+                if not verify_runner_result(result, signature, token):
                     continue
                 return result
         return None
@@ -2801,10 +3182,8 @@ class RunnerManager:
                 if self.runner_mode == "container":
                     await self._remove_owned_container(state.get("container"))
                 else:
-                    try:
-                        os.kill(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    signal_process_group(
+                        process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
                 # The monitor task handles the process exit/restart. Do not
                 # emit a timeout event every poll interval for the same PID.
                 return
@@ -2861,10 +3240,7 @@ class RunnerManager:
                 if name:
                     await self._docker("kill", "--signal=SIGTERM", name, timeout=15)
             else:
-                try:
-                    process.terminate()
-                except ProcessLookupError:
-                    pass
+                signal_process_group(process.pid, signal.SIGTERM)
         deadline = time.monotonic() + max(0.0, float(grace))
         for agent in self.agents:
             state = self.states[agent]
@@ -2877,10 +3253,8 @@ class RunnerManager:
                 if self.runner_mode == "container":
                     await self._remove_owned_container(state.get("container"))
                 else:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
+                    signal_process_group(
+                        process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
                 try:
                     await asyncio.wait_for(process.wait(), 5)
                 except TimeoutError:

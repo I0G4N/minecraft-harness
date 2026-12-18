@@ -218,11 +218,15 @@ class SpecAndConfigTests(unittest.TestCase):
             spec_path=root / "spec.json", run_id="run-1")
 
     def _document(self, root: Path, **overrides):
+        fake_cli = root / "pi_runtime" / "cli.js"
+        fake_cli.parent.mkdir(parents=True, exist_ok=True)
+        if not fake_cli.exists():
+            fake_cli.write_text("// test stub\n", encoding="utf-8")
         document = {
             "schema_version": 1, "run_id": "run-1", "agent_id": "player1",
             "role": "player", "runner_runtime": "pi",
             "state_root": str(root / "state"),
-            "pi_cli": str(PI_CLI), "pi_context_window": 64000,
+            "pi_cli": str(fake_cli), "pi_context_window": 64000,
             "heartbeat_s": 10,
             "agent_config": {"agent_id": "player1", "goal": "observe"},
             "pi_model": {"base_url": "https://example.test/v1", "model": "m"},
@@ -248,12 +252,15 @@ class SpecAndConfigTests(unittest.TestCase):
     def test_invalid_retention_caps_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for overrides in ({"pi_session_max_bytes": 0},
-                              {"pi_session_max_bytes": "big"},
-                              {"pi_artifact_max_bytes": -1},
-                              {"pi_artifact_max_bytes": True}):
+            cases = (
+                ({"pi_session_max_bytes": 0}, r"pi_session_max_bytes"),
+                ({"pi_session_max_bytes": "big"}, r"pi_session_max_bytes"),
+                ({"pi_artifact_max_bytes": -1}, r"pi_artifact_max_bytes"),
+                ({"pi_artifact_max_bytes": True}, r"pi_artifact_max_bytes"),
+            )
+            for overrides, pattern in cases:
                 with self.subTest(overrides=overrides):
-                    with self.assertRaises(pi_runner.PiRunnerError):
+                    with self.assertRaisesRegex(pi_runner.PiRunnerError, pattern):
                         pi_runner._validate_spec(self._document(root, **overrides),
                                                  self._environment(root))
 

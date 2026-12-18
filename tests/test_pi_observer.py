@@ -36,8 +36,11 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = REPO / "src"
-PI_CLI = (REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
-          "pi-coding-agent" / "dist" / "bundle" / "cli.js")
+PI_CLI = Path(os.environ.get(
+    "HARNESS_PI_CLI",
+    str(REPO / "pi_runtime" / "node_modules" / "@earendil-works" /
+        "pi-coding-agent" / "dist" / "bundle" / "cli.js"),
+))
 HAVE_PI_RUNTIME = shutil.which("node") is not None and PI_CLI.is_file()
 
 TOKEN = "pi-observer-test-token"
@@ -436,13 +439,34 @@ class PiObserverBridgeTests(unittest.TestCase):
             PiObserverBridge(FakeRpc(agent_id="player1"))
 
     def test_peer_pid_allowlist_rejects_foreign_loopback_clients(self):
-        self.bridge.set_allowed_peer_pid(os.getpid() + 1)
-        with self.assertRaises((urllib.error.URLError, ConnectionError,
-                                TimeoutError)):
-            self.post("records_read", {})
-        self.assertEqual(self.rpc.calls, [])
-        self.bridge.set_allowed_peer_pid(os.getpid())
-        self.assertEqual(self.post("records_read", {})[0], 200)
+        import httpx
+        from minecraft_harness.pi_observer_bridge import PiObserverBridge
+
+        with tempfile.TemporaryDirectory() as directory:
+            sock_path = Path(directory) / "observer-bridge.sock"
+            uds_rpc = FakeRpc()
+            uds_bridge = PiObserverBridge(uds_rpc, socket_path=sock_path)
+            uds_bridge.start()
+            try:
+                uds_bridge.set_allowed_peer_pid(os.getpid() + 1)
+                client = httpx.Client(
+                    transport=httpx.HTTPTransport(uds=str(sock_path)),
+                    trust_env=False, timeout=5)
+                try:
+                    with self.assertRaises(httpx.TransportError):
+                        client.post(uds_bridge.base_url + "/tool",
+                                    json={"tool": "records_read", "arguments": {}},
+                                    headers={"authorization": "Bearer " + uds_bridge.token})
+                    self.assertEqual(uds_rpc.calls, [])
+                    uds_bridge.set_allowed_peer_pid(os.getpid())
+                    resp = client.post(uds_bridge.base_url + "/tool",
+                                       json={"tool": "records_read", "arguments": {}},
+                                       headers={"authorization": "Bearer " + uds_bridge.token})
+                    self.assertEqual(resp.status_code, 200)
+                finally:
+                    client.close()
+            finally:
+                uds_bridge.stop()
 
     def test_authentication_and_unknown_tools(self):
         self.assertEqual(self.post("records_read", {})[0], 200)
@@ -890,11 +914,11 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("records_read", prompt_text)
         self.assertIn("observer_report", prompt_text)
         self.assertTrue(list((state / "pi-sessions").rglob("*.jsonl")))
-        # The local proxy credential file is removed after the first
-        # authenticated request; only the redaction marker remains in the ledger.
+        # Zero models.json: mcproxy is registered in-memory from the one-shot
+        # bootstrap FD over abstract AF_UNIX + SO_PEERCRED.
         self.assertFalse((state / "home" / ".pi" / "agent" / "models.json").exists())
-        self.assertIn("pi_cli_auth_redacted",
-                      [event["kind"] for event in self.hub.events])
+        self.assertNotIn("pi_cli_auth_redacted",
+                         [event["kind"] for event in self.hub.events])
 
     async def test_observer_artifact_budget_is_trusted_control_plane_state(self):
         spec_path = self.make_spec()
@@ -1124,7 +1148,8 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, encoded)
         self.assertNotIn("HARNESS_PI_BRIDGE_TOKEN", environment)
         self.assertNotIn("HARNESS_PI_BRIDGE_TOKEN_FD", environment)
-        self.assertEqual(environment["HARNESS_PI_BRIDGE_URL"], "http://127.0.0.1:1")
+        self.assertNotIn("HARNESS_PI_BRIDGE_URL", environment)
+        self.assertNotIn("HARNESS_PI_BOOTSTRAP_FD", environment)
         self.assertIn("NO_PROXY", environment)
         preload = environment.get("LD_PRELOAD", "")
         self.assertIn("prctl_guard.so", preload)

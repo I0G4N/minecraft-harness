@@ -189,5 +189,55 @@ class StreamingObserverTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(result['json']).read_text())['event_count'], 0)
 
 
+class ObserverAgentHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_history_read_works_schema_allowlist_enforced_and_db_closed(self):
+        import sqlite3
+        from minecraft_harness.budget import Budget
+        from minecraft_harness.config import validate_config
+        from minecraft_harness.models import FakeModel
+        from minecraft_harness.observer.agent import ObserverAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recorder = Recorder(root)
+            self.addCleanup(recorder.close)
+            cfg = validate_config({"agents": {"count": 1, "ids": ["player1"]}})
+            budget = Budget(cfg["budgets"], recorder)
+            agent = ObserverAgent(
+                {"agent_id": "observer", "mode": "live", "max_rounds": 1},
+                root,
+                recorder,
+                FakeModel(),
+                budget,
+                state_root=root / "observer_state",
+            )
+            try:
+                # 1. history_read reads an archived conversation directly without AttributeError
+                #    and still rejects non-matching archive names.
+                archive_name = "history-0123456789abcdef0123.json"
+                archive_dir = root / "observer_state"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                (archive_dir / archive_name).write_text('[{"role":"user","content":"hello"}]', encoding="utf-8")
+                result = await agent._dispatch("history_read", {"archive": archive_name, "offset": 0, "limit": 100}, "call-1")
+                self.assertEqual(result["archive"], archive_name)
+                self.assertIn("hello", result["content"])
+                with self.assertRaises(PermissionError):
+                    await agent._dispatch("history_read", {"archive": "../secret.json"}, "call-1b")
+
+                # 2. Unknown/unlisted tool is rejected by schema allowlist.
+                with self.assertRaises(PermissionError):
+                    await agent._dispatch("mc_execute", {"code": "1+1"}, "call-2")
+
+                # 3. close() closes the underlying SQLite connection.
+                db = agent._issue_db
+                self.assertIsNotNone(db)
+                agent.close()
+                self.assertIsNone(agent._issue_db)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    db.execute("SELECT 1")
+            finally:
+                agent.close()
+
+
 if __name__ == "__main__":
     unittest.main()

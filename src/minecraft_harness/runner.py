@@ -49,7 +49,13 @@ from typing import Any, Mapping
 
 from .agents.loop import AgentLoop
 from .models.client import build_model
-from .pi_security import CredentialHygieneError, harden_process_credentials
+from .pi_security import (
+    CredentialHygieneError,
+    harden_process_credentials,
+    install_zombie_reaper,
+    read_stdin_secrets_envelope,
+    sign_runner_result,
+)
 from .runner_rpc import RpcClient, RpcError
 
 
@@ -150,19 +156,34 @@ class RunnerEnvironment:
     role: str
     spec_path: Path
     run_id: str | None = None
+    upstream_api_key: str | None = None
+    upstream_api_key_env: str | None = None
+    model_forwarder_token: str | None = None
 
     @classmethod
-    def from_environment(cls, environment: Mapping[str, str]) -> RunnerEnvironment:
+    def from_environment(
+        cls,
+        environment: Mapping[str, str],
+        *,
+        secrets_envelope: Mapping[str, Any] | None = None,
+    ) -> RunnerEnvironment:
         raw: dict[str, str] = {}
-        for name in (ENV_RUNNER_SOCKET, ENV_RUNNER_TOKEN, ENV_RUNNER_AGENT,
+        for name in (ENV_RUNNER_SOCKET, ENV_RUNNER_AGENT,
                      ENV_RUNNER_ROLE, ENV_RUNNER_SPEC):
             value = environment.get(name)
             if not isinstance(value, str) or not value:
                 raise RunnerStartupError(f"Missing required runner environment variable {name}")
             raw[name] = value
+        if secrets_envelope is not None:
+            token = secrets_envelope.get("runner_token")
+            if not isinstance(token, str) or not token:
+                raise RunnerStartupError("Missing runner_token in stdin secret envelope")
+        else:
+            token = environment.get(ENV_RUNNER_TOKEN)
+            if not isinstance(token, str) or not token:
+                raise RunnerStartupError(f"Missing required runner environment variable {ENV_RUNNER_TOKEN}")
         socket_path = _absolute_path(raw[ENV_RUNNER_SOCKET], ENV_RUNNER_SOCKET)
         spec_path = _absolute_path(raw[ENV_RUNNER_SPEC], ENV_RUNNER_SPEC)
-        token = raw[ENV_RUNNER_TOKEN]
         if len(token) > MAX_TOKEN_CHARS or "\x00" in token:
             raise RunnerStartupError("HARNESS_RUNNER_TOKEN is not a usable token")
         agent_id = raw[ENV_RUNNER_AGENT]
@@ -174,8 +195,32 @@ class RunnerEnvironment:
         run_id = environment.get(ENV_RUNNER_RUN_ID)
         if run_id is not None and not isinstance(run_id, str):
             raise RunnerStartupError("HARNESS_RUNNER_RUN_ID must be a string")
-        return cls(socket_path=socket_path, token=token, agent_id=agent_id,
-                   role=role, spec_path=spec_path, run_id=run_id or None)
+        upstream_api_key: str | None = None
+        upstream_api_key_env: str | None = None
+        model_forwarder_token: str | None = None
+        if secrets_envelope is not None:
+            raw_key = secrets_envelope.get("upstream_api_key")
+            if raw_key is not None:
+                if not isinstance(raw_key, str) or len(raw_key) > MAX_TOKEN_CHARS or "\x00" in raw_key:
+                    raise RunnerStartupError("Invalid upstream_api_key in stdin secret envelope")
+                if raw_key:
+                    upstream_api_key = raw_key
+            raw_key_env = secrets_envelope.get("upstream_api_key_env")
+            if isinstance(raw_key_env, str) and raw_key_env:
+                upstream_api_key_env = raw_key_env
+            raw_fwd = secrets_envelope.get("model_forwarder_token")
+            if raw_fwd is not None:
+                if not isinstance(raw_fwd, str) or len(raw_fwd) > MAX_TOKEN_CHARS or "\x00" in raw_fwd:
+                    raise RunnerStartupError("Invalid model_forwarder_token in stdin secret envelope")
+                if raw_fwd:
+                    model_forwarder_token = raw_fwd
+        return cls(
+            socket_path=socket_path, token=token, agent_id=agent_id,
+            role=role, spec_path=spec_path, run_id=run_id or None,
+            upstream_api_key=upstream_api_key,
+            upstream_api_key_env=upstream_api_key_env,
+            model_forwarder_token=model_forwarder_token,
+        )
 
 
 @dataclass(frozen=True)
@@ -658,7 +703,13 @@ class RemoteArtifactAPI(_RemoteService):
     def grant(self, agent_id: str, digest: str) -> Any:
         digest = self._digest(digest)
         self._identity(agent_id)
-        result = self._call("artifact.grant", {"hash": digest})
+        try:
+            result = self._call("artifact.grant", {"hash": digest})
+        except PermissionError:
+            # The hardened control plane grants artifacts strictly server-side
+            # on put_artifact / read_events / gateway responses; runners cannot
+            # self-grant arbitrary hashes.
+            return {"granted": False}
         self._granted.add(digest)
         return result
 
@@ -766,7 +817,10 @@ def prepare_runner(environment: RunnerEnvironment, spec: RunnerSpec) -> Prepared
     artifacts = RemoteArtifactAPI(client, agent_id=environment.agent_id)
 
     try:
-        model = build_model(spec.model)
+        model_config = dict(spec.model)
+        if environment.upstream_api_key:
+            model_config["api_key"] = environment.upstream_api_key
+        model = build_model(model_config)
     except Exception as exc:
         raise RunnerStartupError(
             f"Could not construct the model client: {type(exc).__name__}: {exc}") from None
@@ -911,7 +965,8 @@ def _stopped_result(spec: RunnerSpec, agent: Any) -> dict[str, Any]:
 
 
 async def _deliver_finished(client: RpcClient, result: dict[str, Any],
-                            real_stdout: Any) -> bool:
+                            real_stdout: Any,
+                            *, runner_token: str | None = None) -> bool:
     """Send ``runner.finished``; fall back to the one allowed stdout line."""
     params = {"result": result}
     for attempt in range(2):
@@ -928,15 +983,20 @@ async def _deliver_finished(client: RpcClient, result: dict[str, Any],
                 except asyncio.CancelledError:
                     raise
             continue
-    _write_stdout_result(real_stdout, result)
+    token = runner_token or getattr(client, "token", "") or ""
+    _write_stdout_result(real_stdout, result, runner_token=token)
     return False
 
 
-def _write_stdout_result(real_stdout: Any, result: dict[str, Any]) -> None:
+def _write_stdout_result(real_stdout: Any, result: dict[str, Any],
+                         *, runner_token: str = "") -> None:
     if real_stdout is None:
         return
     try:
-        line = json.dumps({"__runner_result__": result}, ensure_ascii=False, default=str)
+        envelope: dict[str, Any] = {"__runner_result__": result}
+        if runner_token:
+            envelope["__runner_result_hmac__"] = sign_runner_result(result, runner_token)
+        line = json.dumps(envelope, ensure_ascii=False, default=str)
         real_stdout.write(line + "\n")
         real_stdout.flush()
     except (OSError, ValueError, TypeError):
@@ -964,76 +1024,88 @@ async def _run_prepared(prepared: PreparedRunner, early_stop: threading.Event,
     """Announce readiness, run the agent, then report a single terminal result."""
     stop_event = asyncio.Event()
     _install_stop_signal_handlers(stop_event)
-    if early_stop.is_set():
-        return 0
+    remove_zombie_reaper = install_zombie_reaper()
     try:
-        await prepared.client.call("runner.ready", prepared.ready_params,
-                                   timeout_s=READY_TIMEOUT_SECONDS)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        if stop_event.is_set() or early_stop.is_set():
-            return 0  # control plane is shutting down; nothing was started
-        raise RunnerStartupError(
-            f"runner.ready failed: {type(exc).__name__}") from None
-    if stop_event.is_set():
-        # A signal arrived while readiness was in flight: report a clean stop
-        # without starting the agent at all.
-        await _deliver_finished(prepared.client,
-                                _stopped_result(prepared.spec, prepared.agent),
-                                real_stdout)
-        return 0
-
-    state = {"status": "running"}
-    heartbeat_task = asyncio.create_task(
-        _heartbeat_loop(prepared.client, prepared.agent, prepared.heartbeat_s, state),
-        name=f"runner-heartbeat-{prepared.spec.agent_id}")
-    agent_task = asyncio.create_task(
-        prepared.agent.run(), name=f"agent-{prepared.spec.agent_id}")
-    stop_task = asyncio.create_task(stop_event.wait(),
-                                    name=f"runner-stop-{prepared.spec.agent_id}")
-    runtime_failure = False
-    try:
+        if early_stop.is_set():
+            return 0
         try:
-            done, _pending = await asyncio.wait(
-                {agent_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-            if agent_task in done:
-                try:
-                    result = agent_task.result()
-                    if not isinstance(result, dict):
-                        raise RunnerStartupError("Agent returned a non-object result")
-                except asyncio.CancelledError:
-                    result = _stopped_result(prepared.spec, prepared.agent)
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except BaseException as exc:
-                    runtime_failure = True
-                    state["status"] = "failed"
-                    result = {"agent_id": prepared.spec.agent_id,
-                              "status": "infra_failed", "turns": _turns(prepared.agent),
-                              "error": type(exc).__name__}
-            else:
-                # SIGTERM/SIGINT: cancel the agent and let its cancellation
-                # handler write the final checkpoint and stop record. Await it
-                # through asyncio.wait (not asyncio.wait_for) so a task whose
-                # cancellation is slow cannot block shutdown forever.
-                state["status"] = "stopping"
-                agent_task.cancel()
-                await asyncio.wait({agent_task},
-                                   timeout=AGENT_CANCEL_GRACE_SECONDS)
-                result = _stopped_result(prepared.spec, prepared.agent)
-        except (KeyboardInterrupt, SystemExit):
-            state["status"] = "stopping"
+            await prepared.client.call("runner.ready", prepared.ready_params,
+                                       timeout_s=READY_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
             raise
+        except Exception as exc:
+            if stop_event.is_set() or early_stop.is_set():
+                return 0  # control plane is shutting down; nothing was started
+            raise RunnerStartupError(
+                f"runner.ready failed: {type(exc).__name__}") from None
+        if stop_event.is_set():
+            # A signal arrived while readiness was in flight: report a clean stop
+            # without starting the agent at all.
+            await _deliver_finished(prepared.client,
+                                    _stopped_result(prepared.spec, prepared.agent),
+                                    real_stdout,
+                                    runner_token=prepared.environment.token)
+            return 0
+
+        state = {"status": "running"}
+        heartbeat_task = asyncio.create_task(
+            _heartbeat_loop(prepared.client, prepared.agent, prepared.heartbeat_s, state),
+            name=f"runner-heartbeat-{prepared.spec.agent_id}")
+        agent_task = asyncio.create_task(
+            prepared.agent.run(), name=f"agent-{prepared.spec.agent_id}")
+        stop_task = asyncio.create_task(stop_event.wait(),
+                                        name=f"runner-stop-{prepared.spec.agent_id}")
+        runtime_failure = False
+        try:
+            try:
+                done, _pending = await asyncio.wait(
+                    {agent_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                if agent_task in done:
+                    try:
+                        result = agent_task.result()
+                        if not isinstance(result, dict):
+                            raise RunnerStartupError("Agent returned a non-object result")
+                    except asyncio.CancelledError:
+                        result = _stopped_result(prepared.spec, prepared.agent)
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except BaseException as exc:
+                        runtime_failure = True
+                        state["status"] = "failed"
+                        result = {"agent_id": prepared.spec.agent_id,
+                                  "status": "infra_failed", "turns": _turns(prepared.agent),
+                                  "error": type(exc).__name__}
+                else:
+                    # SIGTERM/SIGINT: cancel the agent and let its cancellation
+                    # handler write the final checkpoint and stop record. Await it
+                    # through asyncio.wait (not asyncio.wait_for) so a task whose
+                    # cancellation is slow cannot block shutdown forever.
+                    state["status"] = "stopping"
+                    agent_task.cancel()
+                    await asyncio.wait({agent_task},
+                                       timeout=AGENT_CANCEL_GRACE_SECONDS)
+                    result = _stopped_result(prepared.spec, prepared.agent)
+            except (KeyboardInterrupt, SystemExit):
+                state["status"] = "stopping"
+                raise
+        finally:
+            for task in (heartbeat_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(heartbeat_task, stop_task, return_exceptions=True)
+            if agent_task.done():
+                await asyncio.gather(agent_task, return_exceptions=True)
+        await _deliver_finished(prepared.client, result, real_stdout,
+                                runner_token=prepared.environment.token)
+        return 2 if runtime_failure else 0
     finally:
-        for task in (heartbeat_task, stop_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(heartbeat_task, stop_task, return_exceptions=True)
-        if agent_task.done():
-            await asyncio.gather(agent_task, return_exceptions=True)
-    await _deliver_finished(prepared.client, result, real_stdout)
-    return 2 if runtime_failure else 0
+        close_agent = getattr(prepared.agent, "close", None)
+        if callable(close_agent):
+            try:
+                close_agent()
+            except Exception:
+                pass
+        remove_zombie_reaper()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1053,7 +1125,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     with _EarlySignalGuard() as guard:
         try:
-            environment = RunnerEnvironment.from_environment(os.environ)
+            secrets_envelope = read_stdin_secrets_envelope(os.environ)
+            environment = RunnerEnvironment.from_environment(
+                os.environ, secrets_envelope=secrets_envelope)
             spec = load_spec(environment)
             prepared = prepare_runner(environment, spec)
         except Exception as exc:

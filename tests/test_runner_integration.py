@@ -29,15 +29,18 @@ import asyncio
 import os
 import pathlib
 
+from minecraft_harness.pi_security import read_stdin_secrets_envelope
 from minecraft_harness.runner_rpc import RpcClient
 
 
 async def main():
+    envelope = read_stdin_secrets_envelope(os.environ)
+    token = envelope["runner_token"] if envelope else os.environ["HARNESS_RUNNER_TOKEN"]
     agent = os.environ["HARNESS_RUNNER_AGENT"]
     role = os.environ["HARNESS_RUNNER_ROLE"]
     pathlib.Path(os.environ["STUB_PID_DIR"], agent + ".pid").write_text(str(os.getpid()))
     client = RpcClient(os.environ["HARNESS_RUNNER_SOCKET"],
-                       os.environ["HARNESS_RUNNER_TOKEN"], agent, role)
+                       token, agent, role)
     await client.call("runner.ready", {
         "agent_id": agent, "role": role, "pid": os.getpid(),
         "prompt_sha256": "0" * 64, "tools_sha256": "0" * 64})
@@ -97,7 +100,8 @@ class RunnerSupervisorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(manifest["agent_interfaces"]), {"player1", "player2"})
             for agent in ("player1", "player2"):
                 self.assertEqual(len(manifest["agent_interfaces"][agent]["prompt_sha256"]), 64)
-                self.assertTrue((run_dir / "agents" / agent / "runner.log").is_file())
+                self.assertTrue((run_dir / "runners" / f"{agent}.log").is_file())
+                self.assertFalse((run_dir / "agents" / agent / "runner.log").exists())
                 self.assertTrue((run_dir / "agents" / agent / "checkpoint.json").is_file())
             completed = {event["actor_id"] for event in events
                          if event["kind"] == "execution_finished"}
@@ -226,26 +230,31 @@ class ArtifactVaultMigrationTests(unittest.TestCase):
 
 STUB_FALLBACK_RUNNER = """
 import asyncio
-import hashlib
 import json
 import os
 import sys
 
+from minecraft_harness.pi_security import read_stdin_secrets_envelope, sign_runner_result
 from minecraft_harness.runner_rpc import RpcClient
 
 
 async def main():
+    envelope = read_stdin_secrets_envelope(os.environ)
+    token = envelope["runner_token"] if envelope else os.environ["HARNESS_RUNNER_TOKEN"]
     agent = os.environ["HARNESS_RUNNER_AGENT"]
     role = os.environ["HARNESS_RUNNER_ROLE"]
     client = RpcClient(os.environ["HARNESS_RUNNER_SOCKET"],
-                       os.environ["HARNESS_RUNNER_TOKEN"], agent, role)
+                       token, agent, role)
     await client.call("runner.ready", {
         "agent_id": agent, "role": role, "pid": os.getpid(),
         "prompt_sha256": "0" * 64, "tools_sha256": "0" * 64})
-    # Emulate a lost runner.finished response: only the documented stdout
+    # Emulate a lost runner.finished response: only the authenticated stdout
     # fallback carries the result before a clean exit.
-    sys.stdout.write(json.dumps({"__runner_result__":
-        {"agent_id": agent, "status": "completed", "turns": 3}}) + "\\n")
+    result = {"agent_id": agent, "status": "completed", "turns": 3}
+    sys.stdout.write(json.dumps({
+        "__runner_result__": result,
+        "__runner_result_hmac__": sign_runner_result(result, token),
+    }) + "\\n")
     sys.stdout.flush()
 
 
@@ -441,7 +450,15 @@ class ContainerConfigAndCommandTests(unittest.TestCase):
             self.assertNotIn("/var/run/docker.sock", command)
             self.assertNotIn("BOT1_ADMIN_TOKEN", command)
             self.assertNotIn("must-not-leak", command)
-            self.assertIn("DEEPSEEK_API_KEY=model-key", command)
+            # Secrets never appear in CLI -e args; delivered via one-shot stdin pipe.
+            self.assertIn("-i", arguments)
+            self.assertIn("HARNESS_RUNNER_SECRETS_STDIN=1", command)
+            self.assertNotIn("DEEPSEEK_API_KEY", command)
+            self.assertNotIn("model-key", command)
+            self.assertNotIn("HARNESS_RUNNER_TOKEN", command)
+            envelope = manager._runner_secret_envelope("alice")
+            self.assertEqual(envelope["runner_token"], "token")
+            self.assertEqual(envelope["upstream_api_key"], "model-key")
             self.assertIn("dst=/state", command)
             self.assertIn("dst=/run/mc-runner-rpc", command)
             self.assertIn("dst=/run/mc-runner/spec.json", command)
@@ -625,7 +642,8 @@ class ContainerRunnerIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("/var/run/docker.sock" in source for source in sources))
         keys = {item.split("=", 1)[0] for item in environment}
         self.assertFalse({key for key in keys if "BOT" in key or "MC_AGENT" in key})
-        self.assertIn("HARNESS_RUNNER_TOKEN", keys)
+        self.assertNotIn("HARNESS_RUNNER_TOKEN", keys)
+        self.assertIn("HARNESS_RUNNER_SECRETS_STDIN", keys)
         no_socket = docker("exec", names["player1"], "sh", "-c",
                            "test ! -S /var/run/docker.sock")
         self.assertEqual(no_socket[0], 0)
