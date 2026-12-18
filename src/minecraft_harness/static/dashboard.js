@@ -149,7 +149,7 @@
     const url = new URL(path, location.origin);
     if (state.run && !['/api/runs', '/api/control'].includes(path)) url.searchParams.set('run', state.run);
     for (const [key, value] of Object.entries(parameters)) if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
-    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 12000);
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 25000);
     try {
       const response = await fetch(url, {...options, signal: controller.signal, credentials: 'same-origin', cache: 'no-store'});
       const document = await response.json();

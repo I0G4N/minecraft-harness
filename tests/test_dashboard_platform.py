@@ -1,4 +1,5 @@
 """Operator-facing run selection, static delivery and scoped control boundaries."""
+import gzip
 import hashlib
 import http.client
 import json
@@ -219,6 +220,63 @@ class DashboardPlatformHTTPTests(unittest.TestCase):
         (reports / 'report.json').symlink_to(self.two / 'manifest.json')
         self.assertEqual(self.request('/download/report.json?run=one')[0], 400)
 
+    def test_http11_keepalive_gzip_and_static_caching(self):
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)
+        try:
+            connection.request('GET', '/', headers={'Accept-Encoding': 'gzip'})
+            resp1 = connection.getresponse()
+            body1 = resp1.read()
+            self.assertEqual(resp1.status, 200)
+            self.assertEqual(resp1.version, 11)
+            self.assertEqual(resp1.getheader('Cache-Control'), 'no-store')
+            self.assertEqual(resp1.getheader('Content-Encoding'), 'gzip')
+            html_text = gzip.decompress(body1).decode('utf-8')
+            css_match = re.search(r'href="(/dashboard\.css\?v=[a-f0-9]+)"', html_text)
+            js_match = re.search(r'src="(/dashboard\.js\?v=[a-f0-9]+)"', html_text)
+            self.assertIsNotNone(css_match)
+            self.assertIsNotNone(js_match)
+
+            # Reuse same HTTP/1.1 connection for versioned JS with gzip and ETag/304.
+            connection.request('GET', js_match.group(1), headers={'Accept-Encoding': 'gzip'})
+            resp2 = connection.getresponse()
+            body2 = resp2.read()
+            self.assertEqual(resp2.status, 200)
+            self.assertEqual(resp2.getheader('Content-Encoding'), 'gzip')
+            self.assertIn('immutable', resp2.getheader('Cache-Control'))
+            etag = resp2.getheader('ETag')
+            self.assertTrue(etag)
+            self.assertGreater(len(gzip.decompress(body2)), len(body2))
+
+            connection.request('GET', js_match.group(1), headers={'If-None-Match': etag, 'Accept-Encoding': 'gzip'})
+            resp3 = connection.getresponse()
+            body3 = resp3.read()
+            self.assertEqual(resp3.status, 304)
+            self.assertEqual(body3, b'')
+
+            # Unversioned JS falls back to revalidation caching.
+            connection.request('GET', '/dashboard.css', headers={'Accept-Encoding': 'gzip'})
+            resp4 = connection.getresponse()
+            resp4.read()
+            self.assertEqual(resp4.status, 200)
+            self.assertEqual(resp4.getheader('Cache-Control'), 'private, no-cache')
+
+            # API JSON responses >= 1 KiB compress cleanly while remaining no-store.
+            rec = Recorder(self.one)
+            try:
+                for _ in range(15):
+                    rec.append('bot_chat', {'message': 'hello ' * 40}, actor_id='player1', source='client')
+            finally:
+                rec.close()
+            connection.request('GET', '/api/events?run=one&limit=20', headers={'Accept-Encoding': 'gzip'})
+            resp5 = connection.getresponse()
+            body5 = resp5.read()
+            self.assertEqual(resp5.status, 200)
+            self.assertEqual(resp5.getheader('Cache-Control'), 'no-store')
+            self.assertEqual(resp5.getheader('Content-Encoding'), 'gzip')
+            self.assertIn('events', json.loads(gzip.decompress(body5)))
+        finally:
+            connection.close()
+
 
 class WorldImageCacheTests(unittest.TestCase):
     def setUp(self):
@@ -265,6 +323,34 @@ class WorldImageCacheTests(unittest.TestCase):
             for idx in range(dashboard_module._WORLD_IMAGE_MAX_LOCKS + 20):
                 dashboard_module._get_world_image_lock(('run', 'mesh', f's{idx}'))
             self.assertLessEqual(len(dashboard_module._WORLD_IMAGE_LOCKS), dashboard_module._WORLD_IMAGE_MAX_LOCKS)
+
+    def test_world_image_ttl_cache_avoids_rerender_on_burst(self):
+        run = make_run(self.root, 'ttl')
+        world = run / 'world'
+        world.mkdir()
+        external_cache = self.root / 'ext-ttl-cache'
+        manifest = json.loads((run / 'manifest.json').read_text())
+        manifest['config']['server'] = {'world_dir': str(world)}
+        (run / 'manifest.json').write_text(json.dumps(manifest))
+        calls = {'fp': 0, 'render': 0}
+
+        def fake_fp(*args, **kwargs):
+            calls['fp'] += 1
+            return {'sha256': f'fp-{calls["fp"]}'}
+
+        def fake_render(path, png, **kwargs):
+            calls['render'] += 1
+            png.write_bytes(b'PNG')
+            return {'projection': {'ok': True}}
+
+        with patch.dict(os.environ, {'MC_DASHBOARD_RENDER_CACHE_DIR': str(external_cache), 'MC_DASHBOARD_WORLD_CACHE_TTL_S': '30'}), \
+             patch('minecraft_harness.dashboard.world_fingerprint', side_effect=fake_fp), \
+             patch('minecraft_harness.dashboard.render_world', side_effect=fake_render):
+            png1, _ = world_image(run)
+            png2, _ = world_image(run)
+        self.assertEqual(png1, b'PNG')
+        self.assertEqual(png2, b'PNG')
+        self.assertEqual(calls, {'fp': 1, 'render': 1})
 
     def test_dashboard_js_fixes_chat_clear_omissions_and_viewer_sandbox(self):
         js_path = Path(__file__).resolve().parents[1] / 'src' / 'minecraft_harness' / 'static' / 'dashboard.js'

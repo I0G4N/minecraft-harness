@@ -14,6 +14,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 from pathlib import Path
 import re
 import secrets
@@ -31,6 +32,42 @@ _WORLD_RENDER_SEMAPHORE = threading.BoundedSemaphore(2)
 _WORLD_DIM_MIN = 16
 _WORLD_DIM_MAX = 256
 _WORLD_COORD_LIMIT = 30_000_000
+_WORLD_CACHE_DEFAULT_TTL_S = 15.0
+_GZIP_MIN_BYTES = 1024
+_STATIC_IMMUTABLE_CACHE = 'private, max-age=604800, immutable'
+_STATIC_REVALIDATE_CACHE = 'private, no-cache'
+_FAVICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    b'<rect width="32" height="32" rx="8" fill="#28594b"/>'
+    b'<path d="M8 23V9h4l4 7 4-7h4v14h-4v-8l-4 6-4-6v8z" fill="#fff"/></svg>'
+)
+
+
+def _world_cache_ttl_s() -> float:
+    raw = (os.environ.get("MC_DASHBOARD_WORLD_CACHE_TTL_S") or "").strip()
+    if not raw:
+        return _WORLD_CACHE_DEFAULT_TTL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return _WORLD_CACHE_DEFAULT_TTL_S
+    if not math.isfinite(value) or value < 0:
+        return _WORLD_CACHE_DEFAULT_TTL_S
+    return min(value, 300.0)
+
+
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    for token in header_value.split(','):
+        candidate = token.strip()
+        if candidate == '*':
+            return True
+        if candidate.startswith('W/'):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
 
 
 def _read_regular_nofollow(path: Path, *, max_bytes: int = 16 * 1024 ** 2) -> bytes:
@@ -235,6 +272,17 @@ def world_image(run_dir: Path, style: str = "mesh", *, dimension: str = "overwor
 
     lock = _get_world_image_lock((run_key, style, f"{dimension}:{suffix}"))
     with lock:
+        ttl_s = _world_cache_ttl_s()
+        if ttl_s > 0 and meta_path.is_file() and not meta_path.is_symlink() and png.is_file() and not png.is_symlink():
+            try:
+                if (time.time() - meta_path.stat().st_mtime) < ttl_s:
+                    cached = json.loads(_read_regular_nofollow(meta_path, max_bytes=512 * 1024).decode("utf-8"))
+                    if (isinstance(cached, dict)
+                            and cached.get("view", {}).get("dimension", "overworld") == dimension
+                            and (style != "mesh" or cached.get("projection"))):
+                        return _read_regular_nofollow(png), cached
+            except (OSError, ValueError):
+                pass
         fingerprint = world_fingerprint(path, dimension=dimension)
         cached = {}
         if meta_path.is_file() and not meta_path.is_symlink() and png.is_file() and not png.is_symlink():
@@ -411,7 +459,7 @@ class _DashboardServer(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, *args, **kwargs):
-        self._connections = threading.BoundedSemaphore(32)
+        self._connections = threading.BoundedSemaphore(64)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, address):
@@ -434,13 +482,57 @@ class _DashboardServer(ThreadingHTTPServer):
 def create_dashboard(run_dir, port, status_reader, control_writer):
     catalog = RunCatalog(run_dir)
     token = secrets.token_urlsafe(32)
+    static_cache_lock = threading.Lock()
+    static_cache: dict[str, tuple[float, int, bytes, bytes | None, str]] = {}
+
+    def load_static_entry(cache_key: str, raw_loader, *, compress: bool) -> tuple[bytes, bytes | None, str]:
+        if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg'}:
+            with static_cache_lock:
+                entry = static_cache.get(cache_key)
+                if entry is not None:
+                    return entry[2], entry[3], entry[4]
+            raw = raw_loader()
+            gz = None
+            if compress and len(raw) >= _GZIP_MIN_BYTES:
+                candidate = gzip.compress(raw, compresslevel=6)
+                if len(candidate) < len(raw):
+                    gz = candidate
+            etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+            with static_cache_lock:
+                static_cache[cache_key] = (0.0, len(raw), raw, gz, etag)
+            return raw, gz, etag
+        target = raw_loader()
+        st = target.stat()
+        with static_cache_lock:
+            entry = static_cache.get(cache_key)
+            if entry is not None and entry[0] == st.st_mtime and entry[1] == st.st_size:
+                return entry[2], entry[3], entry[4]
+        raw = _read_regular_nofollow(target, max_bytes=8 * 1024 ** 2)
+        gz = None
+        if compress and len(raw) >= _GZIP_MIN_BYTES:
+            candidate = gzip.compress(raw, compresslevel=6)
+            if len(candidate) < len(raw):
+                gz = candidate
+        etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+        with static_cache_lock:
+            if len(static_cache) > 128:
+                static_cache.clear()
+            static_cache[cache_key] = (st.st_mtime, st.st_size, raw, gz, etag)
+        return raw, gz, etag
+
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
         def setup(self):
             super().setup()
-            self.connection.settimeout(5)
+            self.connection.settimeout(15)
 
         def log_message(self, format, *args):
             pass
+
+        def _client_accepts_gzip(self) -> bool:
+            accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
+            return 'gzip' in accept_encoding
 
         def _validated_local_host(self):
             try:
@@ -464,46 +556,77 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
         def _local_request(self):
             return self._validated_local_host() is not None
 
-        def send_json(self, value, code=200, compress=False):
-            encoded = json.dumps(value, ensure_ascii=False).encode()
-            headers = {}
-            accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
-            client_accepts_gzip = 'gzip' in accept_encoding
-            if len(encoded) > 512000 and not compress:
-                encoded = b'{"error":"response exceeds page limit; request bounded evidence pages"}'
-                code = 413
-            elif compress and len(encoded) > 262144 and client_accepts_gzip:
-                encoded = gzip.compress(encoded, compresslevel=6)
-                headers['Content-Encoding'] = 'gzip'
-                headers['Vary'] = 'Accept-Encoding'
-            self.send_bytes(encoded, 'application/json', code, extra_headers=headers)
-
-        def send_bytes(self, raw, content_type, code=200, *, download=None, extra_headers=None):
-            self.send_response(code)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(raw)))
-            self.send_header('Cache-Control', 'no-store')
+        def _send_security_headers(self, *, cache_control: str = 'no-store'):
+            self.send_header('Cache-Control', cache_control)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
             # prismarine-viewer uses SharedArrayBuffer when explicitly opted in;
             # isolate top-level dashboard and restrict frame-src strictly to loopback.
             self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
             self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
-            for header, value in (extra_headers or {}).items():
-                self.send_header(header, value)
             self.send_header(
                 'Content-Security-Policy',
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                 "frame-src 'self' http://127.0.0.1:* http://localhost:*; "
                 "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             )
+
+        def send_json(self, value, code=200, compress=False):
+            encoded = json.dumps(value, ensure_ascii=False).encode()
+            headers = {}
+            client_accepts_gzip = self._client_accepts_gzip()
+            if len(encoded) > 512000 and not compress:
+                encoded = b'{"error":"response exceeds page limit; request bounded evidence pages"}'
+                code = 413
+            elif client_accepts_gzip and len(encoded) >= _GZIP_MIN_BYTES:
+                compressed = gzip.compress(encoded, compresslevel=6)
+                if len(compressed) < len(encoded):
+                    encoded = compressed
+                    headers['Content-Encoding'] = 'gzip'
+                    headers['Vary'] = 'Accept-Encoding'
+            self.send_bytes(encoded, 'application/json', code, extra_headers=headers)
+
+        def send_bytes(self, raw, content_type, code=200, *, download=None, extra_headers=None,
+                       cache_control='no-store', allow_gzip=False, precompressed=None):
+            headers = dict(extra_headers or {})
+            payload = raw
+            if allow_gzip and 'Content-Encoding' not in headers and len(raw) >= _GZIP_MIN_BYTES and self._client_accepts_gzip():
+                candidate = precompressed if precompressed is not None else gzip.compress(raw, compresslevel=6)
+                if len(candidate) < len(raw):
+                    payload = candidate
+                    headers['Content-Encoding'] = 'gzip'
+                    headers['Vary'] = 'Accept-Encoding'
+            self.send_response(code)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(payload)))
+            self._send_security_headers(cache_control=cache_control)
+            for header, value in headers.items():
+                self.send_header(header, value)
             if download:
                 self.send_header('Content-Disposition', f'attachment; filename="{download}"')
             self.end_headers()
             try:
-                self.wfile.write(raw)
+                self.wfile.write(payload)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # Closing a tab or changing a filter cancels in-flight reads.
+
+        def send_static(self, raw, gz, etag, content_type, *, cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=False):
+            if _etag_matches(self.headers.get('If-None-Match'), etag):
+                self.send_response(304)
+                self._send_security_headers(cache_control=cache_control)
+                self.send_header('ETag', etag)
+                if allow_gzip:
+                    self.send_header('Vary', 'Accept-Encoding')
+                self.end_headers()
+                return
+            self.send_bytes(
+                raw,
+                content_type,
+                cache_control=cache_control,
+                extra_headers={'ETag': etag},
+                allow_gzip=allow_gzip,
+                precompressed=gz,
+            )
 
         def do_GET(self):
             if not self._local_request():
@@ -525,11 +648,26 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     return default if item is None else int(item)
 
                 if parsed.path == '/':
-                    page = _asset('dashboard.html').decode('utf-8').replace('__TOKEN__', html.escape(token, quote=True))
-                    self.send_bytes(page.encode(), 'text/html; charset=utf-8')
+                    _, _, css_etag = load_static_entry('dashboard.css', lambda: _asset('dashboard.css'), compress=True)
+                    _, _, js_etag = load_static_entry('dashboard.js', lambda: _asset('dashboard.js'), compress=True)
+                    css_ver = css_etag.strip('"')
+                    js_ver = js_etag.strip('"')
+                    page = (
+                        _asset('dashboard.html')
+                        .decode('utf-8')
+                        .replace('__TOKEN__', html.escape(token, quote=True))
+                        .replace('href="/dashboard.css"', f'href="/dashboard.css?v={css_ver}"')
+                        .replace('src="/dashboard.js"', f'src="/dashboard.js?v={js_ver}"')
+                    )
+                    self.send_bytes(page.encode(), 'text/html; charset=utf-8', allow_gzip=True)
                     return
                 if parsed.path in {'/dashboard.css', '/dashboard.js'}:
-                    self.send_bytes(_asset(parsed.path[1:]), 'text/css; charset=utf-8' if parsed.path.endswith('.css') else 'text/javascript; charset=utf-8')
+                    asset_name = parsed.path[1:]
+                    raw, gz, etag = load_static_entry(asset_name, lambda: _asset(asset_name), compress=True)
+                    version = value('v')
+                    cc = _STATIC_IMMUTABLE_CACHE if (version and version == etag.strip('"')) else _STATIC_REVALIDATE_CACHE
+                    ctype = 'text/css; charset=utf-8' if asset_name.endswith('.css') else 'text/javascript; charset=utf-8'
+                    self.send_static(raw, gz, etag, ctype, cache_control=cc, allow_gzip=True)
                     return
                 if parsed.path.startswith('/ui-assets/'):
                     # Minecraft-styled dashboard chrome: Pixel Perfection textures and
@@ -542,12 +680,13 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     if directory.is_symlink() or target.is_symlink() or not target.is_file():
                         raise ValueError('UI asset unavailable')
                     if name.endswith('.png'):
-                        content_type = 'image/png'
+                        content_type, allow_gz = 'image/png', False
                     elif name.endswith('.woff2'):
-                        content_type = 'font/woff2'
+                        content_type, allow_gz = 'font/woff2', False
                     else:
-                        content_type = 'text/markdown; charset=utf-8'
-                    self.send_bytes(_read_regular_nofollow(target, max_bytes=8 * 1024 ** 2), content_type)
+                        content_type, allow_gz = 'text/markdown; charset=utf-8', True
+                    raw, gz, etag = load_static_entry(f'ui:{name}', lambda: target, compress=allow_gz)
+                    self.send_static(raw, gz, etag, content_type, cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=allow_gz)
                     return
                 if parsed.path.startswith('/figure-assets/'):
                     # Pixel Perfection Legacy item/player textures (CC BY-SA 4.0),
@@ -559,10 +698,14 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     target = directory / name
                     if directory.is_symlink() or target.is_symlink() or not target.is_file():
                         raise ValueError('Figure asset unavailable')
-                    self.send_bytes(_read_regular_nofollow(target, max_bytes=8 * 1024 ** 2), 'image/png' if name.endswith('.png') else 'text/markdown; charset=utf-8')
+                    allow_gz = not name.endswith('.png')
+                    content_type = 'image/png' if name.endswith('.png') else 'text/markdown; charset=utf-8'
+                    raw, gz, etag = load_static_entry(f'fig:{name}', lambda: target, compress=allow_gz)
+                    self.send_static(raw, gz, etag, content_type, cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=allow_gz)
                     return
                 if parsed.path in {'/favicon.ico', '/favicon.svg'}:
-                    self.send_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#28594b"/><path d="M8 23V9h4l4 7 4-7h4v14h-4v-8l-4 6-4-6v8z" fill="#fff"/></svg>', 'image/svg+xml')
+                    raw, gz, etag = load_static_entry('favicon.svg', lambda: _FAVICON_SVG, compress=False)
+                    self.send_static(raw, gz, etag, 'image/svg+xml', cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=False)
                     return
                 if parsed.path == '/api/runs':
                     page = catalog.list(cursor=integer('cursor', 0), limit=integer('limit', 100))
