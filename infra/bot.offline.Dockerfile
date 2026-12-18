@@ -18,6 +18,7 @@ WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY bot_runtime/package.json bot_runtime/package-lock.json ./
 COPY bot_runtime/src ./src
+RUN chmod -R a+rX /app
 USER node
 EXPOSE 3001
 CMD ["node", "src/server.js"]

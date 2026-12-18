@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -127,10 +127,14 @@ test('optional opt-in pathfinder patches pass physics/movements checks on a temp
   const pfDir = dirname(installedPfPkg);
   const tmpRoot = mkdtempSync(join(tmpdir(), 'mc-pf-live-'));
   t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
-  const tmpPf = join(tmpRoot, 'node_modules', 'mineflayer-pathfinder');
+  // Expose sibling node_modules (prismarine-physics, vec3, etc.) via parent
+  // directory lookup so requiring the temp copy works without NODE_PATH.
+  symlinkSync(join(BOT_RUNTIME_ROOT, 'node_modules'), join(tmpRoot, 'node_modules'), 'dir');
+  const tmpWorkRoot = join(tmpRoot, 'work');
+  const tmpPf = join(tmpWorkRoot, 'node_modules', 'mineflayer-pathfinder');
   mkdirSync(dirname(tmpPf), { recursive: true });
   cpSync(pfDir, tmpPf, { recursive: true });
-  const applied = spawnSync(process.execPath, [PATCH_SCRIPT, '--apply', '--root', tmpRoot], { encoding: 'utf8' });
+  const applied = spawnSync(process.execPath, [PATCH_SCRIPT, '--apply', '--root', tmpWorkRoot], { encoding: 'utf8' });
   assert.equal(applied.status, 0, applied.stderr);
 
   const Physics = require(`${tmpPf}/lib/physics.js`);

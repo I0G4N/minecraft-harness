@@ -20,5 +20,6 @@ validation/
 !**/.env.example
 infra/server-data
 infra/server-data-backups
-infra/.cache
+infra/.cache/*
+!infra/.cache/sandbox.so
 .git

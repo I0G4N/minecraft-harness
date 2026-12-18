@@ -666,6 +666,7 @@ def render_env(
     uid: int | None = None,
     gid: int | None = None,
     api_key: str | None = None,
+    api_key_env: str = "DEEPSEEK_API_KEY",
     accept_eula: bool = False,
     worker_sandbox_runtime: str | None = WORKER_SANDBOX_RUNTIME,
     engine: str | None = None,
@@ -702,6 +703,8 @@ def render_env(
                          ("bind_host", bind_host)):
         if isinstance(value, str) and any(character in value for character in "\r\n\0"):
             raise DeploymentGenerationError(f"{label} must not contain newlines or NUL")
+    if not isinstance(api_key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env):
+        raise DeploymentGenerationError("api_key_env must be a valid environment variable name")
     if server_container is not None and not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", server_container):
         raise DeploymentGenerationError("server_container is not a container name")
@@ -742,7 +745,7 @@ def render_env(
                        json.dumps({f"player{index}": secrets.token_hex(32)},
                                   separators=(",", ":"))))
     if api_key:
-        values.append(("DEEPSEEK_API_KEY", api_key))
+        values.append((api_key_env, api_key))
     lines = ["# Generated for an exact-agent-count deployment; do not commit."]
     lines.extend(f"{key}={value}" for key, value in values)
     return "\n".join(lines) + "\n"

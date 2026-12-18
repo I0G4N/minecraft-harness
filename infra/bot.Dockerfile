@@ -13,6 +13,7 @@ RUN --mount=type=secret,id=proxy_ca \
     && node scripts/canvas-shim.mjs \
     && if [ "${PATCH_PATHFINDER}" = "1" ]; then PATCH_PATHFINDER=1 node scripts/patch-pathfinder.mjs --apply; fi
 COPY bot_runtime/src ./src
+RUN chmod -R a+rX /app
 USER node
 EXPOSE 3001
 CMD ["node", "src/server.js"]

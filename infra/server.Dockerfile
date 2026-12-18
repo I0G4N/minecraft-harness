@@ -7,7 +7,7 @@ COPY .cache/server-1.20.4.jar /opt/minecraft/server.jar
 COPY server.properties /opt/minecraft/server.properties
 COPY server-entrypoint.sh /opt/minecraft/entrypoint.sh
 COPY harness-control /usr/local/bin/harness-control
-RUN chmod 0755 /usr/local/bin/harness-control
+RUN chmod -R a+rX /opt/minecraft && chmod 0755 /opt/minecraft/entrypoint.sh /usr/local/bin/harness-control
 USER 1000:1000
 WORKDIR /data
 EXPOSE 25565

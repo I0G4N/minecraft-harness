@@ -337,6 +337,14 @@ class PodmanStackOrchestratorTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, net_name + "\n", "")
                 if cmd[1] == "inspect":
                     return subprocess.CompletedProcess(cmd, 0, "false\n", "")
+                if cmd[1] == "ps" and "--format" in cmd:
+                    fmt = cmd[cmd.index("--format") + 1]
+                    if fmt == "{{.Names}}|{{.Status}}":
+                        return subprocess.CompletedProcess(
+                            cmd, 0,
+                            "mc-pstack-server|Up 12 seconds\nmc-pstack-bot1|Up 10 seconds\n",
+                            "",
+                        )
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
             spawned_launchers: list[dict] = []
@@ -386,15 +394,30 @@ class PodmanStackOrchestratorTests(unittest.TestCase):
             self.assertEqual(len(connects), 2)
             self.assertTrue(all(c[3] == "mc-pstack_world" for c in connects))
 
-            # Verify bot1/2 run on internal control with rootlessport -p and --env-file (no TOKEN on argv!).
+            # Verify server keeps --userns=keep-id for bind-mounted world data.
+            server_runs = [c for c in commands if c[1] == "run" and "mc-pstack-server" in c]
+            self.assertEqual(len(server_runs), 1)
+            self.assertIn("--userns=keep-id", server_runs[0])
+
+            # Verify bot1/2 run on internal control as non-root 1000:1000 (without
+            # --userns=keep-id, which breaks CNI -p on Podman 3.4.4), prepare the
+            # per-agent launcher socket via podman unshare chown 0:1000 + 0750/0660,
+            # and keep tokens out of argv via --env-file.
             bot_runs = [c for c in commands if c[1] == "run" and any("mc-pstack-bot" in arg for arg in c)]
             self.assertEqual(len(bot_runs), 2)
             for cmd in bot_runs:
                 self.assertIn("mc-pstack_control", cmd)
-                self.assertIn("--userns=keep-id", cmd)
+                self.assertNotIn("--userns=keep-id", cmd)
+                self.assertEqual(cmd[cmd.index("--user") + 1], "1000:1000")
                 self.assertIn("--env-file", cmd)
                 self.assertNotIn("BOT1_ADMIN_TOKEN", " ".join(cmd))
                 self.assertIn("-p", cmd)
+
+            unshare_chowns = [c for c in commands if c[1:4] == ["unshare", "chown", "0:1000"]]
+            self.assertEqual(len(unshare_chowns), 2)
+            for item in spawned_launchers:
+                self.assertEqual(stat.S_IMODE(Path(item["socket_dir"]).stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(Path(item["socket_path"]).stat().st_mode), 0o660)
 
             # Verify host-side daemonless launchers received Podman topology, nproc limit, airbags, and .10/.11 IPs.
             self.assertEqual(len(spawned_launchers), 2)
@@ -413,9 +436,16 @@ class PodmanStackOrchestratorTests(unittest.TestCase):
             with patch("minecraft_harness.podman_stack._run_cmd", side_effect=fake_run):
                 status = stack_status(project="mc-pstack", engine=engine, base_env=base_env)
                 self.assertEqual(status["project"], "mc-pstack")
+                self.assertEqual(status["containers"], [
+                    {"name": "mc-pstack-server", "status": "Up 12 seconds"},
+                    {"name": "mc-pstack-bot1", "status": "Up 10 seconds"},
+                ])
                 down = stack_down(project="mc-pstack", engine=engine, base_env=base_env)
                 self.assertEqual(down["project"], "mc-pstack")
                 self.assertFalse(Path(manifest["state_dir"]).exists())
+            reset_chowns = [c for c in commands if c[1:5] == ["unshare", "chown", "-R", "0:0"]]
+            self.assertEqual(len(reset_chowns), 1)
+            self.assertEqual(reset_chowns[0][5], manifest["state_dir"])
 
 
 class ConfigAndSlotGenerationTests(unittest.TestCase):
@@ -621,11 +651,13 @@ class WorkspaceShellTamperProtectionTests(unittest.IsolatedAsyncioTestCase):
 class HygieneAndOnboardingStaticTests(unittest.TestCase):
     def test_dockerignore_workspace_dockerfile_and_scripts_hygiene(self):
         dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
-        for pattern in ("**/.env.*", "!**/.env.example", "mc-runs", "mc-logs", ".test-venv", "infra/server-data-backups", "validation"):
+        for pattern in ("**/.env.*", "!**/.env.example", "mc-runs", "mc-logs", ".test-venv",
+                        "infra/server-data-backups", "validation", "!infra/.cache/sandbox.so"):
             self.assertIn(pattern, dockerignore)
 
         ws_df = (ROOT / "infra" / "workspace.Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER node", ws_df)
+        self.assertIn("python3-yaml", ws_df)
 
         for rel in (
             "run-paper.sh", "run-smoke.sh", "setup.sh",
@@ -686,22 +718,39 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
                 "agent_config": {"agent_id": "player1"}, "model": {"kind": "fake"},
             }}
             podman = ContainerEngine("podman", "/usr/bin/podman")
-            with patch("minecraft_harness.runners.resolve_container_engine", return_value=podman):
+            host_env = {
+                "PATH": "/usr/bin",
+                "HOME": "/host/home/logan",
+                "XDG_RUNTIME_DIR": "/run/user/1004",
+                "CONTAINERS_CONF": "/etc/containers/containers.conf",
+                "DEEPSEEK_API_KEY": "sk-never-in-cli",
+                "ZHIZENGZENG_API_KEY": "sk-never-in-cli-2",
+            }
+            with patch("minecraft_harness.runners.resolve_container_engine", return_value=podman), \
+                 patch.dict(os.environ, host_env, clear=True):
                 mgr = RunnerManager(
                     run_dir=run_dir, config=cfg, specs=specs,
                     token_map={"tok-1234567890123456": {"agent_id": "player1", "role": "player"}},
                     service_handler=None,
-                    runner_env={"PATH": "/usr/bin", "HOME": str(root), "XDG_RUNTIME_DIR": str(root),
+                    # Simulates Supervisor._runner_environment stripping XDG/CONTAINERS and rewriting HOME.
+                    runner_env={"PATH": "/usr/bin", "HOME": str(run_dir / "runners" / "home"),
                                 "DEEPSEEK_API_KEY": "sk-never-in-cli"},
                     docker_bin="/usr/bin/podman",
                     container_source_root=source,
                 )
-            self.addCleanup(shutil.rmtree, mgr.rpc_dir, True)
-            self.assertEqual(mgr.container_network, "podman")
-            self.assertEqual(mgr._container_network_for("player1"), "podman")
-            cli_env = mgr._container_cli_env()
-            self.assertIn("XDG_RUNTIME_DIR", cli_env)
-            self.assertNotIn("DEEPSEEK_API_KEY", cli_env)
+                self.addCleanup(shutil.rmtree, mgr.rpc_dir, True)
+                self.assertEqual(mgr.container_network, "podman")
+                self.assertEqual(mgr._container_network_for("player1"), "podman")
+                cli_env = mgr._container_cli_env()
+                self.assertEqual(cli_env["HOME"], "/host/home/logan")
+                self.assertEqual(cli_env["XDG_RUNTIME_DIR"], "/run/user/1004")
+                self.assertEqual(cli_env["CONTAINERS_CONF"], "/etc/containers/containers.conf")
+                self.assertNotIn("DEEPSEEK_API_KEY", cli_env)
+                self.assertNotIn("ZHIZENGZENG_API_KEY", cli_env)
+                # Active venv site-packages is discovered even when container_source_root has no .venv.
+                if sys.prefix != sys.base_prefix:
+                    self.assertIsNotNone(mgr.container_site_packages)
+                    self.assertTrue(mgr.container_site_packages.is_dir())
             mgr.freeze_source_snapshot()
             spec_path = run_dir / "runners" / "player1.json"
             spec_path.parent.mkdir(parents=True, exist_ok=True)

@@ -329,6 +329,55 @@ class ModelProxyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"][0]["id"], "upstream-model")
 
+    def test_extra_body_enforced_without_clobbering_protected_keys(self):
+        self.upstream.script = [
+            {"kind": "sse", "chunks": sse_chunks("ok1", usage=openai_usage(5, 2))},
+            {"kind": "sse", "chunks": sse_chunks("ok2", usage=openai_usage(5, 2))},
+        ]
+        proxy = self.proxy(extra_body={
+            "thinking": {"type": "disabled"},
+            "temperature": 0.2,
+            # Protected keys must never override caller/protocol fields.
+            "messages": [{"role": "user", "content": "hijack"}],
+            "tools": [{"type": "function", "function": {"name": "evil"}}],
+            "model": "wrong-model",
+            "max_tokens": 99999,
+            "max_completion_tokens": 99999,
+            "stream": False,
+            "stream_options": {"include_usage": False},
+        })
+        caller_payload = {
+            "model": "pi-model-id",
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "max_tokens": 256,
+            "max_completion_tokens": 128,
+            "messages": [{"role": "user", "content": "real prompt"}],
+            "tools": [{"type": "function", "function": {"name": "mc_execute"}}],
+        }
+        status, _headers, _body = self.post(proxy, caller_payload)
+        self.assertEqual(status, 200)
+        self.wait_settled()
+        sent = self.upstream.requests[0]["body"]
+        self.assertEqual(sent["model"], "upstream-model")
+        self.assertEqual(sent["thinking"], {"type": "disabled"})
+        self.assertEqual(sent["temperature"], 0.2)
+        self.assertEqual(sent["messages"], caller_payload["messages"])
+        self.assertEqual(sent["tools"], caller_payload["tools"])
+        self.assertEqual(sent["max_tokens"], 256)
+        self.assertEqual(sent["max_completion_tokens"], 128)
+        self.assertIs(sent["stream"], True)
+        self.assertEqual(sent["stream_options"], {"include_usage": True})
+
+        # Even if a caller explicitly requests thinking enabled, extra_body enforces disabled.
+        self.rpc.settle_event.clear()
+        override_payload = {**caller_payload, "thinking": {"type": "enabled"}}
+        status2, _h2, _b2 = self.post(proxy, override_payload)
+        self.assertEqual(status2, 200)
+        self.wait_settled()
+        sent2 = self.upstream.requests[1]["body"]
+        self.assertEqual(sent2["thinking"], {"type": "disabled"})
+
     # -- denial paths ----------------------------------------------------
     def test_reserve_denial_returns_429_without_upstream_call(self):
         self.rpc.reserve_error = ("BudgetExhausted", "team model budget exhausted")

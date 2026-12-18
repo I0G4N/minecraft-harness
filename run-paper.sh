@@ -273,6 +273,19 @@ PYRUNNER
   done <<< "$resolved"
 }
 
+config_model_api_key_env() {
+  PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYAPIKEY' || true
+import sys, yaml
+
+data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+model = data.get("model") or {}
+if model.get("kind") == "chat_completions":
+    env_name = model.get("api_key_env")
+    if isinstance(env_name, str) and env_name.strip():
+        print(env_name.strip())
+PYAPIKEY
+}
+
 config_ports() {
   PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" <<'PYPORTS'
 import sys
@@ -463,8 +476,10 @@ preflight() {
     fail "EULA is not accepted: set ACCEPT_EULA=true before starting the server"
   fi
 
-  if grep -q 'api_key_env:[[:space:]]*DEEPSEEK_API_KEY' "$CONFIG" 2>/dev/null && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
-    fail "DEEPSEEK_API_KEY is unset; export the model key before --start"
+  local model_api_key_env
+  model_api_key_env="$(config_model_api_key_env)"
+  if [ -n "$model_api_key_env" ] && [[ "$model_api_key_env" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -z "${!model_api_key_env:-}" ]; then
+    fail "${model_api_key_env} is unset; export the model key before --start"
   fi
 
   if [ "$RUNTIME_KIND" = pi ]; then
@@ -644,10 +659,14 @@ start_container_supervisor() {
     cat "$ENV_FILE" > "$temp_env"
     printf '\n' >> "$temp_env"
   fi
-  # Forward host-exported DEEPSEEK_API_KEY cleanly without exposing it in argv.
-  if [ -n "${DEEPSEEK_API_KEY:-}" ] && ! grep -q '^DEEPSEEK_API_KEY=' "$temp_env" 2>/dev/null; then
-    printf 'DEEPSEEK_API_KEY=%s\n' "$DEEPSEEK_API_KEY" >> "$temp_env"
-  fi
+  # Forward host-exported model API key (e.g. DEEPSEEK_API_KEY, ZHIZENGZENG_API_KEY) cleanly without exposing it in argv.
+  local model_api_key_env key_var
+  model_api_key_env="$(config_model_api_key_env)"
+  for key_var in "$model_api_key_env" DEEPSEEK_API_KEY; do
+    if [ -n "$key_var" ] && [[ "$key_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${!key_var:-}" ] && ! grep -q "^${key_var}=" "$temp_env" 2>/dev/null; then
+      printf '%s=%s\n' "$key_var" "${!key_var}" >> "$temp_env"
+    fi
+  done
   printf 'CONTAINER_ENGINE=docker\nPYTHONUNBUFFERED=1\n' >> "$temp_env"
 
   local mounts=(-v "$H:$H" -v "$DEST:$DEST"

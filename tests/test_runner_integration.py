@@ -16,6 +16,7 @@ from pathlib import Path
 
 from minecraft_harness.budget import Budget
 from minecraft_harness.config import load_config, validate_config
+from minecraft_harness.container_runtime import caps_dropped_all, resolve_container_engine
 from minecraft_harness.recorder import Recorder
 from minecraft_harness.runner_rpc import RpcServer
 from minecraft_harness.runners import ArtifactVault, RunnerControlError, RunnerManager, ServiceHub
@@ -515,11 +516,12 @@ class ContainerRunnerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manifest["runner_mode"], "container")
         for agent in ("player1", "player2"):
             self.assertTrue((run_dir / "agents" / agent / "checkpoint.json").is_file())
+        engine = resolve_container_engine(config)
         leftovers = await asyncio.to_thread(
             lambda: subprocess.run(
-                ["docker", "ps", "-a", "--filter",
+                [engine.binary, "ps", "-a", "--filter",
                  "label=minecraft-harness.runner=1", "--format", "{{.Names}}"],
-                capture_output=True, text=True, timeout=30))
+                env=engine.env(), capture_output=True, text=True, timeout=30))
         names = set(leftovers.stdout.split())
         self.assertFalse({name for name in names if name.endswith("-player1") or name.endswith("-player2")})
 
@@ -557,11 +559,12 @@ class ContainerObserverIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             for event in started))
         manifest = json.loads((run_dir / "manifest.json").read_text())
         self.assertIn("observer", manifest["agent_interfaces"])
+        engine = resolve_container_engine(config)
         leftovers = await asyncio.to_thread(
             lambda: subprocess.run(
-                ["docker", "ps", "-a", "--filter",
+                [engine.binary, "ps", "-a", "--filter",
                  f"label=minecraft-harness.run={run_id}", "--format", "{{.Names}}"],
-                capture_output=True, text=True, timeout=30).stdout.strip())
+                env=engine.env(), capture_output=True, text=True, timeout=30).stdout.strip())
         self.assertEqual(leftovers, "")
 
 
@@ -605,18 +608,20 @@ class ContainerRunnerIsolationTests(unittest.IsolatedAsyncioTestCase):
         slug = hashlib.sha256(run_id.encode()).hexdigest()[:10]
         names = {agent: f"mc-runner-{slug}-{agent}" for agent in ("player1", "player2")}
 
-        def docker(*arguments):
-            result = subprocess.run(["docker", *arguments], capture_output=True,
-                                    text=True, timeout=90)
+        engine = resolve_container_engine(config)
+
+        def container_cli(*arguments):
+            result = subprocess.run([engine.binary, *arguments], env=engine.env(),
+                                    capture_output=True, text=True, timeout=90)
             return result.returncode, result.stdout.strip(), result.stderr.strip()
 
         for _ in range(100):
-            inspect = docker("inspect", "--format", "{{.Id}}", names["player1"])
+            inspect = container_cli("inspect", "--format", "{{.Id}}", names["player1"])
             if inspect[0] == 0:
                 break
             await asyncio.sleep(.1)
         self.assertEqual(inspect[0], 0, inspect[2])
-        code, document, error = docker("inspect", names["player1"])
+        code, document, error = container_cli("inspect", names["player1"])
         self.assertEqual(code, 0, error)
         info = json.loads(document)[0]
         host = info["HostConfig"]
@@ -626,7 +631,15 @@ class ContainerRunnerIsolationTests(unittest.IsolatedAsyncioTestCase):
         # F1: the runner process itself is PID 1 so its secrets are only ever in
         # a PR_SET_DUMPABLE=0 process env, never in an unhardened init.
         self.assertFalse(host.get("Init", False))
-        self.assertEqual(host["CapDrop"], ["ALL"])
+        self.assertTrue(
+            caps_dropped_all(
+                host.get("CapDrop"),
+                cap_add=host.get("CapAdd"),
+                effective_caps=info.get("EffectiveCaps"),
+                engine_kind=engine.kind,
+            ),
+            f"expected all caps dropped, got CapDrop={host.get('CapDrop')!r} CapAdd={host.get('CapAdd')!r}",
+        )
         self.assertFalse(host["Privileged"])
         self.assertEqual(host["Memory"], 1024 * 1024 * 1024)
         self.assertEqual(host["PidsLimit"], 256)
@@ -644,12 +657,12 @@ class ContainerRunnerIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse({key for key in keys if "BOT" in key or "MC_AGENT" in key})
         self.assertNotIn("HARNESS_RUNNER_TOKEN", keys)
         self.assertIn("HARNESS_RUNNER_SECRETS_STDIN", keys)
-        no_socket = docker("exec", names["player1"], "sh", "-c",
-                           "test ! -S /var/run/docker.sock")
+        no_socket = container_cli("exec", names["player1"], "sh", "-c",
+                                  "test ! -S /var/run/docker.sock")
         self.assertEqual(no_socket[0], 0)
-        ids_before = {agent: docker("inspect", "--format", "{{.Id}}", name)[1]
+        ids_before = {agent: container_cli("inspect", "--format", "{{.Id}}", name)[1]
                       for agent, name in names.items()}
-        docker("kill", names["player2"])
+        container_cli("kill", names["player2"])
         deadline = time.monotonic() + 60
         restarted = False
         while time.monotonic() < deadline:
@@ -661,21 +674,21 @@ class ContainerRunnerIsolationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 recorder.close()
             if crashed:
-                code, new_id, _ = docker("inspect", "--format", "{{.Id}}", names["player2"])
+                code, new_id, _ = container_cli("inspect", "--format", "{{.Id}}", names["player2"])
                 if code == 0 and new_id and new_id != ids_before["player2"]:
                     restarted = True
                     break
             await asyncio.sleep(.2)
         self.assertTrue(restarted)
-        code, player1_id, _ = docker("inspect", "--format", "{{.Id}}", names["player1"])
+        code, player1_id, _ = container_cli("inspect", "--format", "{{.Id}}", names["player1"])
         self.assertEqual(code, 0)
         self.assertEqual(player1_id, ids_before["player1"])
         await asyncio.to_thread(request_control, run_dir, "stop")
         result = await asyncio.wait_for(task, 180)
         self.assertEqual(result["status"], "stopped")
-        leftovers = docker("ps", "-a", "--filter",
-                           f"label=minecraft-harness.run={run_id}",
-                           "--format", "{{.Names}}")[1]
+        leftovers = container_cli("ps", "-a", "--filter",
+                                  f"label=minecraft-harness.run={run_id}",
+                                  "--format", "{{.Names}}")[1]
         self.assertEqual(leftovers, "")
 
 

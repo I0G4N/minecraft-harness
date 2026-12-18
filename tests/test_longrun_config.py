@@ -49,7 +49,7 @@ class LongRunConfigurationTests(unittest.TestCase):
     def test_all_checked_in_configs_load_and_paper_defaults_hold(self):
         configs_dir = Path(__file__).resolve().parents[1] / 'configs'
         yaml_files = sorted(configs_dir.glob('*.yaml'))
-        self.assertEqual(len(yaml_files), 11, [p.name for p in yaml_files])
+        self.assertEqual(len(yaml_files), 13, [p.name for p in yaml_files])
         for path in yaml_files:
             with self.subTest(config=path.name):
                 loaded = load_config(path)
@@ -65,6 +65,8 @@ class LongRunConfigurationTests(unittest.TestCase):
             'minecraft-paper-stable-20261022.yaml',
             'minecraft-paper-whole-session.yaml',
             'minecraft-paper-final-20261022.yaml',
+            'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
+            'minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
         ]
         for name in paper_configs:
             with self.subTest(paper_config=name):
@@ -76,6 +78,32 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertTrue(cfg['agents']['paper_single_program'])
         final_cfg = load_config(configs_dir / 'minecraft-paper-final-20261022.yaml')
         self.assertEqual(final_cfg['budgets']['max_web_calls'], 2000)
+
+        for name, expected_wall, expected_calls, expected_turns, expected_reviews in (
+            ('minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml', 525600, 10000000, 100000, 100000),
+            ('minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml', 4, 60, 8, 8),
+        ):
+            with self.subTest(zhizengzeng_config=name):
+                zcfg = load_config(configs_dir / name)
+                self.assertEqual(zcfg['model']['base_url'], 'https://api.zhizengzeng.com/v1')
+                self.assertEqual(zcfg['model']['api_key_env'], 'ZHIZENGZENG_API_KEY')
+                self.assertEqual(zcfg['model']['model'], 'deepseek-v4.1-flash-1214')
+                self.assertEqual(zcfg['model']['extra_body'], {'thinking': {'type': 'disabled'}})
+                self.assertEqual(zcfg['runtime']['container_runtime'], 'podman')
+                self.assertEqual(zcfg['runtime']['runner_mode'], 'container')
+                self.assertEqual(zcfg['runtime']['runner_runtime'], 'pi')
+                self.assertEqual(zcfg['runtime']['viewer_ports'], {})
+                self.assertFalse(zcfg['web']['enabled'])
+                self.assertEqual(zcfg['budgets']['wall_time_minutes'], expected_wall)
+                self.assertEqual(zcfg['budgets']['total_model_calls'], expected_calls)
+                self.assertIsNone(zcfg['budgets']['max_cost_usd'])
+                self.assertIsNone(zcfg['budgets']['max_web_calls'])
+                self.assertNotIn('max_input_tokens', zcfg['budgets'])
+                self.assertNotIn('prices_per_million', zcfg['budgets'])
+                self.assertEqual(zcfg['agents']['max_turns'], expected_turns)
+                self.assertEqual(zcfg['observer']['max_reviews'], expected_reviews)
+                self.assertLessEqual(zcfg['observer']['max_reviews'], 100000)
+                self.assertEqual(zcfg['server']['save_interval_s'], 300)
 
     def test_paper_aligned_defaults_and_rejects_mismatched_interface_flags(self):
         minimal = validate_config({

@@ -21,6 +21,7 @@ forwards its own upstream credential to Pi.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import contextlib
@@ -63,6 +64,17 @@ LOCAL_AUTH_SCHEME = "Bearer"
 MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 MAX_REQUEST_ARTIFACT_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_ARTIFACT_BYTES = 2 * 1024 * 1024
+
+# Keys owned by the request/protocol that model.extra_body must never clobber.
+_PROTECTED_UPSTREAM_KEYS = frozenset({
+    "messages",
+    "tools",
+    "model",
+    "max_tokens",
+    "max_completion_tokens",
+    "stream",
+    "stream_options",
+})
 MAX_CAPTURE_CHARS = 512 * 1024
 DEFAULT_TIMEOUT_S = 90.0
 DEFAULT_ARTIFACT_MAX_BYTES = 4_000_000_000
@@ -960,6 +972,17 @@ class PiModelProxy:
             # finally block and no response can be delivered.
             return
 
+    def _build_upstream_body(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Apply operator-configured extra_body defaults without clobbering protocol keys."""
+        upstream_body = dict(body)
+        extra_body = self.model.get("extra_body")
+        if isinstance(extra_body, dict):
+            for key, value in extra_body.items():
+                if isinstance(key, str) and key not in _PROTECTED_UPSTREAM_KEYS:
+                    upstream_body[key] = copy.deepcopy(value)
+        upstream_body["model"] = self.model_id
+        return upstream_body
+
     # -- one model attempt ----------------------------------------------
     def _serve_chat(self, handler: "_ProxyHandler", body: dict[str, Any],
                     raw: bytes) -> None:
@@ -1038,10 +1061,11 @@ class PiModelProxy:
         upstream_error_status: int | None = None
         upstream_error_excerpt = ""
         try:
+            upstream_body = self._build_upstream_body(body)
             # 3. Durable request evidence before invoking the provider. A ledger
             #    failure is fail-closed: never spend budget without the record.
             try:
-                request_ref = self._put_artifact(body, MAX_REQUEST_ARTIFACT_BYTES,
+                request_ref = self._put_artifact(upstream_body, MAX_REQUEST_ARTIFACT_BYTES,
                                                  kind="model_request")
                 self._append("model_request", {
                     "turn": turn, "request_ref": request_ref, "purpose": self.purpose,
@@ -1054,8 +1078,6 @@ class PiModelProxy:
                 return
 
             # 4. Upstream call; relay bytes and capture bounded evidence.
-            upstream_body = dict(body)
-            upstream_body["model"] = self.model_id
             encoded = json.dumps(upstream_body, ensure_ascii=False, default=str).encode("utf-8")
             headers = {"content-type": "application/json", "accept": "text/event-stream, application/json"}
             if self.forwarder_socket is not None:

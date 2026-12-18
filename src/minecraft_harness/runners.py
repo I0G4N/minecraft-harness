@@ -18,6 +18,7 @@ import signal
 import sqlite3
 import stat
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -90,6 +91,32 @@ _PI_EXTENSION_FILES = {"player": "minecraft-tools.js",
 _RUNNER_EGRESS_BRIDGE = "bridge"
 _RUNNER_EGRESS_MODEL_ONLY = "model_only"
 _RUNNER_EGRESS_MODES = frozenset({_RUNNER_EGRESS_BRIDGE, _RUNNER_EGRESS_MODEL_ONLY})
+
+
+def _discover_container_site_packages(source_root: Path) -> Path | None:
+    """Locate repo `.venv` or active virtualenv `site-packages` for container runners."""
+    for path in sorted(source_root.glob(".venv/lib/python3.*/site-packages")):
+        if path.is_dir():
+            return path
+    in_venv = (
+        getattr(sys, "prefix", None) != getattr(sys, "base_prefix", None)
+        or (Path(sys.executable).parent.parent / "pyvenv.cfg").is_file()
+    )
+    if not in_venv:
+        return None
+    candidates: list[Path] = []
+    purelib = sysconfig.get_paths().get("purelib")
+    if purelib:
+        candidates.append(Path(purelib))
+    venv_root = Path(sys.executable).parent.parent
+    candidates.extend(sorted(venv_root.glob("lib/python3.*/site-packages")))
+    prefix_root = Path(sys.prefix)
+    if prefix_root != venv_root:
+        candidates.extend(sorted(prefix_root.glob("lib/python3.*/site-packages")))
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 def resolve_runner_egress(config):
@@ -1639,8 +1666,8 @@ class RunnerManager:
             container_source_root or Path(__file__).resolve().parents[2]).resolve()
         self.container_python = str(
             container_python or runtime.get("runner_container_python", "/usr/bin/python3.11"))
-        site = list(self.container_source_root.glob(".venv/lib/python3.*/site-packages"))
-        self.container_site_packages = site[0] if site else None
+        self.container_site_packages = _discover_container_site_packages(
+            self.container_source_root)
         self.container_run_id = self.run_id
         self.runner_runtime = str(runtime.get("runner_runtime", "python"))
         if self.runner_runtime not in {"python", "pi"}:
@@ -1760,9 +1787,9 @@ class RunnerManager:
             "absolute path inside the supervisor and visible to the Docker daemon")
 
     def _container_cli_env(self) -> dict[str, str]:
-        env = dict(self.container_engine.env(self.runner_env))
+        env = dict(self.container_engine.env(os.environ))
         if not env.get("PATH"):
-            env["PATH"] = self.runner_env.get("PATH", os.environ.get("PATH", ""))
+            env["PATH"] = os.environ.get("PATH") or self.runner_env.get("PATH", "") or os.defpath
         return env
 
     async def _docker(self, *arguments, timeout=60):

@@ -15,9 +15,11 @@ file and drives ``podman`` directly:
 4. Spawns daemonless host-side ``worker-host.js`` launchers (``CONTAINER_ENGINE=podman``)
    listening on per-agent ``0700`` ``unix://`` sockets (zero ``user: 0:0``,
    zero container socket mounts).
-5. Starts ``bot1..N`` on ``--internal`` ``control`` publishing
-   ``${BIND_HOST}:${BOT_PORT}:3001`` via ``rootlessport`` and mounting only its
-   own launcher socket directory.
+5. Starts ``bot1..N`` on ``--internal`` ``control`` as non-root
+   ``--user 1000:1000`` (without ``--userns=keep-id`` so Podman 3.4.4's
+   ``rootlessport`` publishes ``${BIND_HOST}:${BOT_PORT}:3001`` cleanly) and
+   mounts only its own per-agent launcher socket directory (``0:1000``
+   ``0750``/``0660`` inside ``0700`` ``state_root``).
 """
 from __future__ import annotations
 
@@ -423,6 +425,64 @@ def _spawn_host_worker_launcher(
     raise PodmanStackError(f"Timed out waiting for host launcher socket {sock_path}")
 
 
+def _prepare_launcher_socket_for_bot(
+    engine: ContainerEngine,
+    sock_dir: str | Path,
+    sock_path: str | Path,
+    *,
+    bot_gid: int = 1000,
+    env: Mapping[str, str],
+) -> None:
+    """Grant non-root container GID (default 1000) group-only access to the launcher socket.
+
+    Podman 3.4.4 silently skips rootlessport ``-p`` port publishing when
+    ``--userns=keep-id`` is combined with CNI networking. Running ``bot1..N``
+    as ``--user 1000:1000`` without ``--userns=keep-id`` preserves loopback
+    port publishing while keeping ``state_root`` ``0700`` on the host and
+    sharing only the per-agent socket via group ``1000`` (``0750`` dir /
+    ``0660`` socket).
+    """
+    os.chmod(sock_dir, 0o750)
+    os.chmod(sock_path, 0o660)
+    _run_cmd(
+        [
+            engine.binary,
+            "unshare",
+            "chown",
+            f"0:{int(bot_gid)}",
+            str(sock_dir),
+            str(sock_path),
+        ],
+        env=env,
+        timeout_s=15.0,
+    )
+
+
+def _cleanup_state_root(
+    engine: ContainerEngine,
+    state_root: Path,
+    *,
+    env: Mapping[str, str],
+) -> None:
+    """Restore host ownership on any unshare-chowned socket files and remove state_root."""
+    if not state_root.exists():
+        return
+    _run_cmd(
+        [engine.binary, "unshare", "chown", "-R", "0:0", str(state_root)],
+        env=env,
+        timeout_s=15.0,
+        check=False,
+    )
+    shutil.rmtree(state_root, ignore_errors=True)
+    if state_root.exists():
+        _run_cmd(
+            [engine.binary, "unshare", "rm", "-rf", str(state_root)],
+            env=env,
+            timeout_s=15.0,
+            check=False,
+        )
+
+
 def stack_up(
     compose_file: str | Path,
     *,
@@ -637,9 +697,17 @@ def stack_up(
                 repo_root=repo_root,
             )
             started_launchers.append(launcher_info)
+            _prepare_launcher_socket_for_bot(
+                resolved_engine,
+                launcher_info["socket_dir"],
+                launcher_info["socket_path"],
+                env=podman_env,
+            )
 
             # 5. botN on --internal control publishing loopback port via rootlessport,
-            #    connecting to host launcher via bind-mounted unix:///run/mc-launcher/worker.sock.
+            #    running as non-root 1000:1000 (without --userns=keep-id, which breaks
+            #    CNI -p publishing on Podman 3.4.4) and connecting to host launcher via
+            #    bind-mounted unix:///run/mc-launcher/worker.sock (0:1000 0750/0660).
             bot_name = f"{project_name}-bot{index}"
             bot_env = _extract_env_dict(bot_svc.get("environment"))
             bot_env.update(_resolve_airbag_env(bot_env, merged_env))
@@ -655,7 +723,7 @@ def stack_up(
                     "--name", bot_name,
                     "--label", f"com.docker.compose.project={project_name}",
                     "--label", f"com.docker.compose.service=bot{index}",
-                    *resolved_engine.user_args(os.getuid(), os.getgid()),
+                    "--user", "1000:1000",
                     *resolved_engine.readonly_args(),
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",
@@ -708,6 +776,13 @@ def stack_up(
             _run_cmd([resolved_engine.binary, "rm", "-f", cname], env=podman_env, check=False)
         for nname in reversed(created_networks):
             _run_cmd([resolved_engine.binary, "network", "rm", nname], env=podman_env, check=False)
+        if state_root.exists():
+            _run_cmd(
+                [resolved_engine.binary, "unshare", "chown", "-R", "0:0", str(state_root)],
+                env=podman_env,
+                timeout_s=15.0,
+                check=False,
+            )
         raise
 
 
@@ -801,8 +876,7 @@ def stack_down(
         if res.returncode == 0:
             removed_networks.append(name)
 
-    if state_root.exists():
-        shutil.rmtree(state_root, ignore_errors=True)
+    _cleanup_state_root(resolved_engine, state_root, env=podman_env)
 
     return {
         "engine": "podman",
@@ -834,7 +908,7 @@ def stack_status(
             "--filter",
             f"label=com.docker.compose.project={project}",
             "--format",
-            "{{.Names}}\t{{.Status}}",
+            "{{.Names}}|{{.Status}}",
         ],
         env=podman_env,
         timeout_s=15.0,
@@ -842,8 +916,8 @@ def stack_status(
     )
     containers = []
     for line in (listed.stdout or "").splitlines():
-        if "\t" in line:
-            name, status = line.split("\t", 1)
+        if "|" in line:
+            name, status = line.split("|", 1)
             containers.append({"name": name.strip(), "status": status.strip()})
 
     listed_nets = _run_cmd(

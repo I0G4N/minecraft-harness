@@ -121,7 +121,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-cost", type=float, default=None,
                         help="optional budgets.max_cost_usd override")
     parser.add_argument("--api-key", default=None,
-                        help="optional DEEPSEEK_API_KEY value (prefer exporting DEEPSEEK_API_KEY instead of passing on argv)")
+                        help="optional model API key value (prefer exporting the configured model.api_key_env instead of passing on argv)")
     parser.add_argument("--accept-eula", action="store_true",
                         help="write ACCEPT_EULA=true; only set after accepting the EULA")
     parser.add_argument("--force", action="store_true",
@@ -213,9 +213,13 @@ def main(argv=None) -> int:
             soft_reset_enabled=soft_reset_enabled,
             attack_guard_mode=args.attack_guard_mode,
         )
+        model_api_key_env = str(
+            (config_data.get("model") or {}).get("api_key_env") or "DEEPSEEK_API_KEY"
+        )
         environment_text = render_env(
             agents, project, server_data_dir=server_data, seed=args.seed,
-            api_key=args.api_key or os.environ.get("DEEPSEEK_API_KEY"),
+            api_key=args.api_key or os.environ.get(model_api_key_env),
+            api_key_env=model_api_key_env,
             accept_eula=args.accept_eula,
             engine=engine,
             slot=slot,

@@ -29,8 +29,8 @@
 #   bash scripts/slurm_paper_run.sbatch --dry-run
 #   # Production 24h slice (fresh start, or automatic resume if MC_RUN_DIR/manifest.json exists):
 #   sbatch scripts/slurm_paper_run.sbatch
-#   # Custom slot / project / config:
-#   sbatch --export=ALL,MC_SLOT=2,MC_PROJECT=mc-paper-s2,MC_CONFIG=configs/mc-paper-s2.yaml \
+#   # Custom slot / project / config (e.g. Zhizengzeng deepseek-v4.1-flash-1214):
+#   sbatch --export=ALL,MC_SLOT=2,MC_PROJECT=mc-paper-s2,MC_CONFIG=configs/minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml \
 #          scripts/slurm_paper_run.sbatch
 
 set -euo pipefail
@@ -58,7 +58,9 @@ Environment overrides:
   MC_HARNESS_VENV     Python venv path (default: /ssd_data1/users/$USER/envs/minecraft-harness)
   MC_SLOT             podman-wt-env slot 0..9 (default: 1)
   MC_PROJECT          Stack/run project slug (default: mc-paper-s${MC_SLOT})
-  MC_CONFIG           Experiment YAML config (default: ${REPO_DIR}/configs/minecraft-paper-runner-20261022.yaml)
+  MC_CONFIG           Experiment YAML config (default: ${REPO_DIR}/configs/minecraft-paper-runner-20261022.yaml;
+                      e.g. configs/minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml or
+                      configs/minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml)
   MC_RUN_DIR          Run directory reused across 24h slices (default: /ssd_data1/users/$USER/mc-harness-runs/${MC_PROJECT})
   MC_LOCAL_ENV        Personal 0600 API secrets env (default: /ssd_data1/users/$USER/local-configs/mc-harness.env.local)
   MC_STACK_ENV        Optional per-project stack .env file (auto-discovered if omitted)
@@ -87,6 +89,7 @@ REPO_DIR="${MC_HARNESS_REPO:-/ssd_data1/users/${USER}/repos/minecraft-harness}"
 PYTHON_VENV="${MC_HARNESS_VENV:-/ssd_data1/users/${USER}/envs/minecraft-harness}"
 MC_SLOT="${MC_SLOT:-1}"
 MC_PROJECT="${MC_PROJECT:-mc-paper-s${MC_SLOT}}"
+# Default config (override via MC_CONFIG, e.g. configs/minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml).
 MC_CONFIG="${MC_CONFIG:-${REPO_DIR}/configs/minecraft-paper-runner-20261022.yaml}"
 MC_RUN_DIR="${MC_RUN_DIR:-/ssd_data1/users/${USER}/mc-harness-runs/${MC_PROJECT}}"
 MC_LOCAL_ENV="${MC_LOCAL_ENV:-/ssd_data1/users/${USER}/local-configs/mc-harness.env.local}"
