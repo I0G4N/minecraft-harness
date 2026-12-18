@@ -37,8 +37,10 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import struct
+import tempfile
 import time
 import zlib
 from datetime import datetime, timezone
@@ -61,6 +63,18 @@ MAX_REGION_HEADER = 8192
 MIN_REGION_BYTES = MAX_REGION_HEADER
 MAX_ARCHIVE_SECTORS = 255
 SUPPORTED_STYLES = ("top", "iso", "mesh")
+SUPPORTED_DIMENSIONS = ("overworld", "nether", "end")
+DIMENSION_REGION_REL = {
+    "overworld": Path("region"),
+    "nether": Path("DIM-1") / "region",
+    "end": Path("DIM1") / "region",
+}
+DIMENSION_LABELS = {
+    "overworld": "Overworld",
+    "nether": "Nether",
+    "end": "The End",
+}
+_REGION_FILENAME = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca")
 MAX_REPORTED_ERRORS = 20
 MAX_REPORTED_BLOCKS = 16
 MAX_REPORTED_UNKNOWN = 16
@@ -153,11 +167,26 @@ BLOCK_COLORS = {
     "minecraft:crying_obsidian": _rgb(0x261644),
     "minecraft:bedrock": _rgb(0x333333),
     "minecraft:netherrack": _rgb(0x722828),
+    "minecraft:nether_bricks": _rgb(0x3B1D24),
+    "minecraft:cracked_nether_bricks": _rgb(0x341920),
+    "minecraft:chiseled_nether_bricks": _rgb(0x412028),
+    "minecraft:red_nether_bricks": _rgb(0x52181C),
+    "minecraft:nether_quartz_ore": _rgb(0x8C4E4A),
+    "minecraft:nether_gold_ore": _rgb(0x9A6632),
+    "minecraft:nether_wart_block": _rgb(0x7A1618),
+    "minecraft:warped_wart_block": _rgb(0x167A72),
+    "minecraft:polished_blackstone": _rgb(0x362C34),
+    "minecraft:polished_blackstone_bricks": _rgb(0x322830),
+    "minecraft:gilded_blackstone": _rgb(0x5A482A),
     "minecraft:soul_sand": _rgb(0x54413A),
     "minecraft:soul_soil": _rgb(0x4F3C33),
     "minecraft:end_stone": _rgb(0xDFE3A8),
     "minecraft:end_stone_bricks": _rgb(0xCFD394),
     "minecraft:purpur_block": _rgb(0xA97BA9),
+    "minecraft:purpur_pillar": _rgb(0xB489B4),
+    "minecraft:chorus_plant": _rgb(0x5C3A5E),
+    "minecraft:chorus_flower": _rgb(0x9C729E),
+    "minecraft:end_gateway": _rgb(0x101424),
     "minecraft:magma_block": _rgb(0x8E451F),
     "minecraft:glowstone": _rgb(0xDDBB66),
     "minecraft:sea_lantern": _rgb(0xC6D9CF),
@@ -573,16 +602,74 @@ def _coerce_palette(name: str) -> str:
     return name
 
 
-def chunk_surface(chunk: dict) -> tuple[list, list, list]:
+def chunk_surface(chunk: dict, *, dimension: str = "overworld") -> tuple[list, list, list]:
     """Return (top block names, terrain heights, top block heights) for 256 columns.
 
     Columns are stored ``z * 16 + x`` local indexes.  ``None`` means the column
-    could not be resolved because the chunk NBT is incomplete.
+    could not be resolved because the chunk NBT is incomplete.  In the Nether
+    (``dimension="nether"``), if a Vanilla bedrock roof is present at Y >= 122,
+    the roof is sliced away to expose the first terrain surface beneath the
+    cavern air space.
     """
+    dim = _normalize_dimension(dimension)
     top: list = [None] * 256
     height: list = [None] * 256
     top_y: list = [None] * 256
     sections = sorted(chunk["sections"], key=lambda section: -section["y"])
+    has_nether_roof = False
+    if dim == "nether":
+        for section in sections:
+            y0 = section["y"] * 16
+            if y0 + 15 < 122 or y0 > 127:
+                continue
+            states = section["block_states"]
+            palette = tuple(_coerce_palette(entry) for entry in states["palette"])
+            if "minecraft:bedrock" in palette:
+                has_nether_roof = True
+                break
+    if has_nether_roof:
+        seen_air = [False] * 256
+        fallback_top: list = [None] * 256
+        fallback_y: list = [None] * 256
+        for section in sections:
+            y0 = section["y"] * 16
+            if y0 > 121:
+                continue
+            states = section["block_states"]
+            palette = tuple(_coerce_palette(entry) for entry in states["palette"])
+            if not palette:
+                continue
+            indices = decode_block_states(states["data"], len(palette))
+            if indices is not None and max(indices) >= len(palette):
+                raise ValueError("block-state palette index out of range")
+            for i in range(4095, -1, -1):
+                world_y = y0 + (i >> 8)
+                if world_y > 121:
+                    continue
+                column = ((i >> 4) & 15) * 16 + (i & 15)
+                name = palette[0] if indices is None else palette[indices[i]]
+                if name in AIR or name in DECORATION:
+                    seen_air[column] = True
+                    continue
+                if fallback_top[column] is None and name != "minecraft:bedrock":
+                    fallback_top[column] = name
+                    fallback_y[column] = world_y
+                if not seen_air[column]:
+                    continue
+                if top[column] is None:
+                    top[column] = name
+                    top_y[column] = world_y
+                if height[column] is None and name not in LEAFY:
+                    height[column] = world_y
+            if all(value is not None for value in top) and all(value is not None for value in height):
+                break
+        for column in range(256):
+            if top[column] is None and fallback_top[column] is not None:
+                top[column] = fallback_top[column]
+                top_y[column] = fallback_y[column]
+            if height[column] is None:
+                height[column] = top_y[column]
+        return top, height, top_y
     for section in sections:
         states = section["block_states"]
         palette = tuple(_coerce_palette(entry) for entry in states["palette"])
@@ -1044,7 +1131,101 @@ def _absolute_no_symlinks(value) -> Path:
     return Path(os.path.abspath(raw))
 
 
-def _world_path(world_dir) -> Path:
+def _normalize_dimension(dimension: str | None) -> str:
+    if dimension is None:
+        return "overworld"
+    if not isinstance(dimension, str):
+        raise WorldRenderError(f"unsupported dimension {dimension!r}; expected one of {', '.join(SUPPORTED_DIMENSIONS)}")
+    normalized = dimension.strip().lower()
+    if normalized not in SUPPORTED_DIMENSIONS:
+        raise WorldRenderError(f"unsupported dimension {dimension!r}; expected one of {', '.join(SUPPORTED_DIMENSIONS)}")
+    return normalized
+
+
+def _dimension_region_dir(world: Path, dimension: str = "overworld") -> Path:
+    dim = _normalize_dimension(dimension)
+    rel = DIMENSION_REGION_REL[dim]
+    current = world
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise WorldRenderError(f"dimension region path must not be a symlink: {current}")
+    if not current.is_dir():
+        raise WorldRenderError(f"world has no usable {dim} region directory: {current}")
+    return current
+
+
+def available_dimensions(world_dir) -> list[str]:
+    """Return dimensions whose saved region directories contain readable .mca files."""
+    if not isinstance(world_dir, (str, os.PathLike)):
+        return []
+    try:
+        world = _absolute_no_symlinks(world_dir)
+    except WorldRenderError:
+        return []
+    if not world.is_dir() or not (world / "level.dat").is_file():
+        return []
+    found = []
+    for dim in SUPPORTED_DIMENSIONS:
+        try:
+            region_dir = _dimension_region_dir(world, dim)
+            if any(path.is_file() and not path.is_symlink() and _REGION_FILENAME.fullmatch(path.name)
+                   for path in region_dir.iterdir()):
+                found.append(dim)
+        except (WorldRenderError, OSError):
+            continue
+    return found
+
+
+def _default_dimension_center(world: Path, dimension: str, spawn: dict, width: int, depth: int) -> tuple[int, int]:
+    """Pick a sensible default center for the dimension, falling back to saved chunks."""
+    dim = _normalize_dimension(dimension)
+    if dim == "overworld":
+        return spawn["x"], spawn["z"]
+    default_cx, default_cz = (0, 0) if dim == "end" else (spawn["x"] // 8, spawn["z"] // 8)
+    region_dir = _dimension_region_dir(world, dim)
+    x0 = default_cx - width // 2
+    z0 = default_cz - depth // 2
+    plan = _chunk_plan((x0, z0, x0 + width, z0 + depth))
+    for (region_x, region_z), coords in plan.items():
+        path = region_dir / f"r.{region_x}.{region_z}.mca"
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            with _Region(path) as region:
+                for chunk_x, chunk_z in coords:
+                    index = ((chunk_x % 32) + (chunk_z % 32) * 32) * 4
+                    if struct.unpack_from(">I", region.header, index)[0] != 0:
+                        return default_cx, default_cz
+        except WorldRenderError:
+            continue
+    # No chunks exist at the default center (e.g., Nether portal far from spawn/8):
+    # fall back to the centroid of the dimension's actually-saved chunks.
+    saved = []
+    for path in sorted(region_dir.iterdir()):
+        match = _REGION_FILENAME.fullmatch(path.name)
+        if not match or not path.is_file() or path.is_symlink():
+            continue
+        rx, rz = int(match.group(1)), int(match.group(2))
+        try:
+            with _Region(path) as region:
+                for idx in range(1024):
+                    if struct.unpack_from(">I", region.header, idx * 4)[0] != 0:
+                        saved.append((rx * 32 + idx % 32, rz * 32 + idx // 32))
+                        if len(saved) >= MAX_CHUNKS:
+                            break
+        except WorldRenderError:
+            continue
+        if len(saved) >= MAX_CHUNKS:
+            break
+    if saved:
+        avg_cx = sum(item[0] for item in saved) / len(saved)
+        avg_cz = sum(item[1] for item in saved) / len(saved)
+        return int(round(avg_cx * 16 + 8)), int(round(avg_cz * 16 + 8))
+    return default_cx, default_cz
+
+
+def _world_path(world_dir, dimension: str = "overworld") -> Path:
     if not isinstance(world_dir, (str, os.PathLike)):
         raise WorldRenderError("world_dir must be a filesystem path")
     world = _absolute_no_symlinks(world_dir)
@@ -1053,8 +1234,7 @@ def _world_path(world_dir) -> Path:
     level = world / "level.dat"
     if not level.is_file():
         raise WorldRenderError(f"world has no level.dat: {level}")
-    if not (world / "region").is_dir() or (world / "region").is_symlink():
-        raise WorldRenderError(f"world has no usable region directory: {world / 'region'}")
+    _dimension_region_dir(world, dimension)
     return world
 
 
@@ -1066,15 +1246,18 @@ def _stat_signature(path: Path) -> dict:
     return {"size": metadata.st_size, "mtime_ns": metadata.st_mtime_ns}
 
 
-def world_fingerprint(world_dir) -> dict:
-    """Cheap cache key for a world's mutable Anvil inputs (size + mtime)."""
-    world = _world_path(world_dir)
+def world_fingerprint(world_dir, dimension: str = "overworld") -> dict:
+    """Cheap cache key for a world dimension's mutable Anvil inputs (size + mtime)."""
+    dim = _normalize_dimension(dimension)
+    world = _world_path(world_dir, dimension=dim)
+    region_dir = _dimension_region_dir(world, dim)
     regions = {}
-    for path in sorted((world / "region").glob("*.mca")):
+    for path in sorted(region_dir.glob("*.mca")):
         if path.is_symlink():
             continue
         regions[path.name] = _stat_signature(path)
-    document = {"schema_version": SCHEMA_VERSION, "level_dat": _stat_signature(world / "level.dat"), "regions": regions}
+    document = {"schema_version": SCHEMA_VERSION, "dimension": dim,
+                "level_dat": _stat_signature(world / "level.dat"), "regions": regions}
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
     document["sha256"] = hashlib.sha256(encoded).hexdigest()
     return document
@@ -1163,37 +1346,51 @@ def _write_output(output_path, data: bytes) -> Path:
     parent = output.parent
     if not parent.is_dir():
         parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
     try:
-        with output.open("wb") as stream:
+        fd, tmp_name = tempfile.mkstemp(prefix="." + output.name + "-", suffix=".tmp", dir=str(parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, output)
+        tmp_path = None
     except OSError as exc:
         raise WorldRenderError(f"cannot write output image {output}: {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return output
 
 
 def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, depth=DEFAULT_DEPTH,
-                 style="top", size=DEFAULT_SIZE, full_world=False) -> dict:
+                 style="top", size=DEFAULT_SIZE, full_world=False, dimension="overworld") -> dict:
     """Render a deterministic read-only block map PNG; return its metadata.
 
-    ``world_dir`` is the saved overworld directory (the one containing
-    ``level.dat`` and ``region/``).  ``center`` defaults to the spawn X/Z from
-    ``level.dat``; ``width``/``depth`` are the sampled block extents in X/Z.
-    ``output_path`` is the only file written.  Raises :class:`WorldRenderError`
-    for unusable worlds or arguments; missing/corrupt chunks degrade to a
-    ``"partial"`` image described in ``metadata["errors"]``.
+    ``world_dir`` is the saved world directory (containing ``level.dat`` and
+    ``region/``, plus optional ``DIM-1/region`` and ``DIM1/region``).
+    ``dimension`` selects ``"overworld"``, ``"nether"``, or ``"end"``.
+    ``center`` defaults to Overworld spawn, ``(0, 0)`` for The End, or
+    ``(spawn/8)`` / explored centroid for Nether. ``output_path`` is written
+    atomically and is the only file written.
     """
+    dim = _normalize_dimension(dimension)
     if style == "mesh":
         from .world_mesh import render_mesh_world
         return render_mesh_world(world_dir, output_path, center=center, width=width,
-                                 depth=depth, size=size, full_world=full_world)
+                                 depth=depth, size=size, full_world=full_world, dimension=dim)
     started = time.monotonic()
     generated_at = datetime.now(timezone.utc).isoformat()
     pixel_w, pixel_h = _validate_arguments(width, depth, style, size, center)
-    world = _world_path(world_dir)
+    world = _world_path(world_dir, dimension=dim)
     identity = _read_level_identity(world)
     spawn = identity["spawn"]
     if center is None:
-        center_x, center_z = spawn["x"], spawn["z"]
+        center_x, center_z = _default_dimension_center(world, dim, spawn, width, depth)
     else:
         center_x, center_z = int(round(center[0])), int(round(center[1]))
     x0 = center_x - width // 2
@@ -1203,8 +1400,8 @@ def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, de
     step = _sample_stride(width, depth)
     sampled_w = (width + step - 1) // step
     sampled_d = (depth + step - 1) // step
-    fingerprint_before = world_fingerprint(world)
-    region_dir = world / "region"
+    fingerprint_before = world_fingerprint(world, dimension=dim)
+    region_dir = _dimension_region_dir(world, dim)
 
     # Map every sampled position to its chunk once; fill it from each chunk read.
     positions: dict = {}
@@ -1276,7 +1473,7 @@ def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, de
                     data_versions[str(version)] = data_versions.get(str(version), 0) + 1
                 sections_read += len(chunk["sections"])
                 try:
-                    chunk_tops, chunk_heights, _ = chunk_surface(chunk)
+                    chunk_tops, chunk_heights, _ = chunk_surface(chunk, dimension=dim)
                 except ValueError as exc:
                     chunks_corrupt += 1
                     note_error(f"chunk {chunk_x},{chunk_z}: {exc}")
@@ -1300,19 +1497,20 @@ def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, de
         raise WorldRenderError("chunk data did not yield any resolvable block columns")
     min_height, max_height = min(resolved_heights), max(resolved_heights)
 
+    spawn_marker = (spawn["x"], spawn["z"]) if dim == "overworld" else None
     if style == "iso":
         pixels = _render_iso(
             tops, heights, sampled_w=sampled_w, sampled_d=sampled_d, x0=x0, z0=z0, step=step,
-            width=pixel_w, height=pixel_h, spawn=(spawn["x"], spawn["z"]),
+            width=pixel_w, height=pixel_h, spawn=spawn_marker,
             min_height=min_height, max_height=max_height)
     else:
         pixels = _render_top_down(
             tops, heights, sampled_w=sampled_w, sampled_d=sampled_d, x0=x0, z0=z0, step=step,
-            width=pixel_w, height=pixel_h, spawn=(spawn["x"], spawn["z"]),
+            width=pixel_w, height=pixel_h, spawn=spawn_marker,
             min_height=min_height, max_height=max_height)
     png = _encode_png(pixels, pixel_w, pixel_h)
     output = _write_output(output_path, png)
-    fingerprint_after = world_fingerprint(world)
+    fingerprint_after = world_fingerprint(world, dimension=dim)
 
     block_counts: dict[str, int] = {}
     unknown_blocks = set()
@@ -1324,20 +1522,21 @@ def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, de
             unknown_blocks.add(top)
     status = "ok" if not chunks_missing and not chunks_corrupt else "partial"
     height_range = max_height - min_height
+    dim_label = DIMENSION_LABELS[dim]
     caption = (
-        f"Read-only {style} block map of the saved Minecraft world '{identity['level_name']}' "
+        f"Read-only {style} block map of the saved Minecraft world '{identity['level_name']}' ({dim_label}) "
         f"around X {x0}..{x1 - 1}, Z {z0}..{z1 - 1} "
         f"({sampled_w}x{sampled_d} sampled columns at stride {step}, {pixel_w}x{pixel_h} px). "
         f"Colour = highest block per column; brightness = relative height "
         f"({min_height}..{max_height}, bar at right); ticks every 16 blocks; "
-        f"white cross = spawn; north is up (negative Z).")
+        f"{'white cross = spawn; ' if dim == 'overworld' else ''}north is up (negative Z).")
     method = (
         "Stdlib Anvil reader: region location table + bounded zlib/gzip chunk NBT; "
         "1.20.4 section block-state palettes decoded from compact packed longs; "
-        "highest non-air block per sampled column, north-west height hill-shade and "
-        "south/east side bevels; deterministic stdlib PNG encoder.")
+        "highest non-air block per sampled column (with Nether bedrock roof slice for DIM-1), "
+        "north-west height hill-shade and south/east side bevels; deterministic stdlib PNG encoder.")
     limitations = [
-        "Only the overworld region/ directory is read; DIM-1/DIM1 saves are ignored.",
+        f"Rendered dimension: {dim_label} ({DIMENSION_REGION_REL[dim]}).",
         "Requires 1.16+ compact block-state packing (DataVersion >= 2529); older chunk layouts are reported as corrupt.",
         "LZ4-compressed and external (.mcc) chunks are rejected as unsupported.",
         "No block entities, biomes, lighting, textures, transparency or true 3D meshing; a column shows one top block.",
@@ -1354,6 +1553,7 @@ def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, de
         "renderer": RENDERER,
         "status": status,
         "style": "iso_2.5d" if style == "iso" else "top_down",
+        "dimension": dim,
         "read_only": True,
         "world_dir": str(world),
         "level_name": identity["level_name"],
@@ -1375,7 +1575,7 @@ def render_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH, de
         "data_versions": dict(sorted(data_versions.items())),
         "relative_coordinates": {"origin_x": x0, "origin_z": z0,
                                  "ticks_every_blocks": 16, "north": "negative Z (up)",
-                                 "spawn_marker": True},
+                                 "spawn_marker": dim == "overworld"},
         "height_frame": {"min": min_height, "max": max_height, "span": height_range,
                          "bar_ticks_every_blocks": HEIGHT_TICK_BLOCKS,
                          "scale_bar_blocks": SCALE_BAR_BLOCKS},

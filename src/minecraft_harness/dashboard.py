@@ -9,6 +9,7 @@ import codecs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 import json
+import math
 import os
 import stat
 import tempfile
@@ -20,7 +21,7 @@ import sqlite3
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .dashboard_catalog import RunCatalog
-from .world_render import WorldRenderError, render_world, world_fingerprint
+from .world_render import SUPPORTED_DIMENSIONS, WorldRenderError, available_dimensions, render_world, world_fingerprint
 
 _WORLD_IMAGE_LOCKS: OrderedDict[tuple[str, str, str], threading.Lock] = OrderedDict()
 _WORLD_IMAGE_LOCK = threading.Lock()
@@ -174,7 +175,8 @@ def artifact_page(run_dir, digest, offset=0, limit=32000):
             'size_bytes': size, 'offset_unit': 'utf8_bytes'}
 
 
-def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, depth=None,
+def world_image(run_dir: Path, style: str = "mesh", *, dimension: str = "overworld",
+                center=None, width=None, depth=None,
                 focus: str | None = None) -> tuple[bytes, dict]:
     """Render/cache a read-only block map from the run's configured server save.
 
@@ -183,6 +185,8 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
     """
     if style not in {"top", "iso", "mesh"}:
         raise ValueError("unsupported world style")
+    if not isinstance(dimension, str) or dimension not in SUPPORTED_DIMENSIONS:
+        raise ValueError("unsupported world dimension")
     base = 160 if style == "mesh" else 64
     if width is None:
         view_w = base
@@ -220,17 +224,18 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
 
     cache_root = _world_render_cache_root()
     run_key = hashlib.sha256(str(resolved_run).encode("utf-8")).hexdigest()[:16]
+    dim_tag = "" if dimension == "overworld" else f"_{dimension}"
     if center is None and view_w == base and view_d == base:
-        suffix = "_160" if style == "mesh" else ""
+        suffix = f"{dim_tag}_160" if style == "mesh" else dim_tag
     else:
-        digest = hashlib.sha256(json.dumps([style, center, view_w, view_d], sort_keys=True).encode()).hexdigest()[:12]
-        suffix = f"_{view_w}x{view_d}_{digest}"
+        digest = hashlib.sha256(json.dumps([style, dimension, center, view_w, view_d], sort_keys=True).encode()).hexdigest()[:12]
+        suffix = f"{dim_tag}_{view_w}x{view_d}_{digest}"
     png = cache_root / f"{run_key}_world_render_{style}{suffix}.png"
     meta_path = cache_root / f"{run_key}_world_render_{style}{suffix}.json"
 
-    lock = _get_world_image_lock((run_key, style, suffix))
+    lock = _get_world_image_lock((run_key, style, f"{dimension}:{suffix}"))
     with lock:
-        fingerprint = world_fingerprint(path)
+        fingerprint = world_fingerprint(path, dimension=dimension)
         cached = {}
         if meta_path.is_file() and not meta_path.is_symlink() and png.is_file() and not png.is_symlink():
             try:
@@ -238,6 +243,7 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
             except (OSError, ValueError):
                 cached = {}
         if (cached.get("input_fingerprint", {}).get("sha256") != fingerprint.get("sha256")
+                or cached.get("view", {}).get("dimension", "overworld") != dimension
                 or not png.is_file() or png.is_symlink()
                 or (style == "mesh" and not cached.get("projection"))):
             with _WORLD_RENDER_SEMAPHORE:
@@ -246,9 +252,12 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
                 tmp_png = Path(tmp_png_str)
                 tmp_meta_path: Path | None = None
                 try:
-                    metadata = render_world(path, tmp_png, style=style, center=center, width=view_w,
-                                            depth=view_d, full_world=False)
-                    metadata["view"] = {"center": center, "width": view_w, "depth": view_d, "focus": focus}
+                    metadata = render_world(path, tmp_png, style=style, dimension=dimension,
+                                            center=center, width=view_w, depth=view_d, full_world=False)
+                    metadata.setdefault("dimension", dimension)
+                    metadata["view"] = {"dimension": dimension, "center": center,
+                                        "width": view_w, "depth": view_d, "focus": focus}
+                    metadata["available_dimensions"] = available_dimensions(path) or [dimension]
                     os.chmod(tmp_png, 0o600)
                     os.replace(tmp_png, png)
                     meta_fd, tmp_meta_str = tempfile.mkstemp(prefix=".world-", suffix=".json", dir=str(cache_root))
@@ -270,37 +279,108 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
         return _read_regular_nofollow(png), cached
 
 
+def _normalize_player_dimension(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    lowered = value.strip().lower().removeprefix("minecraft:")
+    if lowered in {"overworld", "the_overworld"}:
+        return "overworld"
+    if lowered in {"nether", "the_nether", "dim-1"}:
+        return "nether"
+    if lowered in {"end", "the_end", "dim1"}:
+        return "end"
+    return None
+
+
+def _manifest_player_ids(run_dir: Path) -> list[str]:
+    manifest_path = Path(run_dir).resolve() / "manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return []
+    try:
+        manifest = json.loads(_read_regular_nofollow(manifest_path, max_bytes=4 * 1024 ** 2).decode("utf-8"))
+    except (OSError, ValueError):
+        return []
+    config = manifest.get("config", {}) if isinstance(manifest, dict) else {}
+    agents = config.get("agents", {}) if isinstance(config, dict) else {}
+    ids = agents.get("ids") if isinstance(agents, dict) else None
+    if not isinstance(ids, list):
+        return []
+    return [item for item in ids if isinstance(item, str) and item and len(item) <= 64]
+
+
 def player_positions(run_dir: Path, limit: int = 5000) -> dict:
     """Latest observable position per configured player, from persisted snapshots."""
     database = Path(run_dir) / "events.sqlite3"
     if not database.is_file():
         return {"players": [], "method": "no ledger"}
+    configured_players = _manifest_player_ids(run_dir)
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     latest = {}
+    position_kinds = "('runtime_ready','execution_finished','execution_succeeded','execution_failed','execution_timed_out')"
     try:
-        rows = connection.execute(
-            "SELECT event_seq,kind,actor_id,payload_json FROM events WHERE actor_id LIKE 'player%' "
-            "AND kind IN ('runtime_ready','execution_finished','execution_succeeded') "
-            "ORDER BY event_seq DESC LIMIT ?", (limit,)).fetchall()
+        if configured_players:
+            placeholders = ",".join("?" for _ in configured_players)
+            rows = connection.execute(
+                f"SELECT event_seq,kind,actor_id,payload_json FROM events WHERE actor_id IN ({placeholders}) "
+                f"AND kind IN {position_kinds} ORDER BY event_seq DESC LIMIT ?",
+                [*configured_players, limit],
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT event_seq,kind,actor_id,payload_json FROM events "
+                "WHERE actor_id IS NOT NULL AND actor_id NOT IN ('supervisor','server_collector','observer','system','server','harness','') "
+                f"AND kind IN {position_kinds} ORDER BY event_seq DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
     finally:
         connection.close()
 
-    def find(value):
-        if isinstance(value, dict):
-            pos = value.get("position")
-            if isinstance(pos, dict) and all(isinstance(pos.get(axis), (int, float)) for axis in ("x", "y", "z")):
-                return {"x": pos["x"], "y": pos["y"], "z": pos["z"]}
-            for child in value.values():
-                found = find(child)
-                if found:
-                    return found
-        elif isinstance(value, list):
-            for child in value:
-                found = find(child)
-                if found:
-                    return found
-        return None
+    max_depth = 12
+    max_nodes = 4096
+
+    def find_snapshot(root):
+        visited = 0
+        found_pos = None
+        found_dim = None
+        stack = [(root, 0)]
+        while stack and visited < max_nodes:
+            value, depth = stack.pop()
+            visited += 1
+            if depth > max_depth:
+                continue
+            if isinstance(value, dict):
+                if found_dim is None:
+                    dim = _normalize_player_dimension(value.get("dimension"))
+                    if dim is not None:
+                        found_dim = dim
+                if found_pos is None:
+                    pos = value.get("position")
+                    if (isinstance(pos, dict)
+                            and all(isinstance(pos.get(axis), (int, float))
+                                    and not isinstance(pos.get(axis), bool)
+                                    and math.isfinite(pos.get(axis))
+                                    for axis in ("x", "y", "z"))):
+                        found_pos = {"x": float(pos["x"]), "y": float(pos["y"]), "z": float(pos["z"])}
+                        pos_dim = _normalize_player_dimension(value.get("dimension") or pos.get("dimension"))
+                        if pos_dim is not None:
+                            found_dim = pos_dim
+                if found_pos is not None and found_dim is not None:
+                    return found_pos, found_dim
+                if depth < max_depth:
+                    # Prefer `after` state over `before` when both exist on a receipt.
+                    items = list(value.items())
+                    for key, child in reversed(items):
+                        if key == "after":
+                            stack.append((child, depth + 1))
+                    for key, child in reversed(items):
+                        if key != "after" and isinstance(child, (dict, list)):
+                            stack.append((child, depth + 1))
+            elif isinstance(value, list) and depth < max_depth:
+                for child in reversed(value[:128]):
+                    if isinstance(child, (dict, list)):
+                        stack.append((child, depth + 1))
+        return found_pos, found_dim
 
     for row in rows:
         actor = row["actor_id"]
@@ -313,12 +393,13 @@ def player_positions(run_dir: Path, limit: int = 5000) -> dict:
             payload = json.loads(payload_text)
         except ValueError:
             continue
-        position = find(payload)
+        position, dim = find_snapshot(payload)
         if position:
             latest[actor] = {"agent_id": actor, "x": position["x"], "y": position["y"],
-                             "z": position["z"], "event_seq": row["event_seq"], "source": row["kind"]}
+                             "z": position["z"], "dimension": dim,
+                             "event_seq": row["event_seq"], "source": row["kind"]}
     return {"players": [latest[key] for key in sorted(latest)],
-            "method": "latest persisted runtime/execution snapshot; approximate and not a live position stream"}
+            "method": "latest persisted runtime/execution snapshot for configured players; approximate and not a live position stream"}
 
 
 def _asset(name):
@@ -495,12 +576,15 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     style = value('style', 'mesh')
                     if style not in {'top', 'iso', 'mesh'}:
                         raise ValueError('unsupported world style')
+                    dimension = value('dimension', 'overworld')
+                    if dimension not in SUPPORTED_DIMENSIONS:
+                        raise ValueError('unsupported world dimension')
                     cx, cz = value('cx'), value('cz')
                     center = (int(cx), int(cz)) if cx is not None and cz is not None else None
                     view_w = integer('w') if value('w') is not None else None
                     view_d = integer('d') if value('d') is not None else None
                     focus = value('focus')
-                    raw, metadata = world_image(run_path, style, center=center, width=view_w,
+                    raw, metadata = world_image(run_path, style, dimension=dimension, center=center, width=view_w,
                                                 depth=view_d, focus=focus if focus and re.fullmatch(r'[A-Za-z0-9_]{1,16}', focus) else None)
                     self.send_bytes(raw, 'image/png')
                     return
@@ -513,12 +597,15 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     style = value('style', 'mesh')
                     if style not in {'top', 'iso', 'mesh'}:
                         raise ValueError('unsupported world style')
+                    dimension = value('dimension', 'overworld')
+                    if dimension not in SUPPORTED_DIMENSIONS:
+                        raise ValueError('unsupported world dimension')
                     cx, cz = value('cx'), value('cz')
                     center = (int(cx), int(cz)) if cx is not None and cz is not None else None
                     view_w = integer('w') if value('w') is not None else None
                     view_d = integer('d') if value('d') is not None else None
                     focus = value('focus')
-                    _raw, metadata = world_image(run_path, style, center=center, width=view_w,
+                    _raw, metadata = world_image(run_path, style, dimension=dimension, center=center, width=view_w,
                                                  depth=view_d, focus=focus if focus and re.fullmatch(r'[A-Za-z0-9_]{1,16}', focus) else None)
                     self.send_json({'metadata': metadata})
                     return

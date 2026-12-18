@@ -22,6 +22,49 @@ from ..usage import normalize_usage, estimate_cost
 
 METRIC_VERSION='paper-metrics-v1'
 TERMINALS={'succeeded','failed','timed_out','cancelled','interrupted','rejected','invalidated'}
+_JS_NETWORK_PATTERNS=(
+    ('fetch',re.compile(r'\bfetch\s*\(')),
+    ('websocket',re.compile(r'\bWebSocket\b')),
+    ('xmlhttprequest',re.compile(r'\bXMLHttpRequest\b')),
+    ('node_network_module',re.compile(r"""\b(?:require\s*\(\s*|from\s+)['"](?:node:)?(http|https|http2|net|tls|dgram|dns)['"]""")),
+    ('node_network_call',re.compile(r'\b(http|https|net|tls|dgram|dns)\.(?:request|get|connect|createConnection|createServer|lookup|resolve|createSocket)\s*\(')),
+    ('url',re.compile(r'https?://[^\s\'"`<>)\]}]+',re.I)),
+)
+
+
+def _scan_js_network(source_text):
+    categories=[]
+    sample=None
+    for name,pattern in _JS_NETWORK_PATTERNS:
+        match=pattern.search(source_text)
+        if match:
+            category=match.group(1).lower() if name in ('node_network_module','node_network_call') and match.lastindex else name
+            if category not in categories:
+                categories.append(category)
+            if sample is None:
+                sample=match.group(0)[:160]
+    return categories,sample
+
+
+def _summarize_cost_groups(groups):
+    fields=('input_tokens','output_tokens','cached_input_tokens','noncached_input_tokens',
+            'reasoning_tokens','visible_output_tokens','estimated_cost_usd','model_wait_s')
+    calls=sum(group['calls'] for group in groups)
+    known={field:sum(group['known_partial_sums'].get(field,0) for group in groups) for field in fields}
+    unknown={field:sum(group['unknown_calls_by_field'].get(field,0) for group in groups) for field in fields}
+    totals={field:(sum(group[field] for group in groups) if groups and all(group[field] is not None for group in groups) else None)
+            for field in fields}
+    cache_hit=(totals['cached_input_tokens']/totals['input_tokens']
+               if totals['cached_input_tokens'] is not None and totals['input_tokens'] else None)
+    known_cache_hit=(known['cached_input_tokens']/known['input_tokens'] if known['input_tokens'] else None)
+    return {
+        'calls':calls,
+        **totals,
+        'cache_hit_fraction':cache_hit,
+        'known_partial_cache_hit_fraction':known_cache_hit,
+        'known_partial_sums':known,
+        'unknown_calls_by_field':unknown,
+    }
 
 
 def stamp(value):
@@ -63,6 +106,8 @@ class Analysis:
           CREATE TABLE requests(agent TEXT,request TEXT,execution TEXT,PRIMARY KEY(agent,request));
           CREATE TABLE code(hash TEXT PRIMARY KEY,lines INTEGER,complete INTEGER);
           CREATE TABLE lines(program TEXT,line TEXT,PRIMARY KEY(program,line));
+          CREATE TABLE all_lines(program TEXT,line TEXT,PRIMARY KEY(program,line));
+          CREATE TABLE code_network_audit(hash TEXT PRIMARY KEY,matched INTEGER,categories TEXT,sample TEXT);
           CREATE TABLE usages(id TEXT PRIMARY KEY,agent TEXT,role TEXT,purpose TEXT,time REAL,seq INTEGER,usage TEXT,latency REAL,priority INTEGER,legacy INTEGER);
           CREATE TABLE facts(kind TEXT,agent TEXT,time REAL,seq INTEGER,detail TEXT,PRIMARY KEY(kind,agent,seq,detail));
           CREATE TABLE stages(agent TEXT,stage TEXT,time REAL,seq INTEGER,source TEXT,PRIMARY KEY(agent,stage));
@@ -73,6 +118,8 @@ class Analysis:
         self.finished_at=None
         self.success_time=None
         self.success_seq=evaluation.get('first_success_event_seq')
+        self.success_authority=evaluation.get('success_authority')
+        self.success_log=evaluation.get('success_log') if isinstance(evaluation.get('success_log'),dict) else None
         self.counts=Counter()
         self.memory=Counter()
         self.agents=set(config.get('agents',{}).get('ids',[]))
@@ -82,6 +129,8 @@ class Analysis:
         self.stage_limit=1000
         self.event_count=0
         self.rates=config.get('budgets',{}).get('prices_per_million',{})
+        thinking_cfg=((config.get('model') or {}).get('extra_body') or {}).get('thinking')
+        self.thinking_disabled=isinstance(thinking_cfg,dict) and thinking_cfg.get('type')=='disabled'
         database=self.run_dir/'events.sqlite3'
         if database.is_file():
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro',uri=True)) as connection:
@@ -109,12 +158,19 @@ class Analysis:
             raw=artifact_bytes(self.run_dir,digest)
             if len(raw)>2_000_000:
                 self.incomplete['oversized_code_artifact']+=1; return
-            lines=raw.decode('utf-8').splitlines()
+            source_text=raw.decode('utf-8')
+            lines=source_text.splitlines()
             meaningful=[line.strip() for line in lines if len(line.strip())>=12]
+            non_empty=[line.strip() for line in lines if line.strip()]
             complete=len(meaningful)<=4096
-            self.db.execute('UPDATE code SET lines=?,complete=? WHERE hash=?',(len(lines),int(complete),digest))
+            all_lines_complete=len(non_empty)<=65536
+            self.db.execute('UPDATE code SET lines=?,complete=? WHERE hash=?',(len(lines),int(complete and all_lines_complete),digest))
             self.db.executemany('INSERT OR IGNORE INTO lines VALUES (?,?)',((digest,hashlib.sha256(line.encode()).hexdigest()) for line in meaningful[:4096]))
+            self.db.executemany('INSERT OR IGNORE INTO all_lines VALUES (?,?)',((digest,hashlib.sha256(line.encode()).hexdigest()) for line in non_empty[:65536]))
+            categories,sample=_scan_js_network(source_text)
+            self.db.execute('INSERT OR REPLACE INTO code_network_audit VALUES (?,?,?,?)',(digest,int(bool(categories)),json.dumps(categories),sample))
             if not complete: self.incomplete['code_line_hashes_capped']+=1
+            if not all_lines_complete: self.incomplete['js_distinct_lines_capped']+=1
         except (OSError,ValueError,UnicodeError): self.incomplete['unavailable_code_artifact']+=1
 
     def event(self,event):
@@ -275,14 +331,31 @@ class Analysis:
         # For historical records without call IDs, keep settlement authority and
         # suppress that actor's response copies; expose the ambiguity explicitly.
         legacy_actors={row[0] for row in self.db.execute('SELECT DISTINCT agent FROM usages WHERE legacy=1 AND priority=3')}
+        no_reasoning_rates={key:value for key,value in self.rates.items() if key!='reasoning'} if isinstance(self.rates,dict) and 'reasoning' in self.rates else None
         for agent,role,purpose,encoded,latency,legacy,priority in self.db.execute(query,(cutoff,cutoff)):
             if legacy and priority==2 and agent in legacy_actors: continue
             if legacy and priority==1: continue
             key=(agent,role,purpose)
             if key not in groups: groups[key]={'actor_id':agent,'role':role,'purpose':purpose,'calls':0,'known':Counter(),'unknown':Counter(),'cost_components':Counter(),
-                'inclusion_conventions':Counter(),'usage_warnings':Counter(),'cost_methods':Counter()}
+                'inclusion_conventions':Counter(),'usage_warnings':Counter(),'cost_methods':Counter(),
+                '_alt_cost_sum':0.0,'_alt_cost_unknown':0,'_alt_components':Counter()}
             group=groups[key]; group['calls']+=1
             usage=normalize_usage(json.loads(encoded)); cost=estimate_cost(usage,self.rates)
+            alt_cost=None
+            if cost['cost_usd'] is None and no_reasoning_rates is not None and usage.get('reasoning_tokens') is None and usage.get('output_tokens') is not None:
+                alt_cost=estimate_cost(usage,no_reasoning_rates)
+                if self.thinking_disabled and alt_cost['cost_usd'] is not None:
+                    cost={**alt_cost,'method':'frozen_component_rates_thinking_disabled'}
+            if cost['cost_usd'] is not None:
+                group['_alt_cost_sum']+=cost['cost_usd']
+                for cname,cval in cost['components'].items():
+                    if cval is not None: group['_alt_components'][cname]+=cval
+            elif alt_cost is not None and alt_cost['cost_usd'] is not None:
+                group['_alt_cost_sum']+=alt_cost['cost_usd']
+                for cname,cval in alt_cost['components'].items():
+                    if cval is not None: group['_alt_components'][cname]+=cval
+            else:
+                group['_alt_cost_unknown']+=1
             values={name:usage.get(name) for name in ('input_tokens','output_tokens','cached_input_tokens','noncached_input_tokens','reasoning_tokens','visible_output_tokens')}
             values.update(estimated_cost_usd=cost['cost_usd'],model_wait_s=latency)
             for field in ('cached_input_included','reasoning_included_in_output'):
@@ -298,13 +371,125 @@ class Analysis:
         rendered=[]
         for group in groups.values():
             known=group.pop('known'); unknown=group.pop('unknown')
+            alt_sum=group.pop('_alt_cost_sum'); alt_unknown=group.pop('_alt_cost_unknown'); alt_components=group.pop('_alt_components')
+            # When reasoning_tokens is absent on EVERY call (disabled thinking / non-reasoning model),
+            # price output at the output rate rather than collapsing total cost to None.
+            if unknown['estimated_cost_usd'] and unknown['reasoning_tokens']==group['calls'] and unknown['output_tokens']==0 and alt_unknown==0 and group['calls']>0:
+                known['estimated_cost_usd']=alt_sum
+                unknown['estimated_cost_usd']=0
+                group['cost_components']=alt_components
+                group['cost_methods']['frozen_component_rates_no_reasoning_telemetry']+=group['calls']
             group.update({name:None if unknown[name] else known[name] for name in ('input_tokens','output_tokens','cached_input_tokens','noncached_input_tokens','reasoning_tokens','visible_output_tokens','estimated_cost_usd','model_wait_s')})
+            group['cache_hit_fraction']=(group['cached_input_tokens']/group['input_tokens'] if group['cached_input_tokens'] is not None and group['input_tokens'] else None)
+            group['known_partial_cache_hit_fraction']=(known['cached_input_tokens']/known['input_tokens'] if known['input_tokens'] else None)
             group['unknown_calls_by_field']=dict(unknown); group['known_partial_sums']=dict(known)
             group['cost_components']=dict(group['cost_components']); rendered.append(group)
-        return {'groups':sorted(rendered,key=lambda item:(item['role'],item['purpose'],item['actor_id'])),
+        ordered=sorted(rendered,key=lambda item:(item['role'],item['purpose'],item['actor_id']))
+        return {'groups':ordered,
+                'summary':_summarize_cost_groups(ordered),
+                'players_only':_summarize_cost_groups([item for item in ordered if item['role']=='player']),
                 'legacy_unlinked_usage':bool(legacy_actors),'usage_version':'usage-v2',
                 'rates_per_million':self.rates,'currency':'USD','window_policy':'calls are assigned by first recorded admission/response time, including planning before the first program',
-                'cost_policy':'component subsets are split, never added to their parent totals; unknown quantities remain null'}
+                'cost_policy':'component subsets are split, never added to their parent totals; unknown quantities remain null; disabled thinking without reasoning_tokens never collapses input/output/cost totals'}
+
+    def _network_audit(self,cutoff):
+        eligible='SELECT hash FROM executions WHERE hash IS NOT NULL AND (? IS NULL OR created<=?)'
+        params=(cutoff,cutoff)
+        programs_scanned=self.db.execute(
+            'SELECT COUNT(*) FROM ('+eligible+') e JOIN code_network_audit a ON a.hash=e.hash',params).fetchone()[0]
+        distinct_scanned=self.db.execute(
+            'SELECT COUNT(DISTINCT e.hash) FROM ('+eligible+') e JOIN code_network_audit a ON a.hash=e.hash',params).fetchone()[0]
+        programs_matched=self.db.execute(
+            'SELECT COUNT(*) FROM ('+eligible+') e JOIN code_network_audit a ON a.hash=e.hash WHERE a.matched=1',params).fetchone()[0]
+        distinct_matched=self.db.execute(
+            'SELECT COUNT(DISTINCT e.hash) FROM ('+eligible+') e JOIN code_network_audit a ON a.hash=e.hash WHERE a.matched=1',params).fetchone()[0]
+        unreadable=self.db.execute(
+            'SELECT COUNT(*) FROM ('+eligible+') e LEFT JOIN code_network_audit a ON a.hash=e.hash WHERE a.hash IS NULL',params).fetchone()[0]
+        categories=Counter()
+        examples=[]
+        for digest,raw_cats,sample in self.db.execute(
+            'SELECT DISTINCT a.hash,a.categories,a.sample FROM ('+eligible+') e JOIN code_network_audit a ON a.hash=e.hash WHERE a.matched=1 ORDER BY a.hash',params):
+            cats=json.loads(raw_cats) if raw_cats else []
+            for cat in cats:
+                categories[cat]+=1
+            if len(examples)<20:
+                examples.append({'source_hash':digest,'categories':cats,'sample':sample})
+        clean=(programs_matched==0) if unreadable==0 else None
+        return {
+            'programs_scanned':programs_scanned,
+            'distinct_sources_scanned':distinct_scanned,
+            'programs_with_network_or_web_ref':programs_matched,
+            'distinct_sources_matched':distinct_matched,
+            'unreadable_programs':unreadable,
+            'category_counts':dict(categories),
+            'examples':examples,
+            'clean':clean,
+            'method':'static lexical scan of submitted JavaScript program artifacts for fetch/http/https/net/tls/dgram/dns/WebSocket and URLs',
+        }
+
+    def _team_program_metrics(self,cutoff,end,players):
+        if end is not None:
+            row=self.db.execute(
+                'SELECT COUNT(*),COALESCE(SUM(MAX(0,end-start)),0) FROM executions '
+                'WHERE start IS NOT NULL AND end IS NOT NULL AND end<=? AND (? IS NULL OR created<=?)',
+                (end,cutoff,cutoff)).fetchone()
+            known_count,dur_sum=row[0],row[1]
+        else:
+            known_count,dur_sum=0,0
+        median_s=p95=p99=None
+        if known_count and end is not None:
+            q='SELECT MAX(0,end-start) AS duration FROM executions WHERE start IS NOT NULL AND end IS NOT NULL AND end<=? AND (? IS NULL OR created<=?) ORDER BY duration LIMIT ? OFFSET ?'
+            if known_count%2==1:
+                r=self.db.execute(q,(end,cutoff,cutoff,1,known_count//2)).fetchone()
+                median_s=r[0] if r else None
+            else:
+                rows=self.db.execute(q,(end,cutoff,cutoff,2,known_count//2-1)).fetchall()
+                median_s=(rows[0][0]+rows[1][0])/2.0 if len(rows)==2 else (rows[0][0] if rows else None)
+            r95=self.db.execute(q,(end,cutoff,cutoff,1,min(known_count-1,int(known_count*.95)))).fetchone()
+            r99=self.db.execute(q,(end,cutoff,cutoff,1,min(known_count-1,int(known_count*.99)))).fetchone()
+            p95=r95[0] if r95 else None
+            p99=r99[0] if r99 else None
+        total_programs=sum(sum(player['execution_status_counts'].values()) for player in players)
+        completed_count=sum(sum(count for st,count in player['execution_status_counts'].items() if st in TERMINALS) for player in players)
+        error_count=sum(player['error_count'] for player in players)
+        timeout_count=sum(player['timeout_count'] for player in players)
+        active_fractions=[player['active_fraction'] for player in players if player['active_fraction'] is not None]
+        return {
+            'known_count':known_count,
+            'sum':dur_sum,
+            'mean':dur_sum/known_count if known_count else None,
+            'median_s':median_s,
+            'p50':median_s,
+            'p95':p95,
+            'p99':p99,
+            'total_programs':total_programs,
+            'completed_count':completed_count,
+            'error_count':error_count,
+            'timeout_count':timeout_count,
+            'error_rate':error_count/completed_count if completed_count else None,
+            'timeout_rate':timeout_count/completed_count if completed_count else None,
+            'mean_active_fraction':sum(active_fractions)/len(active_fractions) if active_fractions else None,
+            'policy':'team-wide exact ordered completed durations across all players in SQLite',
+        }
+
+    def _code_metrics(self,cutoff):
+        params=(cutoff,cutoff)
+        distinct_js_lines=self.db.execute(
+            'SELECT COUNT(DISTINCT all_lines.line) FROM all_lines '
+            'JOIN (SELECT DISTINCT hash FROM executions WHERE hash IS NOT NULL AND (? IS NULL OR created<=?)) e '
+            'ON e.hash=all_lines.program',params).fetchone()[0]
+        total_js_lines=self.db.execute(
+            'SELECT COALESCE(SUM(code.lines),0) FROM executions '
+            'JOIN code ON code.hash=executions.hash '
+            'WHERE executions.hash IS NOT NULL AND code.lines IS NOT NULL AND (? IS NULL OR executions.created<=?)',params).fetchone()[0]
+        distinct_sources=self.db.execute(
+            'SELECT COUNT(DISTINCT hash) FROM executions WHERE hash IS NOT NULL AND (? IS NULL OR created<=?)',params).fetchone()[0]
+        return {
+            'distinct_js_lines':distinct_js_lines,
+            'total_js_lines':total_js_lines,
+            'distinct_program_sources':distinct_sources,
+            'policy':'SHA256 of whitespace-trimmed non-empty UTF-8 lines across executed JS program artifacts',
+        }
 
     def _window(self,cutoff):
         end=cutoff if cutoff is not None else (self.finished_at if self.finished_at is not None else self.last_time)
@@ -387,14 +572,20 @@ class Analysis:
                 item=json.loads(encoded)
                 samples[kind].append({name:item.get(name) for name in ('actor_id','source_time','received_at','world_epoch','source','evidence_ref','cause','classification','title') if name in item})
         stage_count=self.db.execute('SELECT COUNT(*) FROM stages WHERE (? IS NULL OR time<=?) AND (? IS NULL OR time>=?)',(cutoff,cutoff,self.first_start,self.first_start)).fetchone()[0]
+        costs=self._usage(cutoff)
+        team_programs=self._team_program_metrics(cutoff,end,players)
+        code_metrics=self._code_metrics(cutoff)
+        network_audit=self._network_audit(cutoff)
         return {'origin':'first_authoritative_program_start','origin_time':self.first_start,'end_time':end,
-                'duration_s':duration,'players':players,'authoritative_server_counts':dict(facts) if self.log_evidence else None,
+                'duration_s':duration,'players':players,'team_program_duration_s':team_programs,
+                'code_metrics':code_metrics,'network_web_audit':network_audit,
+                'authoritative_server_counts':dict(facts) if self.log_evidence else None,
                 'fact_evidence_samples':samples,'fact_evidence_omitted':{kind:max(0,facts[kind]-len(samples[kind])) for kind in samples},
                 'stage_observation_count':stage_count,'stage_timing_unknown_count':self.db.execute('SELECT COUNT(*) FROM stages WHERE time IS NULL').fetchone()[0],
                 'server_evidence_complete':log_complete,
                 'incomplete_scope':'collection-wide uncertainty is conservatively retained in both windows',
                 'reuse':self._reuse(cutoff),
-                'costs':self._usage(cutoff),'incomplete':dict(self.incomplete),'complete':not bool(self.incomplete)}
+                'costs':costs,'incomplete':dict(self.incomplete),'complete':not bool(self.incomplete)}
 
     def _reuse(self,cutoff):
         eligible='SELECT agent,hash FROM executions WHERE hash IS NOT NULL AND (? IS NULL OR created<=?)'
@@ -418,10 +609,29 @@ class Analysis:
         for actor,stage,moment,seq,source in self.db.execute('SELECT * FROM stages'+stage_filter+' ORDER BY time LIMIT ?',(self.first_start,self.first_start,self.stage_limit)):
             stages.append({'actor_id':actor,'stage':stage,'source_time':moment,'event_seq':seq,'evidence_ref':json.loads(source)})
         stage_count=self.db.execute('SELECT COUNT(*) FROM stages'+stage_filter,(self.first_start,self.first_start)).fetchone()[0]
+        full_window=self._window(None)
+        pre_window=self._window(self.success_time) if self.success_time is not None else None
+        if self.success_seq:
+            precision=('authoritative server log [Free the End] advancement line'
+                       if self.success_authority=='server_log_free_the_end'
+                       else 'verified snapshot observation upper bound')
+            first_success={'event_seq':self.success_seq,'observed_at':self.success_time,'precision':precision}
+            if self.success_authority:
+                first_success['authority']=self.success_authority
+            if self.success_log and self.success_log.get('source_time'):
+                first_success['source_time']=self.success_log['source_time']
+        else:
+            first_success=None
+        cost_buckets={
+            'players_up_to_first_win':pre_window['costs']['players_only'] if pre_window is not None else None,
+            'whole_session':full_window['costs']['summary'],
+            'policy':'Paper §6 cost/token buckets: four players up to first verified win vs whole session (including Observer and post-win activity)',
+        }
         return {'version':METRIC_VERSION,'source_time_policy':'server HH:MM:SS date is anchored to file mtime; midnight rollover tracked, uncertainty retained',
-            'full_session':self._window(None),
-            'pre_first_success':self._window(self.success_time) if self.success_time is not None else None,
-            'first_success':{'event_seq':self.success_seq,'observed_at':self.success_time,'precision':'verified snapshot observation upper bound'} if self.success_seq else None,
+            'full_session':full_window,
+            'pre_first_success':pre_window,
+            'first_success':first_success,
+            'cost_buckets':cost_buckets,
             'chat_classification':{'version':CHAT_VERSION,'multi_label':True,'causal_claim':False,
                 'labels':['warning','rescue','shared_storage','lesson','coordinates'],'method':'deterministic lexical rules, not semantic interpretation'},
             'memory_policy':'counts actual memory/history tool results; cannot infer that read content was used or useful',

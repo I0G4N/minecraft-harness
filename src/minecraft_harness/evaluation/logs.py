@@ -10,13 +10,24 @@ CHAT_VERSION = 'chat-rules-v1'
 LINE = re.compile(r'^\[(?:(?P<date>\d{4}-\d{2}-\d{2})[ T])?(?P<clock>\d{2}:\d{2}:\d{2})\] \[Server thread/(?:INFO|WARN|ERROR)\]: (?P<message>.*)$')
 CHAT = re.compile(r'^(?:\[Not Secure\] )?<(?P<actor>\w{1,16})> (?P<text>.*)$')
 ADVANCEMENT = re.compile(r'^(?P<actor>\w{1,16}) has (?P<verb>made the advancement|reached the goal|completed the challenge) \[(?P<title>.+)\]$')
-DEATH = re.compile(r"^(?P<actor>\w{1,16}) (?P<detail>died|was (?:slain|shot|blown up|killed|squashed|squished|impaled|poked|struck|pricked|stung|pummeled|fireballed|obliterated|skewered|roasted|doomed to fall)|hit the ground|fell|drowned|went up in flames|burned to death|tried to swim in lava|starved to death|froze to death|suffocated|experienced kinetic energy|discovered the floor|walked into (?:fire|a cactus)|withered away|left the confines of this world|didn't want to live in the same world)(?=\s|$).*?$",re.I)
+DEATH = re.compile(
+    r"^(?P<actor>\w{1,16}) (?P<detail>"
+    r"died"
+    r"|was (?:slain|shot|blown up|killed(?: by)?|squashed|squished|impaled|poked|struck|pricked|stung|pummeled|fireballed|obliterated|skewered|roasted|doomed to fall|burnt to a crisp|frozen to death)"
+    r"|hit the ground|fell|drowned|went up in flames|went off with a bang|burned to death"
+    r"|tried to swim in lava|starved to death|froze to death|suffocated"
+    r"|experienced kinetic energy|discovered the floor"
+    r"|walked into (?:fire|a cactus|(?:the )?danger zone due to)"
+    r"|withered away|left the confines of this world|didn't want to live in the same world"
+    r")(?=\s|$).*?$",
+    re.I,
+)
 LABELS = {
-    'warning': re.compile(r'\b(?:danger|careful|creeper|lava|watch out|warning)\b|危险|小心|警告',re.I),
-    'rescue': re.compile(r'\b(?:help|rescue|save me|stuck|trapped)\b|救|卡住',re.I),
-    'shared_storage': re.compile(r'\b(?:chest|barrel|storage)\b|箱子|仓库|储物',re.I),
-    'lesson': re.compile(r'\b(?:learned|lesson|remember|next time|avoid|learn from)\b|教训|经验|记住|下次',re.I),
-    'coordinates': re.compile(r'\b[xyz]\s*[=:]\s*-?\d+|[(-]?\d+\s*[,/]\s*-?\d+\s*[,/]\s*-?\d+|坐标',re.I),
+    'warning': re.compile(r"\b(?:danger|careful|creeper|lava|watch out|watch for|warning|heads up|urgent|critical|beware|do not|don't)\b|危险|小心|警告",re.I),
+    'rescue': re.compile(r'\b(?:help|rescue|save (?:me|my|him|her|them)|stuck|trapped|recover|retrieve|despawn\w*|pick up|grab my)\b|救|卡住',re.I),
+    'shared_storage': re.compile(r'\b(?:chest|barrel|storage|drop ?box|bank|deposit|withdraw)\b|箱子|仓库|储物',re.I),
+    'lesson': re.compile(r'\b(?:learned|lesson|remember|next time|avoid|learn from|tips?|rules?|root cause|work ?around|quirk)\b|教训|经验|记住|下次',re.I),
+    'coordinates': re.compile(r'\b[xyz]\s*[=:]\s*-?\d+|\(\s*-?\d{1,6}\s*,\s*-?\d{1,6}(?:\s*,\s*-?\d{1,6})?\s*\)|[(-]?\d+\s*[,/]\s*-?\d+\s*[,/]\s*-?\d+|坐标',re.I),
 }
 
 
@@ -31,13 +42,16 @@ def death_cause(message):
         ('falling_object',('falling anvil','falling block','falling stalactite')),
         ('cramming',('squished too much',)),('cactus',('cactus','pricked to death')),
         ('sweet_berry_bush',('sweet berry bush',)),('sonic_boom',('sonically-charged shriek',)),
-        ('dragon_breath',('dragon breath',)),
-        ('hot_floor',('discovered the floor was lava',)),('kinetic_energy',('experienced kinetic energy',)),
-        ('lava',('lava',)),('fall',('fell','hit the ground','kinetic energy')),
-        ('drowning',('drowned',)),('fire',('flames','burned','fire')),
-        ('starvation',('starved',)),('freezing',('froze',)),('suffocation',('suffocated',)),
-        ('explosion',('blown up','intentional game design')),('lightning',('lightning',)),('magic',('magic','withered')),
-        ('combat',('slain','shot','killed','impaled','poked','squashed','pummeled','stung','sonically'))):
+        ('dragon',("dragon's breath",'dragon breath','ender dragon')),
+        ('hot_floor',('discovered the floor was lava','danger zone due to')),('kinetic_energy',('experienced kinetic energy',)),
+        ('lava',('lava',)),('fall',('fell','hit the ground','doomed to fall','kinetic energy')),
+        ('drowning',('drowned',)),
+        ('combat',('fireballed by','fireballed')),
+        ('explosion',('blown up','intentional game design','went off with a bang')),
+        ('fire',('flames','burned','burnt to a crisp','fire')),
+        ('starvation',('starved',)),('freezing',('froze','frozen to death')),('suffocation',('suffocated',)),
+        ('lightning',('lightning',)),('magic',('magic','withered')),
+        ('combat',('slain','shot','killed','impaled','poked','squashed','pummeled','stung','sonically','skewered'))):
         if any(word in lowered for word in words): return cause
     return 'other_or_unknown'
 

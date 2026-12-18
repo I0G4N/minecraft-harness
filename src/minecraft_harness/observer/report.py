@@ -195,14 +195,21 @@ class _Usage:
         return self.sums[key] if self.count and self.complete[key] else None
 
 
-def _in_game_days(run_dir):
-    """Latest server save's level.dat clock, expressed as a Minecraft day count."""
+def _in_game_days(run_dir, *, cutoff_seq=None):
+    """Server save's level.dat clock (overall or at/before cutoff_seq), as Minecraft day count."""
     latest = None
     for row in iter_registered_evidence(run_dir):
-        if row["kind"] == "server_world_snapshot":
-            latest = row
+        if row["kind"] != "server_world_snapshot":
+            continue
+        if cutoff_seq is not None:
+            seq = row.get("event_seq")
+            if seq is None or seq > cutoff_seq:
+                continue
+        latest = row
     if not latest:
-        return {"value": None, "method": "no registered world snapshot; level.dat not collected"}
+        detail = ("no registered world snapshot at or before first win; level.dat not collected"
+                  if cutoff_seq is not None else "no registered world snapshot; level.dat not collected")
+        return {"value": None, "method": detail}
     try:
         document = json.loads(artifact_bytes(run_dir, latest["artifact_sha256"]))
     except (OSError, ValueError, UnicodeError):
@@ -220,7 +227,8 @@ def _in_game_days(run_dir):
         value = ticks // 24000 + 1
     else:
         return {"value": None, "method": "level.dat has no usable Time/Day"}
-    return {"value": value, "method": "world/level.dat Time (or Day) at latest server save",
+    scope = "latest server save at or before first win" if cutoff_seq is not None else "latest server save"
+    return {"value": value, "method": f"world/level.dat Time (or Day) at {scope}",
             "source": "server save", "ticks": ticks, "snapshot_event_seq": latest.get("event_seq")}
 
 
@@ -249,9 +257,38 @@ def _server_log_success(run_dir, *, windows=None, players=None, rows=None):
     }
 
 
+_VANILLA_COMMAND_PATTERNS = (
+    ("spigot_command", re.compile(r"\b(?:issued server command|ran command)\b", re.I)),
+    ("op_broadcast", re.compile(
+        r"^\[(?:Server|Rcon|\w{1,16}):\s+(?:"
+        r"Gave\s+\d+|Teleported\s+|Killed\s+|Applied effect\s+|Removed (?:effect|every effect)\s+"
+        r"|Gamerule\s+\w+\s+is now set to:|Set (?:own|\w+'s) game mode to\s+|Made\s+\w+\s+a server operator"
+        r"|Made\s+\w+\s+no longer a server operator|Summoned new\s+|Changed the block at\s+"
+        r"|Successfully filled\s+\d+\s+blocks|Set the time to\s+|Set the weather to\s+"
+        r"|The difficulty has been set to\s+|Granted the advancement\s+|Cleared\s+"
+        r")",
+        re.I,
+    )),
+    ("give", re.compile(r"\bGave\s+\d+\s+\[.+\]\s+to\s+\w+", re.I)),
+    ("teleport", re.compile(r"\bTeleported\s+\S+\s+to\s+(?:-?\d|\w+)", re.I)),
+    ("kill_command", re.compile(r"^(?:\[[^]]+:\s*)?Killed\s+(?:\d+\s+entities|\w{1,16})(?:\])?$", re.I)),
+    ("effect", re.compile(r"\b(?:Applied effect\s+.+\s+to\s+\w+|Removed (?:effect|every effect)\s+.+\s+from\s+\w+)", re.I)),
+    ("gamerule", re.compile(r"\bGamerule\s+\w+\s+is now set to:", re.I)),
+    ("gamemode", re.compile(r"\bSet (?:own|\w+'s) game mode to\s+(?:Creative|Spectator|Adventure|Survival)\b", re.I)),
+    ("operator", re.compile(r"\bMade\s+\w+\s+(?:a server operator|no longer a server operator)\b", re.I)),
+    ("summon", re.compile(r"\bSummoned new\s+\w+", re.I)),
+    ("world_edit_command", re.compile(r"\b(?:Changed the block at\s+-?\d+|Successfully filled\s+\d+\s+blocks)\b", re.I)),
+    ("advancement_command", re.compile(r"\bGranted (?:the advancement|\d+ advancements?)\b", re.I)),
+    ("xp_command", re.compile(r"\bGave\s+\d+\s+experience\s+(?:points|levels)\s+to\s+\w+", re.I)),
+)
+
+
 def _server_command_audit(run_dir):
-    """Count server-command lines in authoritative logs for the paper's no-console-control claim."""
+    """Audit authoritative server logs for Vanilla 1.20.4 & Spigot command signatures."""
     count, examples = 0, []
+    categories = Counter()
+    server_flavor = "unknown_vanilla_assumed"
+    server_version = None
     for row in iter_registered_evidence(run_dir):
         if row["kind"] != "server_log_segment":
             continue
@@ -260,14 +297,46 @@ def _server_command_audit(run_dir):
         except (OSError, ValueError, UnicodeError):
             continue
         for event in document.get("events", []) if isinstance(document, dict) else []:
-            message = event.get("raw_message") if isinstance(event, dict) else None
-            if isinstance(message, str) and ("issued server command" in message.lower() or "ran command" in message.lower()):
+            if not isinstance(event, dict):
+                continue
+            message = event.get("raw_message")
+            if not isinstance(message, str):
+                continue
+            lowered = message.lower()
+            if "starting minecraft server version" in lowered:
+                match = re.search(r"starting minecraft server version\s+([^\s]+)", message, re.I)
+                if match:
+                    server_version = match.group(1)
+                if server_flavor == "unknown_vanilla_assumed":
+                    server_flavor = "vanilla"
+            if any(marker in lowered for marker in ("craftbukkit", "spigot", "paper version")):
+                server_flavor = "spigot_or_paper"
+            # Never flag player chat, deaths, or genuine advancements as server commands.
+            if event.get("kind") in {"chat", "death", "advancement"}:
+                continue
+            matched = [name for name, pattern in _VANILLA_COMMAND_PATTERNS if pattern.search(message)]
+            if matched:
                 count += 1
+                for name in matched:
+                    categories[name] += 1
                 if len(examples) < 20:
                     examples.append({"source_time": event.get("source_time"), "raw_message": message[:500],
-                                     "evidence_id": row.get("evidence_id")})
-    return {"command_lines": count, "examples": examples,
-            "method": "registered server log lines containing issued/ran command; absence is evidence, not proof"}
+                                     "categories": matched, "evidence_id": row.get("evidence_id")})
+    spigot_semantics = server_flavor == "spigot_or_paper"
+    return {
+        "command_lines": count,
+        "examples": examples,
+        "categories": dict(categories),
+        "server_flavor": server_flavor,
+        "server_version": server_version,
+        "spigot_log_semantics_assumed": spigot_semantics,
+        "method": (
+            "registered non-chat server log lines scanned for Vanilla 1.20.4 command-feedback / op-broadcast "
+            "signatures (give, tp, kill, effect, gamerule, gamemode, op, summon, setblock/fill, xp, advancement grant) "
+            "plus Spigot issued/ran command lines; Vanilla does not emit Spigot 'issued server command' lines, so "
+            "absence is supporting evidence alongside op-permission-level=0 and empty ops.json, not standalone proof"
+        ),
+    }
 
 
 def _build_report(
@@ -365,7 +434,13 @@ def _build_report(
                 failures.append({"event_seq": event["event_seq"], "kind": kind, "payload": detail})
         if stamp is None:
             continue
-        if kind == "server_started":
+        if kind in {"run_started", "experiment_started"}:
+            # On normal runs the Minecraft server container is already running
+            # when run_started is logged, so initialize last_start to track the
+            # first world_stopped downtime window accurately.
+            if last_start is None and last_stop is None:
+                last_start = stamp
+        elif kind == "server_started":
             if last_stop is not None:
                 stopped_sum += max(0, stamp - last_stop)
                 stopped_count += 1
@@ -373,10 +448,13 @@ def _build_report(
             if last_start is None:
                 last_start = stamp
             last_stop = None
-        elif kind in {"server_stopped", "world_stopped"} and last_start is not None:
-            active_sum += max(0, stamp - last_start)
-            active_count += 1
-            last_start, last_stop = None, stamp
+        elif kind in {"server_stopped", "world_stopped"}:
+            if last_start is not None:
+                active_sum += max(0, stamp - last_start)
+                active_count += 1
+                last_start = None
+            if last_stop is None:
+                last_stop = stamp
     model = usage if usage.count else fallback
     latency = responses if responses.count else model
     latency_sum = latency.value("latency_s") if latency.count == model.count else None
@@ -409,6 +487,9 @@ def _build_report(
         "chat_message_count": _server_chat_count(run_dir),
         "chat_delivery_count": sum(kinds[kind] for kind in ("game_chat", "chat", "server_chat", "chat_received", "bot_chat")),
         "recovery_count": sum(kinds[kind] for kind in ("world_restored", "world_recovered", "runtime_reset")),
+        "server_restart_count": sum(kinds[kind] for kind in ("world_restored", "world_recovered")),
+        "runtime_reset_count": kinds["runtime_reset"],
+        "runtime_soft_reset_count": kinds["runtime_soft_reset"],
         "model_call_count": model.count, "input_tokens": input_sum,
         "output_tokens": output_sum, "estimated_cost_usd": estimated_cost,
         "agent_model_wait_sum_s": latency_sum,
@@ -416,24 +497,73 @@ def _build_report(
         "server_stopped_time_s": stopped_sum if stopped_count else None,
     }
     paper_metrics = analysis.finish()
+    full_window = paper_metrics["full_session"]
+    before = paper_metrics.get("pre_first_success")
+    cost_buckets = paper_metrics.get("cost_buckets") or {}
+    whole_cost_summary = cost_buckets.get("whole_session") or full_window["costs"].get("summary") or {}
+    pre_win_player_cost = cost_buckets.get("players_up_to_first_win")
     metrics['ledger_wall_time_s'] = metrics['wall_time_s']
-    metrics['wall_time_s'] = paper_metrics['full_session']['duration_s']
-    before = paper_metrics.get('pre_first_success')
+    metrics['wall_time_s'] = full_window['duration_s']
     metrics['first_success_elapsed_s'] = before['duration_s'] if before else None
-    server_counts = paper_metrics["full_session"]["authoritative_server_counts"]
-    metrics["death_count"] = server_counts.get("death", 0) if server_counts is not None and paper_metrics["full_session"]["server_evidence_complete"] else None
+    server_counts = full_window["authoritative_server_counts"]
+    metrics["death_count"] = server_counts.get("death", 0) if server_counts is not None and full_window["server_evidence_complete"] else None
     metrics['chat_message_count'] = server_counts.get('chat',0) if server_counts is not None else None
-    metrics['server_fact_counts_complete'] = paper_metrics['full_session']['server_evidence_complete']
+    metrics['server_fact_counts_complete'] = full_window['server_evidence_complete']
     metrics['death_count_observed'] = server_counts.get('death',0) if server_counts is not None else None
-    cost_groups = paper_metrics["full_session"]["costs"]["groups"]
+    metrics['distinct_js_lines'] = full_window['code_metrics']['distinct_js_lines']
+    metrics['team_median_program_duration_s'] = full_window['team_program_duration_s']['median_s']
+    metrics['pre_win_distinct_js_lines'] = before['code_metrics']['distinct_js_lines'] if before else None
+    metrics['pre_win_team_median_program_duration_s'] = before['team_program_duration_s']['median_s'] if before else None
+    metrics['pre_win_program_error_rate'] = before['team_program_duration_s']['error_rate'] if before else None
+    metrics['cache_hit_fraction'] = whole_cost_summary.get('cache_hit_fraction')
+    metrics['pre_win_cache_hit_fraction'] = pre_win_player_cost.get('cache_hit_fraction') if isinstance(pre_win_player_cost, dict) else None
+    metrics['players_up_to_first_win_cost_usd'] = pre_win_player_cost.get('estimated_cost_usd') if isinstance(pre_win_player_cost, dict) else None
+    metrics['whole_session_cost_usd'] = whole_cost_summary.get('estimated_cost_usd')
+    metrics['js_programs_with_network_or_web_ref'] = full_window['network_web_audit']['programs_with_network_or_web_ref']
+    cost_groups = full_window["costs"]["groups"]
     if cost_groups:
         for field in ("input_tokens", "output_tokens", "cached_input_tokens", "noncached_input_tokens", "reasoning_tokens", "visible_output_tokens", "estimated_cost_usd"):
             values = [group[field] for group in cost_groups]
             metrics[field] = sum(values) if all(value is not None for value in values) else None
+        metrics["known_partial_sums"] = whole_cost_summary.get("known_partial_sums")
         metrics["model_call_count"] = sum(group["calls"] for group in cost_groups)
-        if not paper_metrics['full_session']['costs']['legacy_unlinked_usage']:
+        if not full_window['costs']['legacy_unlinked_usage']:
             waits=[group['model_wait_s'] for group in cost_groups]
             metrics['agent_model_wait_sum_s']=sum(waits) if all(value is not None for value in waits) else None
+    first_success_seq = (paper_metrics.get("first_success") or {}).get("event_seq") or evaluation_result.get("first_success_event_seq")
+    in_game_days_whole = _in_game_days(run_dir)
+    in_game_days_pre_win = (
+        _in_game_days(run_dir, cutoff_seq=first_success_seq)
+        if first_success_seq is not None
+        else {"value": None, "method": "no verified first win; pre-win in-game days unavailable"}
+    )
+    metrics["pre_win_in_game_days"] = in_game_days_pre_win.get("value")
+    paper_hero_metrics = {
+        "pre_win": {
+            "available": before is not None,
+            "duration_s": before["duration_s"] if before else None,
+            "programs": before["team_program_duration_s"]["total_programs"] if before else None,
+            "distinct_js_lines": before["code_metrics"]["distinct_js_lines"] if before else None,
+            "team_median_program_duration_s": before["team_program_duration_s"]["median_s"] if before else None,
+            "program_error_rate": before["team_program_duration_s"]["error_rate"] if before else None,
+            "mean_active_fraction": before["team_program_duration_s"]["mean_active_fraction"] if before else None,
+            "in_game_days": in_game_days_pre_win,
+            "network_web_audit": before["network_web_audit"] if before else None,
+            "players_cost_and_tokens": pre_win_player_cost,
+        },
+        "whole_session": {
+            "duration_s": full_window["duration_s"],
+            "programs": full_window["team_program_duration_s"]["total_programs"],
+            "distinct_js_lines": full_window["code_metrics"]["distinct_js_lines"],
+            "team_median_program_duration_s": full_window["team_program_duration_s"]["median_s"],
+            "program_error_rate": full_window["team_program_duration_s"]["error_rate"],
+            "mean_active_fraction": full_window["team_program_duration_s"]["mean_active_fraction"],
+            "in_game_days": in_game_days_whole,
+            "network_web_audit": full_window["network_web_audit"],
+            "cost_and_tokens": whole_cost_summary,
+        },
+        "cost_buckets": cost_buckets,
+    }
     report_players = None
     if isinstance(task, dict) and isinstance(task.get("player_ids"), list) and task["player_ids"]:
         report_players = {str(p).lower() for p in task["player_ids"] if isinstance(p, str)}
@@ -460,20 +590,28 @@ def _build_report(
             and (ev.get("payload") or {}).get("evidence_id") == row.get("evidence_id")
             and (ev.get("payload") or {}).get("artifact_sha256") == row.get("artifact_sha256")
         ]
+    log_verified_win = evaluation_result.get("success_authority") == "server_log_free_the_end"
+    first_success_limitation = (
+        "First success time for kill_dragon is anchored to the authoritative server log [Free the End] advancement line; snapshot-based task criteria remain observation upper bounds."
+        if log_verified_win
+        else "First success time is the first verified server snapshot (an upper bound on achievement time), except kill_dragon which requires the authoritative server log [Free the End] advancement line."
+    )
     return {
         "schema_version": 1, "observer": "read_only_rules_v1", "run_id": manifest.get("run_id", run_dir.name),
         "task": task, "run_status": run_status,
         "evaluation": evaluation_result, "metrics": metrics, "failures": failures,
         "paper_metrics": paper_metrics,
+        "paper_hero_metrics": paper_hero_metrics,
         "failure_count": failure_count, "failures_omitted": max(0, failure_count - len(failures)),
         "event_count": event_count, "events_by_kind": dict(sorted(kinds.items())),
         "observer_review": {"report_count": observer_report_count, "infra_issue_count": observer_issue_count,
                             "latest_reports": observer_reports},
-        "in_game_days": _in_game_days(run_dir),
+        "in_game_days": in_game_days_whole,
+        "pre_win_in_game_days": in_game_days_pre_win,
         "success_log": _server_log_success(run_dir, windows=report_windows, players=report_players, rows=report_log_rows),
         "server_command_audit": _server_command_audit(run_dir),
         "limitations": ["Unknown usage, costs and lifecycle durations are null, never inferred as zero.",
-                        "First success time is the first verified server snapshot, an upper bound on achievement time.",
+                        first_success_limitation,
                         "Model wait is summed over agents and may overlap game time.",
                         "Chat messages are counted from registered server logs; bot deliveries can contain one copy per recipient.",
                         "Log normalization recognizes English Vanilla Java grammar; unfamiliar messages remain in raw artifacts without inferred deaths or advancements.",
@@ -514,14 +652,23 @@ def _markdown(report: dict) -> str:
         return ('unknown' if value is None else json.dumps(value,ensure_ascii=False,sort_keys=True)).replace('|','\\|').replace('\n',' ')
     if paper:
         lines.extend(['','## Paper measurement windows','',
-            'Time starts at the first authoritative program start. First success is the first verified snapshot observation; it is an upper bound on achievement time.',
+            'Time starts at the first authoritative program start. First success uses the authoritative server log [Free the End] advancement line for kill_dragon, or the first verified snapshot observation (an upper bound) for snapshot-based tasks.',
             'Server facts use registered raw log bytes. Missing log intervals and truncated output remain explicit; client copies are excluded.',''])
         for key,label in (('full_session','Entire session'),('pre_first_success','Before first verified success')):
             window=paper.get(key)
             lines.extend([f'### {label}',''])
             if window is None:
                 lines.extend(['Unknown: no verified first-success observation.','']);continue
-            lines.extend([f"Duration: {cell(window['duration_s'])} s. Server byte coverage complete: {cell(window['server_evidence_complete'])}.",'',
+            team_dur=window.get('team_program_duration_s') or {}
+            code_metrics=window.get('code_metrics') or {}
+            net_audit=window.get('network_web_audit') or {}
+            lines.extend([
+                f"Duration: {cell(window['duration_s'])} s. Server byte coverage complete: {cell(window['server_evidence_complete'])}. "
+                f"Distinct JS lines: {cell(code_metrics.get('distinct_js_lines'))}. "
+                f"Team median program duration: {cell(team_dur.get('median_s'))} s. "
+                f"Program error rate: {cell(team_dur.get('error_rate'))}. "
+                f"JS network/web refs: {cell(net_audit.get('programs_with_network_or_web_ref'))}.",
+                '',
                 '| Player | Program outcomes | Mean / p50 / p95 duration (s) | Program activity fraction | Programs + jobs activity | Death causes | Memory tools |',
                 '| --- | --- | --- | --- | --- | --- | --- |'])
             for player in window['players']:
@@ -549,11 +696,14 @@ def _markdown(report: dict) -> str:
     for item in (observer_review.get("latest_reports") or [])[-10:]:
         lines.append(f"- Event {item.get('event_seq')}: {(item.get('progress_summary') or '').strip()[:500] or '(no progress summary)'}")
     days = report.get("in_game_days", {})
+    pre_days = report.get("pre_win_in_game_days", {})
     success_log = report.get("success_log", {})
+    cmd_audit = report.get("server_command_audit", {})
     lines.extend(["", "## Server time and success corroboration", "",
-                  f"In-game days: {days.get('value')} ({days.get('method')}).",
+                  f"In-game days (whole session): {days.get('value')} ({days.get('method')}).",
+                  f"In-game days (pre-win): {pre_days.get('value')} ({pre_days.get('method')}).",
                   f"Server log [Free the End]: {success_log.get('available')} ({success_log.get('method')}).",
-                  f"Server command lines observed: {report.get('server_command_audit', {}).get('command_lines')}."])
+                  f"Server command lines observed: {cmd_audit.get('command_lines')} (server_flavor={cmd_audit.get('server_flavor')})."])
     lines.extend(["", "## Interpretation", ""])
     lines.extend(f"- {text}" for text in report["limitations"])
     return "\n".join(lines) + "\n"

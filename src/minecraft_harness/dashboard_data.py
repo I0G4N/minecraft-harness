@@ -383,6 +383,7 @@ def overview(run_dir):
                 'actors': actors, 'recent_activity': recent,
                 'observer': {'outcome': state.get('observer_outcome'), 'degraded': state.get('observer_degraded'), 'advisory': True},
                 'report_metrics': report.get('metrics') if report else None,
+                'paper_hero_metrics': report.get('paper_hero_metrics') if report else None,
                 'evidence': {'status': 'known_gaps' if gaps or report_window.get('incomplete') else 'not_assessed', 'gaps': gaps,
                              'report_incomplete': report_window.get('incomplete'), 'report_complete': report_window.get('complete'),
                              'authoritative_server_counts': report_window.get('authoritative_server_counts'),

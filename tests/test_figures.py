@@ -63,8 +63,8 @@ class FigureBuilderTests(unittest.TestCase):
         snapshot = self.add_artifact({"kind": "world_snapshot", "scope": "explicit_players", "player_ids": [player],
             "files": {"stats/" + player + ".json": stats, "advancements/" + player + ".json": advancements}})
         segment = self.add_artifact({"kind": "server_log_segment", "complete": True, "events": [
-            {"kind": "advancement", "actor_id": "player1", "title": "Stone Age", "source_time": self.stamp(2),
-             "raw_message": "player1 has made the advancement [Stone Age]", "source": {"line": 10}},
+            {"kind": "advancement", "actor_id": "player1", "title": "Getting an Upgrade", "source_time": self.stamp(2),
+             "raw_message": "player1 has made the advancement [Getting an Upgrade]", "source": {"line": 10}},
             {"kind": "chat", "actor_id": "player1", "message": "help at 10, 64, 20",
              "classification": {"labels": ["warning"]}, "source_time": self.stamp(5), "source": {"line": 11}},
             {"kind": "death", "actor_id": "player1", "cause": "combat", "raw_message": "player1 was slain by Zombie",
@@ -120,7 +120,7 @@ class FigureBuilderTests(unittest.TestCase):
         self.assertEqual(stages["ten_crystals"]["state"], "reached")
         self.assertEqual(stages["ten_crystals"]["precision"], "player_program_observation")
         order = [stage["key"] for stage in figures["stages"]]
-        self.assertLess(order.index("blaze_rods"), order.index("ender_pearls"))
+        self.assertLess(order.index("ender_pearls"), order.index("blaze_rods"))
 
     def test_dragon_observation_channel_is_parsed_but_agent_reported(self):
         self.make_ledger([

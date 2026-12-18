@@ -908,6 +908,7 @@
     ['nether_fortress', 'Fortress', 'nether_fortress'],
     ['stronghold', 'Stronghold located', 'stronghold'],
     ['the_end', 'Into the End', 'the_end'],
+    ['ten_crystals', 'Last crystal', 'ten_crystals'],
     ['ender_dragon', 'Dragon defeated', 'ender_dragon']
   ];
   const FIG_BEHAVIORS = [['warnings', '提醒队友'], ['rescues', '物品救援'], ['shared_chests', '共享箱子'], ['lessons', '经验与提示'], ['coordinates', '精确坐标']];
@@ -1169,7 +1170,7 @@
     }
     const stages = Object.fromEntries(arr(data.stages).map(stage => [stage.key, stage]));
     const milestones = FIG_MILESTONES.map(([key, text, iconKey]) => ({key, text, iconKey, stage: stages[key]})).filter(item => item.stage && item.stage.t != null);
-    const chosen = milestones.length ? milestones.slice(0, 4) : arr(data.stages).filter(stage => stage.t != null).slice(0, 3).map(stage => ({key: stage.key, text: stage.label, iconKey: stage.key, stage}));
+    const chosen = milestones.length ? milestones : arr(data.stages).filter(stage => stage.t != null).slice(0, 4).map(stage => ({key: stage.key, text: stage.label, iconKey: stage.key, stage}));
     chosen.forEach((item, index) => {
       const chip = node('div', null, 'fig-milestone');
       const pct = figPct(item.stage.t);
@@ -1229,9 +1230,11 @@
     const hist = node('div', null, 'fig-web-hist');
     hist.style.background = gradient;
     const bars = node('div', null, 'fig-web-bars');
-    const bins = duration >= 7200 ? Math.min(48, Math.max(8, Math.ceil(duration / 1800))) : Math.min(32, Math.max(6, Math.ceil(duration / 120)));
+    const halfHourBins = duration >= 7200;
+    const bins = halfHourBins ? Math.min(240, Math.max(4, Math.ceil(duration / 1800))) : Math.min(32, Math.max(6, Math.ceil(duration / 120)));
+    const binSize = halfHourBins ? (Math.ceil(duration / 1800) <= 240 ? 1800 : duration / bins) : (Math.max(1, duration) / bins);
     const counts = Array.from({length: bins}, () => 0);
-    for (const program of arr(data.programs)) counts[Math.min(bins - 1, Math.max(0, Math.floor((num(program.start) || 0) / Math.max(1, duration) * bins)))] += 1;
+    for (const program of arr(data.programs)) counts[Math.min(bins - 1, Math.max(0, Math.floor((num(program.start) || 0) / Math.max(1, binSize))))] += 1;
     const maximum = Math.max(1, ...counts);
     for (const count of counts) {
       const bar = node('span', null, 'fig-web-bar');
@@ -1342,7 +1345,7 @@
       body.append(strip);
     }
     figPlayersLegend(agents);
-    body.append(figCaption('图 1/4 | 时间为到达该阶段的服务端证据时间；快照派生值为观测上界；十水晶没有对应证据，标为不可得。横向四栏分别对应四个维度。'));
+    body.append(figCaption('图 1/4 | 时间为到达该阶段的服务端证据时间；快照派生值为观测上界；十水晶结合服务端 DIM1 实体存档与玩家程序观测判定。横向四栏分别对应四个维度。'));
     figUpdate();
   }
   function renderFigChat() {
@@ -1539,7 +1542,7 @@
       area.append(dot);
     }
     plot.append(yAxis, area);
-    right.append(plot, node('p', latestHealth ? 'Latest player observation: ' + latestHealth.hp + ' HP at ' + figPlusTime(latestHealth.t) : '等待玩家程序的龙血观测 JSON 行（dragon_health/crystals）。', 'fig-empty-note'));
+    right.append(plot, node('p', latestHealth ? 'Latest player observation: ' + latestHealth.hp + ' HP at ' + figPlusTime(latestHealth.t) : '等待玩家程序的龙血观测记录（支持 JSON 或自然文本如 Dragon HP is 145/200、metadata[9]=145）。', 'fig-empty-note'));
     wrap.append(left, right);
     body.append(head, wrap, figCaption('图 12 | 左图数量由服务端存档的 End Crystal 实体确认；哪个玩家摧毁仍只能来自玩家程序观测。右图龙血是玩家程序读取值（player-observed），不是服务端真值；absence 不按 0 处理。'), figLegend([]));
   }
@@ -1548,13 +1551,23 @@
     const body = $('fig-body'), data = fig.data;
     if (!body) return;
     const world = obj(data.world);
-    const head = figHead('SAVED WORLD · 3D MESH', '存档世界：160×160 3D mesh', '出生点/基地周围 160×160 方块的 textured 3D 网格，带 Pixel Perfection 材质与 per-pixel z-buffer；只读，不修改世界。');
+    const head = figHead('SAVED WORLD · 3D MESH', '存档世界：多维度 160×160 3D mesh', '支持 Overworld、Nether (DIM-1) 与 The End (DIM1) 的 160×160 textured 3D 网格，带 Pixel Perfection 材质与 per-pixel z-buffer；只读，不修改世界。');
     if (!world.available || !world.url) {
       body.append(head, figEmpty('没有可读取的服务端存档', '当前 run 没有 world_dir，或存档文件不可读。'));
       figLegend([]);
       return;
     }
+    const WORLD_DIMS = [
+      ['overworld', 'Overworld'],
+      ['nether', 'Nether'],
+      ['end', 'The End']
+    ];
+    const dimLabel = key => (WORLD_DIMS.find(([id]) => id === key)?.[1] || key);
+    const availableDims = new Set(arr(world.dimensions).length ? arr(world.dimensions) : ['overworld']);
     const card = node('div', null, 'fig-world-card');
+    const dimBar = node('div', null, 'segmented fig-world-dims');
+    dimBar.setAttribute('role', 'tablist');
+    dimBar.setAttribute('aria-label', '选择渲染维度');
     const stage = node('div', null, 'fig-world-stage');
     const image = node('img', null, 'fig-world-image');
     const overlay = node('div', null, 'fig-world-avatars');
@@ -1562,20 +1575,20 @@
     const method = node('p', world.method || '', 'fig-footnote');
     const controls = node('div', null, 'fig-world-controls');
     const focusNote = node('p', '头像来自最新持久化位置快照；点击头像可跳转。位置不是实时位置流。', 'fig-world-hint');
-    let view = { cx: null, cz: null, w: null, d: null, focus: null };
+    let view = { dimension: world.default_dimension || 'overworld', cx: null, cz: null, w: null, d: null, focus: null };
     function withQuery(url, extra) {
       const separator = String(url).includes('?') ? '&' : '?';
       return String(url) + separator + extra;
     }
     function viewParams() {
-      const params = { run: state.run, style: 'mesh' };
+      const params = { run: state.run, style: 'mesh', dimension: view.dimension };
       if (view.cx != null) { params.cx = view.cx; params.cz = view.cz; }
       if (view.w != null) { params.w = view.w; params.d = view.d; }
       if (view.focus) params.focus = view.focus;
       return params;
     }
     function imageUrl() {
-      const parts = [];
+      const parts = ['dimension=' + encodeURIComponent(view.dimension)];
       if (view.cx != null && view.cz != null) {
         parts.push('cx=' + view.cx, 'cz=' + view.cz);
       }
@@ -1585,7 +1598,15 @@
       if (view.focus) {
         parts.push('focus=' + encodeURIComponent(view.focus));
       }
-      return parts.length ? withQuery(world.url, parts.join('&')) : world.url;
+      return withQuery(world.url, parts.join('&'));
+    }
+    function syncDimButtons() {
+      dimBar.querySelectorAll('[data-world-dim]').forEach(btn => {
+        const active = btn.dataset.worldDim === view.dimension;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+        btn.setAttribute('aria-selected', String(active));
+      });
     }
     function drawAvatars(metadata, players, focus) {
       overlay.replaceChildren();
@@ -1606,13 +1627,15 @@
       const colors = [['#8bc34a', '#4f8f2f'], ['#5b9bd5', '#2f5f8f'], ['#d9a441', '#8f5f20'], ['#b56c9c', '#6f365f']];
       arr(players).forEach((player, index) => {
         if (focus && player.agent_id !== focus) return;
+        const playerDim = player.dimension || 'overworld';
+        if (playerDim !== view.dimension) return;
         const point = project(Number(player.x), Number(player.y) + eye, Number(player.z));
         if (!point || point.x < -30 || point.x > outW + 30 || point.y < -30 || point.y > outH + 30) return;
         const avatar = node('button', null, 'world-avatar');
         avatar.type = 'button';
         avatar.style.left = (point.x / outW * 100) + '%';
         avatar.style.top = (point.y / outH * 100) + '%';
-        avatar.title = player.agent_id + ' · X=' + Math.round(player.x) + ' Y=' + Math.round(player.y) + ' Z=' + Math.round(player.z);
+        avatar.title = player.agent_id + ' · ' + dimLabel(playerDim) + ' · X=' + Math.round(player.x) + ' Y=' + Math.round(player.y) + ' Z=' + Math.round(player.z);
         const canvas = document.createElement('canvas'); canvas.width = 16; canvas.height = 16;
         const ctx = canvas.getContext('2d'); if (ctx) {
           const [hair, shirt] = colors[index % colors.length];
@@ -1627,10 +1650,9 @@
         }
         avatar.append(canvas, node('span', player.agent_id, 'world-avatar-label'));
         avatar.addEventListener('click', () => {
-          view = { cx: Math.round(player.x), cz: Math.round(player.z), w: 96, d: 96, focus: player.agent_id };
-          image.src = imageUrl();
-          caption.textContent = '以 ' + player.agent_id + ' 位置 X=' + Math.round(player.x) + ' Z=' + Math.round(player.z) + ' 为中心的 96×96 3D 局部视图。';
-          focusNote.textContent = '位置来源：' + player.source + ' 事件 #' + player.event_seq + '；点击头像跳转，不是实时位置流。';
+          showView({ dimension: playerDim, cx: Math.round(player.x), cz: Math.round(player.z), w: 96, d: 96, focus: player.agent_id },
+            '以 ' + player.agent_id + ' (' + dimLabel(playerDim) + ') 位置 X=' + Math.round(player.x) + ' Z=' + Math.round(player.z) + ' 为中心的 96×96 3D 局部视图。',
+            '位置来源：' + player.source + ' 事件 #' + player.event_seq + '；点击头像跳转，不是实时位置流。');
         });
         overlay.append(avatar);
       });
@@ -1650,45 +1672,64 @@
         ]);
         if (renderGen !== fig.generation) return;
         cachedPlayers = players;
+        if (meta.metadata?.caption) caption.textContent = meta.metadata.caption;
         drawAvatars(meta.metadata || {}, players.players || [], view.focus);
       } catch (error) { overlay.replaceChildren(); }
     }
     function showView(next, text, note) {
-      view = next;
+      view = { dimension: view.dimension, ...next };
+      syncDimButtons();
       errorBox.hidden = true;
       image.hidden = false;
+      overlay.replaceChildren();
       image.src = imageUrl();
       if (text) caption.textContent = text;
       if (note) focusNote.textContent = note;
     }
+    for (const [dimKey, dimText] of WORLD_DIMS) {
+      const btn = node('button', dimText + (availableDims.has(dimKey) ? '' : ' (未生成)'), 'button button-secondary');
+      btn.type = 'button';
+      btn.dataset.worldDim = dimKey;
+      btn.setAttribute('role', 'tab');
+      btn.addEventListener('click', () => showView(
+        { dimension: dimKey, cx: null, cz: null, w: null, d: null, focus: null },
+        dimText + ' · 160×160 只读 3D 存档视图',
+        '当前维度：' + dimText + '；全景 160×160，点击头像或玩家按钮可切换局部视角。'
+      ));
+      dimBar.append(btn);
+    }
+    syncDimButtons();
     image.addEventListener('load', loadMarkers);
     image.addEventListener('error', () => {
       if (renderGen !== fig.generation) return;
       image.hidden = true;
       overlay.replaceChildren();
-      errorBox.replaceChildren(figEmpty('地形图暂不可用', '世界存档读取失败或当前 run 没有可读存档。'));
+      errorBox.replaceChildren(figEmpty(dimLabel(view.dimension) + ' 地形图暂不可用', '该维度尚未在服务器存档中生成，或当前 run 没有可读存档。'));
       errorBox.hidden = false;
     });
-    image.alt = 'Minecraft 存档出生点、基地与玩家位置'; image.loading = 'lazy'; image.src = world.url;
+    image.alt = 'Minecraft 存档多维度 3D 地形与玩家位置'; image.loading = 'lazy'; image.src = imageUrl();
     stage.append(image, overlay, errorBox);
     const all = node('button', '全景 160×160', 'button button-secondary');
     all.type = 'button';
-    all.addEventListener('click', () => showView({ cx: null, cz: null, w: null, d: null, focus: null }, world.caption || '只读存档地形图', '全景 160×160；头像为最新持久化位置，点击头像跳转。'));
+    all.addEventListener('click', () => showView({ dimension: view.dimension, cx: null, cz: null, w: null, d: null, focus: null },
+      dimLabel(view.dimension) + ' · ' + (world.caption || '只读存档地形图'),
+      '当前维度：' + dimLabel(view.dimension) + ' · 全景 160×160；头像为最新持久化位置，点击头像跳转。'));
     controls.append(all);
     api('/api/players', { run: state.run }).then(result => {
       if (renderGen !== fig.generation) return;
       cachedPlayers = result;
       for (const player of arr(result.players)) {
+        const playerDim = player.dimension || 'overworld';
         const button = node('button', player.agent_id + ' · ' + Math.round(player.x) + ',' + Math.round(player.z), 'button button-secondary');
         button.type = 'button';
-        button.addEventListener('click', () => showView({ cx: Math.round(player.x), cz: Math.round(player.z), w: 96, d: 96, focus: player.agent_id },
-          '以 ' + player.agent_id + ' 位置为中心的 96×96 3D 局部视图。',
+        button.addEventListener('click', () => showView({ dimension: playerDim, cx: Math.round(player.x), cz: Math.round(player.z), w: 96, d: 96, focus: player.agent_id },
+          '以 ' + player.agent_id + ' (' + dimLabel(playerDim) + ') 位置为中心的 96×96 3D 局部视图。',
           '位置来源：' + player.source + ' 事件 #' + player.event_seq + '。'));
         controls.append(button);
       }
     }).catch(() => {});
-    card.append(stage, controls, focusNote, caption, method);
-    body.append(head, card, figCaption('数据来源：overworld region 存档与 Pixel Perfection 材质；160×160 表面窗口，不是完整世界或三角网格全精度。'));
+    card.append(dimBar, stage, controls, focusNote, caption, method);
+    body.append(head, card, figCaption('数据来源：服务端存档 region/、DIM-1/region、DIM1/region 与 Pixel Perfection 材质；160×160 表面窗口（Nether 自动切开基岩屋顶），只读不修改世界。'));
     figLegend([]);
   }
 

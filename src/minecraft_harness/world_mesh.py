@@ -32,10 +32,16 @@ from .world_render import (
     MAX_CHUNKS,
     DEFAULT_SIZE,
     DEFAULT_WIDTH,
+    DIMENSION_LABELS,
+    DIMENSION_REGION_REL,
     SUPPORTED_STYLES,
     WorldRenderError,
     _chunk_plan,
+    _coerce_palette,
+    _default_dimension_center,
+    _dimension_region_dir,
     _encode_png,
+    _normalize_dimension,
     _read_level_identity,
     _Region,
     _validate_arguments,
@@ -69,6 +75,11 @@ CAMERA_ELEVATION_DEG = 35.0
 CAMERA_FOV_DEG = 38.0
 SKY_TOP = (24, 38, 62)
 SKY_HORIZON = (120, 150, 184)
+_DIMENSION_SKY = {
+    "overworld": (SKY_TOP, SKY_HORIZON),
+    "nether": ((44, 14, 14), (112, 38, 22)),
+    "end": ((14, 10, 24), (38, 24, 58)),
+}
 # Under this fixed aerial camera only the +Y, +X and +Z faces can face the viewer.
 FRONT_FACES = ((0, 1, 0), (1, 0, 0), (0, 0, 1))
 FACE_SHADE = {
@@ -346,16 +357,18 @@ def _build_volume(chunks: dict, *, x0: int, z0: int, width: int, depth: int,
                   y_lo: int, y_hi: int):
     """Fill a bounded voxel volume; return (volume, materials, material_index).
 
-    ``volume`` is a flat byte array of material ids (0 = air) ordered as
-    ``(y * width + x) * depth + z``.
+    ``volume`` is a flat unsigned 16-bit array of material ids (0 = air, up to
+    65,535 distinct block types) ordered as ``(y * width + x) * depth + z``.
     """
     material_index: dict = {}
     materials: list = []
-    volume = bytearray(width * (y_hi - y_lo + 1) * depth)
+    volume = array.array("H", [0]) * (width * (y_hi - y_lo + 1) * depth)
 
     def material_id(name):
         value = material_index.get(name)
         if value is None:
+            if len(materials) >= 65535:
+                return 65535
             value = len(materials) + 1
             material_index[name] = value
             materials.append(name)
@@ -369,10 +382,14 @@ def _build_volume(chunks: dict, *, x0: int, z0: int, width: int, depth: int,
             if section_base_y + 15 < y_lo or section_base_y > y_hi:
                 continue
             states = section["block_states"]
-            palette = tuple(states["palette"])
+            palette = tuple(_coerce_palette(entry) for entry in states["palette"])
             if not palette:
                 continue
-            indices = decode_block_states(states["data"], len(palette))
+            try:
+                indices = decode_block_states(states["data"], len(palette))
+            except ValueError:
+                continue
+            palette_len = len(palette)
             for i in range(4096):
                 world_y = section_base_y + (i >> 8)
                 if world_y < y_lo or world_y > y_hi:
@@ -381,7 +398,13 @@ def _build_volume(chunks: dict, *, x0: int, z0: int, width: int, depth: int,
                 world_z = base_z + ((i >> 4) & 15)
                 if not (x0 <= world_x < x0 + width and z0 <= world_z < z0 + depth):
                     continue
-                name = palette[0] if indices is None else palette[indices[i]]
+                if indices is None:
+                    name = palette[0]
+                else:
+                    idx = indices[i]
+                    if idx < 0 or idx >= palette_len:
+                        continue
+                    name = palette[idx]
                 if name in AIR:
                     continue
                 offset = ((world_y - y_lo) * width + (world_x - x0)) * depth + (world_z - z0)
@@ -574,11 +597,12 @@ def _draw_quad(pixels, zbuffer, width: int, height: int, projected, direction,
     return tests_a + tests_b, writes_a + writes_b
 
 
-def _sky_pixels(internal_w: int, internal_h: int) -> bytearray:
+def _sky_pixels(internal_w: int, internal_h: int, dimension: str = "overworld") -> bytearray:
+    sky_top, sky_horizon = _DIMENSION_SKY.get(dimension, (SKY_TOP, SKY_HORIZON))
     pixels = bytearray(internal_w * internal_h * 3)
     for row in range(internal_h):
         fraction = row / max(1, internal_h - 1)
-        color = tuple(int(SKY_TOP[i] + (SKY_HORIZON[i] - SKY_TOP[i]) * fraction + 0.5) for i in range(3))
+        color = tuple(int(sky_top[i] + (sky_horizon[i] - sky_top[i]) * fraction + 0.5) for i in range(3))
         offset = row * internal_w * 3
         pixels[offset:offset + internal_w * 3] = bytes(color) * internal_w
     return pixels
@@ -632,11 +656,11 @@ def _upscale(pixels, internal_w: int, internal_h: int, pixel_w: int, pixel_h: in
 
 
 def _render_mesh(faces, *, x0: int, z0: int, width: int, depth: int,
-                 y_lo: int, y_hi: int, pixel_w: int, pixel_h: int):
+                 y_lo: int, y_hi: int, pixel_w: int, pixel_h: int, dimension: str = "overworld"):
     """Render the bounded diorama mesh with a per-pixel z-buffer."""
     internal_w, internal_h = INTERNAL_SIZE
     camera = _fit_camera((x0, z0, x0 + width, z0 + depth, y_lo, y_hi), internal_w, internal_h)
-    pixels = _sky_pixels(internal_w, internal_h)
+    pixels = _sky_pixels(internal_w, internal_h, dimension=dimension)
     zbuffer = array.array("f", [float("inf")]) * (internal_w * internal_h)
     drawable = []
     for block, direction, block_x, block_y, block_z in faces:
@@ -671,9 +695,9 @@ def _render_mesh(faces, *, x0: int, z0: int, width: int, depth: int,
 _REGION_NAME = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca")
 
 
-def _saved_chunks(world: Path):
-    """Enumerate every chunk present in the saved overworld region files."""
-    region_dir = world / "region"
+def _saved_chunks(world: Path, dimension: str = "overworld"):
+    """Enumerate every chunk present in the saved dimension region files."""
+    region_dir = _dimension_region_dir(world, dimension)
     saved = []
     region_files = []
     for path in sorted(region_dir.iterdir()):
@@ -695,15 +719,16 @@ def _saved_chunks(world: Path):
             region.close()
         region_files.append(path.name)
     if not saved:
-        raise WorldRenderError("saved world contains no region chunks")
+        raise WorldRenderError(f"saved {dimension} contains no region chunks")
     if len(saved) > MAX_CHUNKS:
         raise WorldRenderError(
             f"saved world has {len(saved)} chunks, exceeding the {MAX_CHUNKS}-chunk render budget")
     return sorted(saved), region_files
 
 
-def _read_saved_chunks(world: Path, saved):
+def _read_saved_chunks(world: Path, saved, dimension: str = "overworld"):
     """Read the given chunk coordinates, grouped by region file."""
+    region_dir = _dimension_region_dir(world, dimension)
     chunks: dict = {}
     stats = {"requested": len(saved), "read": 0, "missing": 0, "corrupt": 0}
     errors: list[str] = []
@@ -718,7 +743,7 @@ def _read_saved_chunks(world: Path, saved):
             errors.append(message)
 
     for (region_x, region_z), coords in sorted(grouped.items()):
-        path = world / "region" / f"r.{region_x}.{region_z}.mca"
+        path = region_dir / f"r.{region_x}.{region_z}.mca"
         if path.is_symlink():
             raise WorldRenderError(f"region file must not be a symlink: {path}")
         if not path.is_file():
@@ -759,14 +784,14 @@ def _read_saved_chunks(world: Path, saved):
     return chunks, stats, errors, sections_read, data_versions
 
 
-def _full_world_cells(chunks: dict, *, cell_blocks: int):
+def _full_world_cells(chunks: dict, *, cell_blocks: int, dimension: str = "overworld"):
     """Reduce decoded column surfaces into max-height LOD cells covering all chunks."""
     cells: dict = {}
     covered = set()
     columns = 0
     for (chunk_x, chunk_z), chunk in chunks.items():
         try:
-            tops, heights, _ = chunk_surface(chunk)
+            tops, heights, _ = chunk_surface(chunk, dimension=dimension)
         except ValueError:
             continue
         base_x, base_z = chunk_x * 16, chunk_z * 16
@@ -835,7 +860,8 @@ def _draw_textured_quad(pixels, zbuffer, width: int, height: int, projected, uvs
     return tests_a + tests_b, writes_a + writes_b
 
 
-def _render_full_world(cells: dict, *, cell_blocks: int, pixel_w: int, pixel_h: int):
+def _render_full_world(cells: dict, *, cell_blocks: int, pixel_w: int, pixel_h: int,
+                       dimension: str = "overworld"):
     """Render every saved chunk as one shared, z-buffered LOD heightfield mesh."""
     xs = [cell[0] for cell in cells]
     zs = [cell[1] for cell in cells]
@@ -850,7 +876,7 @@ def _render_full_world(cells: dict, *, cell_blocks: int, pixel_w: int, pixel_h: 
         content_corners.extend(_heightfield_corners(kind, x, y, z, span, dh))
     camera = _fit_camera((x0, z0, x1, z1, y_lo, y_hi), internal_w, internal_h,
                          content_corners=content_corners)
-    pixels = _sky_pixels(internal_w, internal_h)
+    pixels = _sky_pixels(internal_w, internal_h, dimension=dimension)
     zbuffer = array.array("f", [float("inf")]) * (internal_w * internal_h)
     drawable = []
     for kind, x, y, z, span, dh, top in descriptions:
@@ -946,12 +972,14 @@ def _read_chunks_for_mesh(world: Path, plan: dict, region_dir: Path):
 
 def _base_metadata(*, style, status, world, identity, spawn, center_x, center_z, bounds,
                    output, pixel_w, pixel_h, png, fingerprint_before, fingerprint_after,
-                   errors, caption, method, limitations, generated_at, started, extra):
+                   errors, caption, method, limitations, generated_at, started, extra,
+                   dimension: str = "overworld"):
     metadata = {
         "schema_version": SCHEMA_VERSION,
         "renderer": RENDERER,
         "status": status,
         "style": style,
+        "dimension": dimension,
         "read_only": True,
         "world_dir": str(world),
         "level_name": identity["level_name"],
@@ -979,33 +1007,43 @@ def _base_metadata(*, style, status, world, identity, spawn, center_x, center_z,
 
 
 def _render_diorama_metadata(*, world, identity, output_path, center_x, center_z, width, depth,
-                             pixel_w, pixel_h, fingerprint_before, started, generated_at):
+                             pixel_w, pixel_h, fingerprint_before, started, generated_at,
+                             dimension: str = "overworld"):
+    dim = _normalize_dimension(dimension)
     mesh_w, mesh_d = _mesh_extent(width, depth)
     x0 = center_x - mesh_w // 2
     z0 = center_z - mesh_d // 2
     plan = _chunk_plan((x0, z0, x0 + mesh_w, z0 + mesh_d))
-    region_dir = world / "region"
+    region_dir = _dimension_region_dir(world, dim)
     chunks, stats, errors, sections_read, data_versions = _read_chunks_for_mesh(world, plan, region_dir)
     if stats["read"] == 0:
         detail = "; ".join(errors[:3]) or "no chunks were found in the requested area"
         raise WorldRenderError(f"no readable chunks for the requested area ({detail})")
     heights = []
-    for chunk in chunks.values():
+    valid_chunks = {}
+    for coord, chunk in chunks.items():
         try:
-            _, chunk_heights, _ = chunk_surface(chunk)
+            _, chunk_heights, _ = chunk_surface(chunk, dimension=dim)
         except ValueError as exc:
             stats["corrupt"] += 1
-            errors.append(f"surface extraction failed: {exc}")
+            stats["read"] = max(0, stats["read"] - 1)
+            if len(errors) < 20:
+                errors.append(f"chunk {coord[0]},{coord[1]} surface extraction failed: {exc}")
             continue
+        valid_chunks[coord] = chunk
         heights.extend(value for value in chunk_heights if value is not None)
-    if not heights:
+    if not heights or not valid_chunks:
         raise WorldRenderError("chunk data did not yield any resolvable block columns")
     y_lo = max(-64, min(heights) - 2)
     y_hi = min(319, max(heights) + 3)
+    if dim == "nether":
+        y_hi = min(119, y_hi)
+        if y_lo > y_hi:
+            y_lo = max(0, y_hi - 8)
     if y_hi - y_lo + 1 > MESH_MAX_Y:
         y_hi = y_lo + MESH_MAX_Y - 1
     volume, materials, _ = _build_volume(
-        chunks, x0=x0, z0=z0, width=mesh_w, depth=mesh_d, y_lo=y_lo, y_hi=y_hi)
+        valid_chunks, x0=x0, z0=z0, width=mesh_w, depth=mesh_d, y_lo=y_lo, y_hi=y_hi)
     if not materials:
         raise WorldRenderError("mesh window contains no blocks in the sampled y range")
     faces = _extract_faces(volume, materials, x0=x0, z0=z0, width=mesh_w, depth=mesh_d,
@@ -1014,16 +1052,17 @@ def _render_diorama_metadata(*, world, identity, output_path, center_x, center_z
         raise WorldRenderError("mesh produced no visible faces")
     pixels, drawable, texture_blocks, zbuffer_stats, camera = _render_mesh(
         faces, x0=x0, z0=z0, width=mesh_w, depth=mesh_d, y_lo=y_lo, y_hi=y_hi,
-        pixel_w=pixel_w, pixel_h=pixel_h)
+        pixel_w=pixel_w, pixel_h=pixel_h, dimension=dim)
     png = _encode_png(pixels, pixel_w, pixel_h)
     output = _write_output(output_path, png)
-    fingerprint_after = world_fingerprint(world)
+    fingerprint_after = world_fingerprint(world, dimension=dim)
     status = "ok" if not stats["missing"] and not stats["corrupt"] else "partial"
     texture_names = sorted(name for name in materials if any(
         block_material(name)[face][0] * block_material(name)[face][1] > 1
         for face in ("top", "side", "bottom")))
+    dim_label = DIMENSION_LABELS[dim]
     caption = (
-        f"Read-only textured 3D mesh render of the saved Minecraft world '{identity['level_name']}' "
+        f"Read-only textured 3D mesh render of the saved Minecraft world '{identity['level_name']}' ({dim_label}) "
         f"around X {x0}..{x0 + mesh_w - 1}, Z {z0}..{z0 + mesh_d - 1}, Y {y_lo}..{y_hi} "
         f"({mesh_w}x{mesh_d} columns, {len(faces)} visible block faces) at a "
         f"{CAMERA_ELEVATION_DEG:.0f} deg aerial perspective view; per-pixel z-buffer; "
@@ -1034,7 +1073,7 @@ def _render_diorama_metadata(*, world, identity, output_path, center_x, center_z
         "real per-pixel z-buffer, directional face shading, nearest-neighbour 16x16 texture sampling "
         "through a pure-stdlib PNG decoder, deterministic stdlib PNG encoder.")
     limitations = [
-        "Only the overworld region/ directory is read; DIM-1/DIM1 saves are ignored.",
+        f"Rendered dimension: {dim_label} ({DIMENSION_REGION_REL[dim]}).",
         "Requires 1.16+ compact block-state packing (DataVersion >= 2529); older chunk layouts are reported as corrupt.",
         "LZ4-compressed and external (.mcc) chunks are rejected as unsupported.",
         f"Mesh window is bounded to {MESH_MAX_COLUMNS}x{MESH_MAX_DEPTH} columns and {MESH_MAX_Y} vertical blocks "
@@ -1052,7 +1091,7 @@ def _render_diorama_metadata(*, world, identity, output_path, center_x, center_z
         output=output, pixel_w=pixel_w, pixel_h=pixel_h, png=png,
         fingerprint_before=fingerprint_before, fingerprint_after=fingerprint_after,
         errors=errors, caption=caption, method=method, limitations=limitations,
-        generated_at=generated_at, started=started,
+        generated_at=generated_at, started=started, dimension=dim,
         extra={
             "mode": "diorama",
             "requested_extent": {"width": width, "depth": depth},
@@ -1089,9 +1128,11 @@ def _render_diorama_metadata(*, world, identity, output_path, center_x, center_z
 
 
 def _render_full_world_metadata(*, world, identity, output_path, pixel_w, pixel_h,
-                                fingerprint_before, started, generated_at):
-    saved, region_files = _saved_chunks(world)
-    chunks, stats, errors, sections_read, data_versions = _read_saved_chunks(world, saved)
+                                fingerprint_before, started, generated_at,
+                                dimension: str = "overworld"):
+    dim = _normalize_dimension(dimension)
+    saved, region_files = _saved_chunks(world, dimension=dim)
+    chunks, stats, errors, sections_read, data_versions = _read_saved_chunks(world, saved, dimension=dim)
     if stats["read"] == 0:
         raise WorldRenderError("saved world yielded no readable chunks")
     cell_blocks = FULL_WORLD_LOD_STEPS[-1]
@@ -1099,7 +1140,7 @@ def _render_full_world_metadata(*, world, identity, output_path, pixel_w, pixel_
         if len(saved) * (16 // step) ** 2 <= MAX_FULL_WORLD_CELLS:
             cell_blocks = step
             break
-    cells, covered, columns = _full_world_cells(chunks, cell_blocks=cell_blocks)
+    cells, covered, columns = _full_world_cells(chunks, cell_blocks=cell_blocks, dimension=dim)
     if not cells:
         raise WorldRenderError("full-world mesh has no resolvable terrain cells")
     faces = _heightfield_faces(cells, cell_blocks=cell_blocks)
@@ -1107,28 +1148,29 @@ def _render_full_world_metadata(*, world, identity, output_path, pixel_w, pixel_
         raise WorldRenderError("full-world mesh produced no visible faces")
     (pixels, drawable, texture_blocks, zbuffer_stats,
      (x0, z0, x1, z1, y_lo, y_hi), _camera) = _render_full_world(
-        cells, cell_blocks=cell_blocks, pixel_w=pixel_w, pixel_h=pixel_h)
+        cells, cell_blocks=cell_blocks, pixel_w=pixel_w, pixel_h=pixel_h, dimension=dim)
     png = _encode_png(pixels, pixel_w, pixel_h)
     output = _write_output(output_path, png)
-    fingerprint_after = world_fingerprint(world)
+    fingerprint_after = world_fingerprint(world, dimension=dim)
     status = "ok" if not stats["missing"] and not stats["corrupt"] else "partial"
     coverage_ratio = round(len(covered) / len(saved), 4) if saved else 0.0
+    dim_label = DIMENSION_LABELS[dim]
     caption = (
-        f"Read-only textured 3D LOD mesh of the complete saved overworld '{identity['level_name']}': "
+        f"Read-only textured 3D LOD mesh of the complete saved {dim} '{identity['level_name']}': "
         f"{len(saved)} saved chunks in {len(region_files)} region files, full extent X {x0}..{x1 - 1}, "
         f"Z {z0}..{z1 - 1}, Y {y_lo}..{y_hi}; {cell_blocks}x{cell_blocks}-block LOD cells "
         f"({len(cells)} cells, {len(faces)} visible faces, chunk coverage {coverage_ratio:.1%}) at a "
         f"{CAMERA_ELEVATION_DEG:.0f} deg aerial perspective view; per-pixel z-buffer; "
         f"Pixel Perfection textures where available, deterministic colour fallbacks otherwise.")
     method = (
-        "Enumerates every chunk in the saved overworld region files (location tables), bounded by "
+        f"Enumerates every chunk in the saved {dim} region files (location tables), bounded by "
         f"{MAX_CHUNKS} chunks; decodes 1.20.4 section block-state palettes, reduces column surfaces to "
         f"max-height {cell_blocks}x{cell_blocks}-block LOD cells covering every saved chunk; emits top and "
         "camera-facing side quads; perspective aerial camera with a real per-pixel z-buffer, directional "
         "shading, nearest-neighbour 16x16 texture sampling (pure-stdlib PNG decoder) and a deterministic "
         "stdlib PNG encoder.")
     limitations = [
-        "Only the overworld region/ directory is read; DIM-1/DIM1 saves are ignored.",
+        f"Rendered dimension: {dim_label} ({DIMENSION_REGION_REL[dim]}).",
         "Requires 1.16+ compact block-state packing (DataVersion >= 2529); older chunk layouts are reported as corrupt.",
         "LZ4-compressed and external (.mcc) chunks are rejected as unsupported.",
         f"Full-world mesh is LOD-reduced to max-height {cell_blocks}x{cell_blocks}-block cells (max "
@@ -1149,7 +1191,7 @@ def _render_full_world_metadata(*, world, identity, output_path, pixel_w, pixel_
         output=output, pixel_w=pixel_w, pixel_h=pixel_h, png=png,
         fingerprint_before=fingerprint_before, fingerprint_after=fingerprint_after,
         errors=errors, caption=caption, method=method, limitations=limitations,
-        generated_at=generated_at, started=started,
+        generated_at=generated_at, started=started, dimension=dim,
         extra={
             "mode": "full_world",
             "full_world": True,
@@ -1182,30 +1224,37 @@ def _render_full_world_metadata(*, world, identity, output_path, pixel_w, pixel_
 
 
 def render_mesh_world(world_dir, output_path, *, center=None, width=DEFAULT_WIDTH,
-                      depth=DEFAULT_DEPTH, size=DEFAULT_SIZE, full_world=False) -> dict:
+                      depth=DEFAULT_DEPTH, size=DEFAULT_SIZE, full_world=False,
+                      dimension="overworld") -> dict:
     """Render the textured 3D mesh PNG (bounded diorama or full saved world)."""
     started = time.monotonic()
     generated_at = datetime.now(timezone.utc).isoformat()
+    dim = _normalize_dimension(dimension)
     full = bool(full_world) or width == 0 or depth == 0
     if full:
         pixel_w, pixel_h = _validate_arguments(1, 1, "top", size, None)
     else:
         pixel_w, pixel_h = _validate_arguments(width, depth, "top", size, center)
-    world = _world_path(world_dir)
+    world = _world_path(world_dir, dimension=dim)
     identity = _read_level_identity(world)
     spawn = identity["spawn"]
     if center is not None:
         center_x, center_z = int(round(center[0])), int(round(center[1]))
+    elif not full:
+        mesh_w, mesh_d = _mesh_extent(width, depth)
+        center_x, center_z = _default_dimension_center(world, dim, spawn, mesh_w, mesh_d)
     else:
         center_x, center_z = spawn["x"], spawn["z"]
-    fingerprint_before = world_fingerprint(world)
+    fingerprint_before = world_fingerprint(world, dimension=dim)
     if full:
         return _render_full_world_metadata(
             world=world, identity=identity, output_path=output_path,
             pixel_w=pixel_w, pixel_h=pixel_h,
-            fingerprint_before=fingerprint_before, started=started, generated_at=generated_at)
+            fingerprint_before=fingerprint_before, started=started, generated_at=generated_at,
+            dimension=dim)
     return _render_diorama_metadata(
         world=world, identity=identity, output_path=output_path,
         center_x=center_x, center_z=center_z, width=width, depth=depth,
         pixel_w=pixel_w, pixel_h=pixel_h,
-        fingerprint_before=fingerprint_before, started=started, generated_at=generated_at)
+        fingerprint_before=fingerprint_before, started=started, generated_at=generated_at,
+        dimension=dim)
