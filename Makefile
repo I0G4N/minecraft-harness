@@ -12,6 +12,7 @@ build-guards:
 	mkdir -p infra/.cache
 	cc -Wall -Wextra -Werror -shared -fPIC -O2 -o infra/.cache/sandbox.so infra/sandbox.c
 	cc -Wall -Wextra -Werror -shared -fPIC -O2 -o infra/.cache/prctl_guard.so pi_runtime/prctl_guard.c
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src $(PYTHON) -c "from minecraft_harness.pi_security import ensure_prctl_guard_so; print(ensure_prctl_guard_so('pi_runtime/prctl_guard.c'))"
 
 doctor:
 	PYTHONPATH=src $(PYTHON) -m minecraft_harness.cli doctor --config $(CONFIG)

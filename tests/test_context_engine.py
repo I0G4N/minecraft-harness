@@ -395,7 +395,12 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.memory.write("alice", "team", "team.md", "dragon portal coordinates", 0)
         self.memory.write("alice", "private", "private.md", "dragon private plan", 0)
         self.memory.write("bob", "private", "bob.md", "dragon hidden from alice", 0)
-        agent = self.agent()
+        # P1-17: memory_search is part of the paper_aligned schema allowlist;
+        # strict profile omits it and rejects direct dispatch.
+        strict_agent = self.agent()
+        with self.assertRaises(PermissionError):
+            await strict_agent._dispatch("memory_search", {"query": "dragon", "scope": "all"}, "denied")
+        agent = self.agent(profile="paper_aligned")
         result = await agent._dispatch("memory_search", {"query": "dragon", "scope": "all"}, "search")
         paths = {item["path"] for item in result["results"]}
         self.assertEqual(paths, {"team.md", "private.md"})

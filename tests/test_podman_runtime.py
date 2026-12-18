@@ -332,11 +332,12 @@ class PodmanStackOrchestratorTests(unittest.TestCase):
                 self.assertNotIn("BOT1_ADMIN_TOKEN", " ".join(cmd))
                 self.assertIn("-p", cmd)
 
-            # Verify host-side daemonless launchers received Podman topology and .10/.11 IPs.
+            # Verify host-side daemonless launchers received Podman topology, nproc limit, and .10/.11 IPs.
             self.assertEqual(len(spawned_launchers), 2)
             self.assertTrue(all(item["identity_ip"].endswith(".10") for item in spawned_launchers))
             self.assertTrue(all(item["worker_ip"].endswith(".11") for item in spawned_launchers))
             self.assertTrue(all(item["viewer_port"] == 0 for item in spawned_launchers))
+            self.assertTrue(all(item["nproc_limit"] == 256 for item in spawned_launchers))
 
             with patch("minecraft_harness.podman_stack._run_cmd", side_effect=fake_run):
                 status = stack_status(project="mc-pstack", engine=engine, base_env=base_env)
@@ -564,6 +565,62 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("discover -s infra", makefile)
         self.assertIn("prctl_guard.c", makefile)
+
+    def test_runner_manager_podman_engine_normalizes_bridge_network_and_flags(self):
+        from minecraft_harness.runners import RunnerManager
+
+        with tempfile.TemporaryDirectory(prefix="mcrp-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            source = root / "repo"
+            (source / "src" / "minecraft_harness").mkdir(parents=True)
+            (source / "src" / "minecraft_harness" / "__init__.py").write_text("X = 1\n")
+            cfg = validate_config({
+                "agents": {"count": 1, "ids": ["player1"]},
+                "runtime": {
+                    "mode": "fake",
+                    "runner_mode": "container",
+                    "runner_runtime": "python",
+                    "runner_container_shared_dir": str(root),
+                },
+            })
+            # DEFAULTS sets runner_container_network="bridge"; under Podman
+            # RunnerManager must normalize that to "podman".
+            self.assertEqual(cfg["runtime"]["runner_container_network"], "bridge")
+            specs = {"player1": {
+                "schema_version": 1, "run_id": "run-podman-net", "agent_id": "player1",
+                "role": "player", "state_root": str(run_dir / "agents" / "player1"),
+                "shell_enabled": False, "heartbeat_s": 10,
+                "agent_config": {"agent_id": "player1"}, "model": {"kind": "fake"},
+            }}
+            podman = ContainerEngine("podman", "/usr/bin/podman")
+            with patch("minecraft_harness.runners.resolve_container_engine", return_value=podman):
+                mgr = RunnerManager(
+                    run_dir=run_dir, config=cfg, specs=specs,
+                    token_map={"tok-1234567890123456": {"agent_id": "player1", "role": "player"}},
+                    service_handler=None,
+                    runner_env={"PATH": "/usr/bin", "HOME": str(root), "XDG_RUNTIME_DIR": str(root),
+                                "DEEPSEEK_API_KEY": "sk-never-in-cli"},
+                    docker_bin="/usr/bin/podman",
+                    container_source_root=source,
+                )
+            self.addCleanup(shutil.rmtree, mgr.rpc_dir, True)
+            self.assertEqual(mgr.container_network, "podman")
+            self.assertEqual(mgr._container_network_for("player1"), "podman")
+            cli_env = mgr._container_cli_env()
+            self.assertIn("XDG_RUNTIME_DIR", cli_env)
+            self.assertNotIn("DEEPSEEK_API_KEY", cli_env)
+            mgr.freeze_source_snapshot()
+            spec_path = run_dir / "runners" / "player1.json"
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+            spec_path.write_text("{}")
+            state_dir = run_dir / "agents" / "player1"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            args = mgr._container_args("player1", spec_path, state_dir)
+            self.assertIn("--userns=keep-id", args)
+            self.assertIn("--read-only-tmpfs=false", args)
+            self.assertEqual(args[args.index("--network") + 1], "podman")
 
 
 if __name__ == "__main__":

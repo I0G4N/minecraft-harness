@@ -144,10 +144,24 @@ class PaperAgentsTests(unittest.IsolatedAsyncioTestCase):
                 return {'execution_id': 'e1', 'status': 'succeeded',
                         'logs': [{'message': 'first line'}, {'message': 'second line'}],
                         'result': 'x' * 3000}
-        player = AgentLoop({
+        # P1-17: profile="paper_aligned" forces paper_cli_output=True and omits
+        # mc_execute from self.schemas, so direct _dispatch("mc_execute") must fail closed.
+        paper_only = AgentLoop({
             "agent_id": "a", "profile": "paper_aligned", "lifecycle": "paper_aligned",
             "paper_single_program": True, "paper_tight_interface": True,
             "paper_cli_output": False, "context_chars": 12000,
+            "max_tool_result_chars": 1000, "goal": "Observe", "max_turns": 1,
+        }, self.root, self.recorder, LogsExecutor(), FakeModel(), self.budget, None)
+        self.assertTrue(paper_only.paper_cli_output)
+        with self.assertRaises(PermissionError):
+            await paper_only._dispatch("mc_execute", {"source": "return 1"}, "blocked")
+
+        # Synthetic non-paper-profile fixture with mc_execute enabled in self.schemas
+        # verifies paper_cli_output text formatting.
+        player = AgentLoop({
+            "agent_id": "a", "lifecycle": "paper_aligned",
+            "paper_single_program": True, "paper_tight_interface": True,
+            "paper_cli_output": True, "context_chars": 12000,
             "max_tool_result_chars": 1000, "goal": "Observe", "max_turns": 1,
         }, self.root, self.recorder, LogsExecutor(), FakeModel(), self.budget, None)
         result = await player._dispatch("mc_execute", {"source": "return 1"}, "call")
@@ -165,7 +179,7 @@ class PaperAgentsTests(unittest.IsolatedAsyncioTestCase):
             async def execute(self, agent, source, **options):
                 return {'status': 'succeeded', 'result': 'y' * 5000}
         player = AgentLoop({
-            "agent_id": "a", "profile": "paper_aligned", "lifecycle": "paper_aligned",
+            "agent_id": "a", "lifecycle": "paper_aligned",
             "paper_single_program": True, "paper_cli_output": True,
             "context_chars": 4000, "max_tool_result_chars": 100,
             "goal": "Observe", "max_turns": 1,
@@ -188,7 +202,7 @@ class PaperAgentsTests(unittest.IsolatedAsyncioTestCase):
                 return {'status': 'succeeded', 'logs': [{'message': 'seen'}],
                         'result': 'ok', 'output_truncated': True}
         player = AgentLoop({
-            "agent_id": "a", "profile": "paper_aligned", "lifecycle": "paper_aligned",
+            "agent_id": "a", "lifecycle": "paper_aligned",
             "paper_single_program": True, "paper_cli_output": True,
             "context_chars": 12000, "goal": "Observe", "max_turns": 1,
         }, self.root, self.recorder, TruncatedExecutor(), FakeModel(), self.budget, None)

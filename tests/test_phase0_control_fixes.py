@@ -319,7 +319,25 @@ class Phase0RecorderHardeningTests(unittest.TestCase):
         for i in range(1100):
             cur = cur / "a"
             cur.mkdir()
-        (cur / "f").write_bytes(b"12345")
+        leaf = cur / "f"
+        leaf.write_bytes(b"12345")
+
+        def _cleanup_deep_tree() -> None:
+            # Remove 1100-level nesting iteratively bottom-up so shutil.rmtree
+            # never opens >RLIMIT_NOFILE (1024) directory descriptors at once.
+            try:
+                leaf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            node = cur
+            while node != deep_root.parent:
+                try:
+                    node.rmdir()
+                except OSError:
+                    break
+                node = node.parent
+
+        self.addCleanup(_cleanup_deep_tree)
         stats = {"unreadable_entries": 0, "truncated": False}
         total = sum(Recorder._file_sizes(deep_root, max_depth=None, max_entries=None, stats=stats))
         self.assertEqual(total, 5)

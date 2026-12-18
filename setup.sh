@@ -117,6 +117,8 @@ fi
 mkdir -p infra/.cache
 cc -Wall -Wextra -Werror -shared -fPIC -O2 -o infra/.cache/sandbox.so infra/sandbox.c
 cc -Wall -Wextra -Werror -shared -fPIC -O2 -o infra/.cache/prctl_guard.so pi_runtime/prctl_guard.c
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/src" "$PYTHON_BIN" -c \
+  "from minecraft_harness.pi_security import ensure_prctl_guard_so; ensure_prctl_guard_so('$ROOT/pi_runtime/prctl_guard.c')"
 
 if [ -n "$SLOT" ] && [ ! -f "$ROOT/.env.worktree" ] && command -v podman-wt-env >/dev/null 2>&1; then
   wt_slug="${PROJECT:-mc-harness}"

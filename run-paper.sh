@@ -324,7 +324,7 @@ if [ "${PROBE_RUNTIME_KIND:-python}" = "pi" ]; then
   case "$node_major" in ""|*[!0-9]*) echo "cannot parse node version: $node_version"; exit 1 ;; esac
   if [ "$node_major" -lt 22 ]; then echo "node $node_version is older than 22"; exit 1; fi
   if [ ! -f "$PROBE_PI_CLI" ]; then echo "Pi CLI is missing in the mounted pi_runtime: $PROBE_PI_CLI"; exit 1; fi
-  for extension in minecraft-tools.js observer-tools.js; do
+  for extension in mc-ipc.js minecraft-tools.js observer-tools.js; do
     if [ ! -f "$PROBE_PI_RUNTIME/extensions/$extension" ]; then
       echo "Pi extension is missing in the mounted pi_runtime: $PROBE_PI_RUNTIME/extensions/$extension"
       exit 1
@@ -446,7 +446,7 @@ preflight() {
 
   if [ "$RUNTIME_KIND" = pi ]; then
     local extension
-    for extension in minecraft-tools.js observer-tools.js; do
+    for extension in mc-ipc.js minecraft-tools.js observer-tools.js; do
       if [ ! -f "$PI_RUNTIME_ROOT/extensions/$extension" ]; then
         fail "Pi extension is missing: $PI_RUNTIME_ROOT/extensions/$extension"
       fi

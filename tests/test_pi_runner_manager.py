@@ -55,7 +55,8 @@ def _fake_source_root(root, *, extensions=True):
         extension_dir.mkdir(parents=True)
         (extension_dir / "minecraft-tools.js").write_text("// player tools\n")
         (extension_dir / "observer-tools.js").write_text("// observer tools\n")
-        (root / "pi_runtime" / "prctl_guard.so").write_bytes(b"fake guard")
+        guard_src = (REPO / "pi_runtime" / "prctl_guard.c").read_text(encoding="utf-8")
+        (root / "pi_runtime" / "prctl_guard.c").write_text(guard_src, encoding="utf-8")
     (root / ".venv" / "lib" / "python3.11" / "site-packages").mkdir(parents=True)
     return root
 
@@ -183,8 +184,24 @@ class PiRunnerSpecTests(_ManagerFixture):
         self.assertEqual(spec["reference_root"], "/reference")
         self.assertEqual(spec["team_memory_root"], "/memory/team")
         self.assertEqual(spec["broker_socket"], "/run/mc-broker/socket")
-        self.assertEqual(spec["cli_environment"],
-                         {**CLI_ENVIRONMENT, "MC_RUNTIME_SOCKET": "/run/mc-broker/socket"})
+        # P0-6: spec.json contains only public MC_* routing keys; tokens and
+        # submission authority are delivered strictly via the stdin envelope.
+        self.assertEqual(spec["cli_environment"], {
+            "MC_RUNTIME_URL": "http://localhost",
+            "MC_AGENT_ID": "alice",
+            "MC_RUNTIME_SOCKET": "/run/mc-broker/socket",
+        })
+        spec_json = json.dumps(spec)
+        self.assertNotIn("broker-token", spec_json)
+        self.assertNotIn("MC_AGENT_TOKEN", spec_json)
+        self.assertNotIn("MC_SUBMISSION_AUTHORITY", spec_json)
+        envelope = manager._runner_secret_envelope("alice")
+        self.assertEqual(envelope["cli_secrets"], {
+            "MC_AGENT_TOKEN": "broker-token",
+            "MC_SUBMISSION_AUTHORITY": "durable_gateway",
+        })
+        self.assertEqual(manager._runner_log_path("alice"),
+                         self.run_dir / "runners" / "alice.log")
         self.assertEqual(spec["pi_model"], MODEL)
         self.assertNotIn("api_key", spec["pi_model"])
         self.assertEqual(spec["state_root"], "/state")
@@ -226,15 +243,37 @@ class PiRunnerSpecTests(_ManagerFixture):
         self.assertTrue(reference.is_dir())
         self.assertTrue(team_memory.is_dir())
         self.assertTrue(broker_dir.is_dir())
-        # F1: the hardened runner is PID 1; no unhardened tini inherits its env.
+        # F1 + P0-6: hardened runner is PID 1, receives secrets strictly over
+        # stdin (-i + HARNESS_RUNNER_SECRETS_STDIN=1), and compiles prctl_guard.so
+        # on demand outside pi_runtime/.
         self.assertNotIn("--init", command)
-        for expected in ("-m minecraft_harness.pi_runner", "HARNESS_PI_CLI=" + str(self.source_root / PI_CLI_RELATIVE),
-                         "HARNESS_PI_CONTEXT_WINDOW=32000", "MC_RUNTIME_SOCKET=/run/mc-broker/socket",
-                         "MC_AGENT_ID=alice", "MC_AGENT_TOKEN=broker-token",
-                         "MC_SUBMISSION_AUTHORITY=durable_gateway", "FAKE_API_KEY=model-key",
+        self.assertIn("-i", args)
+        for expected in ("-m minecraft_harness.pi_runner",
+                         "HARNESS_RUNNER_SECRETS_STDIN=1",
+                         "HARNESS_PI_CLI=" + str(self.source_root / PI_CLI_RELATIVE),
+                         "HARNESS_PI_CONTEXT_WINDOW=32000",
+                         "HARNESS_PRCTL_GUARD_SO=/run/mc-runner/prctl_guard.so",
+                         "dst=/run/mc-runner/prctl_guard.so,readonly",
+                         "MC_RUNTIME_SOCKET=/run/mc-broker/socket",
+                         "MC_AGENT_ID=alice",
                          "PATH=/state/bin:"):
             with self.subTest(expected=expected):
                 self.assertIn(expected, command)
+        for forbidden in ("MC_AGENT_TOKEN", "broker-token",
+                          "MC_SUBMISSION_AUTHORITY", "durable_gateway",
+                          "FAKE_API_KEY", "model-key",
+                          "HARNESS_RUNNER_TOKEN", "token-alice"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, command)
+        self.assertFalse((pi_tree / "prctl_guard.so").exists())
+        guard_mount = next(m for m in mounts if m.endswith("dst=/run/mc-runner/prctl_guard.so,readonly"))
+        self.assertIn(str(self.run_dir / "runners" / "prctl-guard"), guard_mount)
+        envelope = manager._runner_secret_envelope("alice")
+        self.assertEqual(envelope["runner_token"], "token-alice")
+        self.assertEqual(envelope["upstream_api_key"], "model-key")
+        self.assertEqual(envelope["upstream_api_key_env"], "FAKE_API_KEY")
+        self.assertEqual(envelope["cli_secrets"]["MC_AGENT_TOKEN"], "broker-token")
+        self.assertEqual(envelope["cli_secrets"]["MC_SUBMISSION_AUTHORITY"], "durable_gateway")
         self.assertNotIn("minecraft_harness.runner ", command)
 
     def test_pi_process_spec_and_environment(self):
@@ -514,11 +553,19 @@ class PiRunnerEgressTests(_ManagerFixture):
             self.assertIn(f"-m {module}", command)
             self.assertIn("--network none", command)
             self.assertNotIn("--network bridge", command)
+            self.assertIn("-i", args)
+            self.assertIn("HARNESS_RUNNER_SECRETS_STDIN=1", command)
             self.assertIn(f"src={socket_path.parent},dst=/run/mc-model,readonly", command)
-            self.assertIn(f"{ENV_MODEL_FORWARDER_TOKEN}={token}", command)
-            # The provider credential must not be in the runner environment.
-            self.assertNotIn("FAKE_API_KEY=model-key", command)
+            # P0-6: forwarder token is delivered strictly via stdin envelope, never -e.
+            self.assertNotIn(ENV_MODEL_FORWARDER_TOKEN, command)
+            self.assertNotIn(token, command)
+            # The provider credential must not be in the runner environment or envelope.
+            self.assertNotIn("FAKE_API_KEY", command)
+            self.assertNotIn("model-key", command)
             self.assertNotIn("provider", command)
+            envelope = manager._runner_secret_envelope(agent)
+            self.assertEqual(envelope["model_forwarder_token"], token)
+            self.assertNotIn("upstream_api_key", envelope)
             spec = manager._runner_spec(agent)
             self.assertEqual(spec["pi_model"]["model_forwarder_socket"],
                              "/run/mc-model/socket")
@@ -543,9 +590,16 @@ class PiRunnerEgressTests(_ManagerFixture):
     def test_bridge_mode_keeps_model_key_environment(self):
         manager = self.manager(agents=("alice",))
         environment = manager._container_environment("alice")
-        self.assertEqual(environment["FAKE_API_KEY"], "model-key")
+        # P0-6: upstream API key is stripped from -e and delivered via stdin envelope.
+        self.assertEqual(environment["HARNESS_RUNNER_SECRETS_STDIN"], "1")
+        self.assertNotIn("FAKE_API_KEY", environment)
         self.assertNotIn(ENV_MODEL_FORWARDER_TOKEN, environment)
-        self.assertEqual(manager._container_network_for("alice"), "bridge")
+        envelope = manager._runner_secret_envelope("alice")
+        self.assertEqual(envelope["upstream_api_key"], "model-key")
+        self.assertEqual(envelope["upstream_api_key_env"], "FAKE_API_KEY")
+        self.assertNotIn("model_forwarder_token", envelope)
+        self.assertEqual(manager._container_network_for("alice"),
+                         manager.container_engine.default_egress_network())
         self.assertNotIn("model_forwarder_socket",
                          manager._runner_spec("alice")["pi_model"])
 

@@ -71,6 +71,8 @@ class ComposeRenderingTests(unittest.TestCase):
         expected = {"server"}
         for index in range(1, rendered["_agents"] + 1):
             expected.update({f"identity{index}", f"launcher{index}", f"bot{index}"})
+        if rendered["_agents"] <= 4:
+            expected.add("rpc-relay")
         self.assertEqual(names, expected)
 
     def test_exact_agent_count_for_one_through_sixteen_agents(self):
@@ -93,15 +95,17 @@ class ComposeRenderingTests(unittest.TestCase):
 
     def check_agent(self, rendered, index, count, mode):
         player = f"player{index}"
-        viewer = viewer_port(index, count)
+        prefix = worker_subnet(index).split("/")[0].rsplit(".", 1)[0]
         identity = rendered["services"][f"identity{index}"]
         self.assertEqual(identity["environment"]["ALLOWED_USERNAME"], player)
-        self.assertEqual(identity["environment"]["VIEWER_PROXY_PORT"], str(viewer))
-        self.assertEqual(identity["environment"]["VIEWER_TARGET"],
-                         f"{worker_subnet(index).split('/')[0].rsplit('.', 1)[0]}.2")
-        self.assertEqual(identity["ports"], [f"127.0.0.1:{viewer}:{viewer}"])
+        # Hardened default: viewer is OFF, identity stays off `control`, static .10 IP.
+        self.assertNotIn("VIEWER_PROXY_PORT", identity["environment"])
+        self.assertNotIn("VIEWER_TARGET", identity["environment"])
+        self.assertNotIn("ports", identity)
+        self.assertNotIn("control", identity["networks"])
+        self.assertIn("world", identity["networks"])
         self.assertEqual(identity["networks"][f"worker{index}"]["ipv4_address"],
-                         f"{worker_subnet(index).split('/')[0].rsplit('.', 1)[0]}.1")
+                         f"{prefix}.10")
 
         launcher = rendered["services"][f"launcher{index}"]
         self.assertEqual(launcher["environment"]["WORKER_AGENT_ID"], player)
@@ -109,7 +113,9 @@ class ComposeRenderingTests(unittest.TestCase):
                          f"${{WORKER{index}_TOKEN:?Set unique WORKER{index}_TOKEN}}")
         self.assertEqual(launcher["environment"]["WORKER_NETWORK"],
                          f"mc-dynamic-{count}_worker{index}")
-        self.assertEqual(launcher["environment"]["WORKER_VIEWER_PORT"], str(viewer))
+        self.assertEqual(launcher["environment"]["WORKER_MC_HOST"], f"{prefix}.10")
+        self.assertEqual(launcher["environment"]["WORKER_IP"], f"{prefix}.11")
+        self.assertEqual(launcher["environment"]["WORKER_VIEWER_PORT"], "0")
         self.assertEqual(launcher["depends_on"], [f"identity{index}"])
 
         bot = rendered["services"][f"bot{index}"]
@@ -121,12 +127,37 @@ class ComposeRenderingTests(unittest.TestCase):
         self.assertEqual(endpoints, {player: {
             "endpoint": f"tcp://launcher{index}:3901",
             "token": f"${{WORKER{index}_TOKEN}}"}})
-        self.assertEqual(bot["ports"], [f"127.0.0.1:{bot_port(index)}:3001"])
+        if count <= 4:
+            self.assertNotIn("ports", bot)
+            relay = rendered["services"]["rpc-relay"]
+            self.assertIn(f"127.0.0.1:{bot_port(index)}:{3000 + index}", relay["ports"])
+        else:
+            self.assertEqual(bot["ports"], [f"127.0.0.1:{bot_port(index)}:3001"])
+            self.assertIn("rpc", bot["networks"])
         expected_lifecycle = "paper_aligned" if mode == "paper" else "strict"
         self.assertEqual(bot["environment"]["LIFECYCLE"], expected_lifecycle)
         self.assertEqual(bot["environment"]["PAPER_SINGLE_PROGRAM"],
                          "true" if mode == "paper" else "false")
         self.assertEqual(bot["depends_on"], [f"launcher{index}"])
+
+    def test_enable_viewer_opt_in_exposes_viewer_ports_and_keeps_identity_off_control(self):
+        for count in (4, 6):
+            with self.subTest(count=count):
+                rendered = render_compose(
+                    TEMPLATE_COMPOSE, count, f"mc-viewer-{count}", enable_viewer=True
+                )
+                self.assertIn("viewer", rendered["networks"])
+                for index in range(1, count + 1):
+                    viewer = viewer_port(index, count)
+                    prefix = worker_subnet(index).split("/")[0].rsplit(".", 1)[0]
+                    identity = rendered["services"][f"identity{index}"]
+                    self.assertEqual(identity["environment"]["VIEWER_PROXY_PORT"], str(viewer))
+                    self.assertEqual(identity["environment"]["VIEWER_TARGET"], f"{prefix}.11")
+                    self.assertEqual(identity["ports"], [f"127.0.0.1:{viewer}:{viewer}"])
+                    self.assertNotIn("control", identity["networks"])
+                    self.assertIn("viewer", identity["networks"])
+                    launcher = rendered["services"][f"launcher{index}"]
+                    self.assertEqual(launcher["environment"]["WORKER_VIEWER_PORT"], str(viewer))
 
     def test_no_stale_services_or_cross_agent_references(self):
         rendered = render_compose(TEMPLATE_COMPOSE, 3, "mc-dynamic-3")
@@ -200,9 +231,14 @@ class ConfigAndEnvironmentRenderingTests(unittest.TestCase):
             f"player{i}": f"http://127.0.0.1:{bot_port(i)}" for i in range(1, 7)})
         self.assertEqual(config["runtime"]["token_envs"], {
             f"player{i}": f"BOT{i}_ADMIN_TOKEN" for i in range(1, 7)})
-        self.assertEqual(config["runtime"]["viewer_ports"], {
-            f"player{i}": viewer_port(i, 6) for i in range(1, 7)})
+        self.assertEqual(config["runtime"]["viewer_ports"], {})
         self.assertNotIn("api_key", config["model"])
+        viewer_on = render_config(TEMPLATE_CONFIG, 6, "mc-dynamic-6",
+                                  server_data_dir=ROOT / "infra" / "server-data",
+                                  config_path=ROOT / "configs" / "mc-dynamic-6.yaml",
+                                  enable_viewer=True)
+        self.assertEqual(viewer_on["runtime"]["viewer_ports"], {
+            f"player{i}": viewer_port(i, 6) for i in range(1, 7)})
 
     def test_generated_four_player_config_keeps_paper_aligned(self):
         config = render_config(TEMPLATE_CONFIG, 4, "mc-dynamic-4",
@@ -213,8 +249,13 @@ class ConfigAndEnvironmentRenderingTests(unittest.TestCase):
         self.assertEqual(config["runtime"]["leftover_policy"], "allow")
         self.assertEqual(config["collaboration"]["chat_delivery"], "program_output")
         self.assertTrue(config["agents"]["paper_single_program"])
-        self.assertEqual(config["runtime"]["viewer_ports"]["player1"], 3105)
-        self.assertEqual(config["runtime"]["viewer_ports"]["player4"], 3108)
+        self.assertEqual(config["runtime"]["viewer_ports"], {})
+        viewer_on = render_config(TEMPLATE_CONFIG, 4, "mc-dynamic-4",
+                                  server_data_dir=ROOT / "infra" / "server-data",
+                                  config_path=ROOT / "configs" / "mc-dynamic-4.yaml",
+                                  enable_viewer=True)
+        self.assertEqual(viewer_on["runtime"]["viewer_ports"]["player1"], 3105)
+        self.assertEqual(viewer_on["runtime"]["viewer_ports"]["player4"], 3108)
 
     def test_generated_config_writes_relative_server_paths(self):
         with tempfile.TemporaryDirectory() as directory:

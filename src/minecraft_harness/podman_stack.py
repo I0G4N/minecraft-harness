@@ -325,6 +325,7 @@ def _spawn_host_worker_launcher(
     sandbox_runtime: str,
     worker_memory: str,
     viewer_port: int,
+    nproc_limit: int = 256,
     state_root: Path,
     engine: ContainerEngine,
     base_env: Mapping[str, str],
@@ -362,6 +363,7 @@ def _spawn_host_worker_launcher(
         "WORKER_IDENTITY_PROXY": "true",
         "WORKER_VIEWER_PORT": str(viewer_port),
         "WORKER_MAX_MEMORY": worker_memory,
+        "WORKER_NPROC_LIMIT": str(nproc_limit),
         "WORKER_HOST_SOCKET": str(sock_path),
     })
 
@@ -586,6 +588,12 @@ def stack_up(
             )
             worker_memory = launcher_env_cfg.get("WORKER_MAX_MEMORY") or "4g"
             viewer_port_val = int(launcher_env_cfg.get("WORKER_VIEWER_PORT") or 0)
+            nproc_limit_raw = (
+                launcher_env_cfg.get("WORKER_NPROC_LIMIT")
+                or merged_env.get("WORKER_NPROC_LIMIT")
+                or "256"
+            )
+            nproc_limit_val = int(nproc_limit_raw)
 
             launcher_info = _spawn_host_worker_launcher(
                 index=index,
@@ -599,6 +607,7 @@ def stack_up(
                 sandbox_runtime=sandbox_runtime,
                 worker_memory=worker_memory,
                 viewer_port=viewer_port_val,
+                nproc_limit=nproc_limit_val,
                 state_root=state_root,
                 engine=resolved_engine,
                 base_env=merged_env,

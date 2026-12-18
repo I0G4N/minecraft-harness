@@ -5,9 +5,11 @@ __pycache__/
 runs/
 .env
 .env.local
+.env.worktree
 bot_runtime/node_modules/
 bot_runtime/.build-npm-cache/
 infra/data/
+infra/.cache/
 infra/.env
 # Exact-N generated token files; keep the example tracked for documentation.
 infra/.env.*

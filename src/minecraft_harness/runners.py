@@ -27,6 +27,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from .container_runtime import (
+    ContainerEngine,
+    ContainerRuntimeError,
+    resolve_container_engine,
+)
 from .execution.gateway import RuntimeReliabilityError, RuntimeUnavailable
 from .pi_model_proxy import (ENV_MODEL_FORWARDER_TOKEN,
                              MODEL_FORWARDER_CONTAINER_DIRECTORY,
@@ -43,39 +48,6 @@ from .pi_security import (
 )
 from .recorder import StorageLimitError, atomic_json
 from .runner_rpc import RpcError, RpcServer
-
-
-class _FallbackContainerEngine:
-    """Docker fallback used when container_runtime.py is not yet present."""
-
-    kind = "docker"
-
-    def __init__(self, binary: str | None = None) -> None:
-        self.binary = binary or shutil.which("docker") or "docker"
-
-    def env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
-        source = os.environ if base_env is None else base_env
-        out = {"PATH": source.get("PATH", os.environ.get("PATH", ""))}
-        docker_host = source.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST")
-        if docker_host:
-            out["DOCKER_HOST"] = docker_host
-        return out
-
-    def user_args(self, uid: int, gid: int) -> list[str]:
-        return ["--user", f"{uid}:{gid}"]
-
-    def readonly_args(self) -> list[str]:
-        return ["--read-only"]
-
-    def default_egress_network(self) -> str:
-        return "bridge"
-
-
-try:
-    from .container_runtime import resolve_container_engine
-except ImportError:
-    def resolve_container_engine(config: Any) -> _FallbackContainerEngine:
-        return _FallbackContainerEngine()
 
 
 _ARTIFACT_DIRECTORY = "artifacts"
@@ -1548,13 +1520,28 @@ class RunnerManager:
             raise RunnerControlError("RunnerManager requires process or container runner_mode")
         self.run_id = str(next(iter(self.specs.values())).get("run_id", self.run_dir.name))
         self._run_slug = hashlib.sha256(self.run_id.encode("utf-8")).hexdigest()[:10]
-        self.container_engine = resolve_container_engine(config)
+        try:
+            self.container_engine = resolve_container_engine(config)
+        except ContainerRuntimeError:
+            if self.runner_mode == "container" and not docker_bin:
+                raise
+            inferred = (
+                "podman"
+                if docker_bin and "podman" in Path(str(docker_bin)).name.lower()
+                else "docker"
+            )
+            self.container_engine = ContainerEngine(
+                kind=inferred, binary=str(docker_bin or inferred)
+            )
         self.container_image = runtime.get(
             "runner_container_image", "minecraft-harness-workspace:local")
-        self.container_network = (
-            runtime.get("runner_container_network")
-            or self.container_engine.default_egress_network()
-        )
+        configured_network = runtime.get("runner_container_network")
+        if (not configured_network
+                or (self.container_engine.kind == "podman"
+                    and configured_network == "bridge")):
+            self.container_network = self.container_engine.default_egress_network()
+        else:
+            self.container_network = configured_network
         self.runner_egress = resolve_runner_egress(config)
         self.model_forwarder_socket = (
             Path(model_forwarder_socket).resolve()
@@ -1798,6 +1785,7 @@ class RunnerManager:
         code, output, error = await self._docker(
             "run", "--rm", "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+            *self._container_user_flags(),
             "--mount", f"type=bind,src={frozen_source},"
                        f"dst={self.container_source_root / 'src'},readonly",
             *(["--mount", f"type=bind,src={self.container_site_packages},"

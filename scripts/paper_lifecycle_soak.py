@@ -76,7 +76,10 @@ class AlignedFixture:
 
 
 async def run_soak(duration_s: float, run_dir: Path, output: Path | None = None):
-    config = {"experiment": {"profile": "paper_aligned", "task": "observe_only", "seed": None,
+    # Exercise paper_aligned lifecycle/background jobs via direct mc_execute/mc_jobs
+    # without a provisioned shell container; experiment.profile="strict" keeps
+    # those tools in self.schemas under P1-17 tool-allowlist enforcement.
+    config = {"experiment": {"profile": "strict", "task": "observe_only", "seed": None,
                               "goal": "Synthetic lifecycle and read-only Observer validation"},
               "agents": {"count": 4, "max_turns": 100000, "context_chars": 12000,
                          "max_no_progress_turns": 100, "retry_base_s": .01},
