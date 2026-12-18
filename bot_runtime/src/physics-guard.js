@@ -158,6 +158,8 @@ export function installPhysicsGuard(bot, options = {}) {
   let physicsTarget = null;
 
   let lastGoodState = null;
+  let repairedThisTick = false;
+  let repairedState = null;
   let spawnedAt = null;
   let lastPhysicsTickAt = safeDateNow(options.now ?? Date.now);
   let stalled = false;
@@ -199,14 +201,36 @@ export function installPhysicsGuard(bot, options = {}) {
   };
 
   const recordGoodTick = () => {
-    lastPhysicsTickAt = safeDateNow(nowFn);
+    const at = safeDateNow(nowFn);
+    lastPhysicsTickAt = at;
     stalled = false;
     const state = currentState();
+    if (repairedThisTick) {
+      repairedThisTick = false;
+      const expected = repairedState;
+      repairedState = null;
+      // guardSimulate just repaired a nonfinite output in place to lastGoodState,
+      // and Mineflayer immediately applied it and emitted physicsTick. Do NOT
+      // clear consecutiveBad or badTickTimes for a tick that was only finite
+      // because we repaired it, otherwise repeated NaN ticks can never reach
+      // CONSECUTIVE_BAD_LIMIT / BAD_WINDOW_LIMIT and the bot freezes forever.
+      const matchesRepaired = Boolean(expected) && stateIsFinite(state)
+        && state.pos.x === expected.pos.x
+        && state.pos.y === expected.pos.y
+        && state.pos.z === expected.pos.z;
+      if (matchesRepaired || !stateIsFinite(state)) {
+        return;
+      }
+    }
     if (stateIsFinite(state)) {
-      badTickTimes = [];
+      if (repeatedFired) {
+        badTickTimes = [];
+        repeatedFired = false;
+      } else {
+        while (badTickTimes.length && at - badTickTimes[0] > BAD_WINDOW_MS) badTickTimes.shift();
+      }
       if (consecutiveBad > 0) {
         consecutiveBad = 0;
-        repeatedFired = false;
         lastBadFields = [];
       }
       rememberGoodState();
@@ -268,7 +292,11 @@ export function installPhysicsGuard(bot, options = {}) {
       fields.push(...outputBad.map(field => field.startsWith('vel') ? field : field));
       for (const field of entityLookBad) if (!fields.includes(field)) fields.push(field);
       if (!fields.length && entityPositionBad?.length) fields.push(...entityPositionBad);
-      if (!fields.length) return output;
+      if (!fields.length) {
+        repairedThisTick = false;
+        repairedState = null;
+        return output;
+      }
       const good = (lastGoodState && stateIsFinite(lastGoodState)) ? lastGoodState
         : (before && stateIsFinite(before) ? before : null);
       let restored = false;
@@ -280,6 +308,8 @@ export function installPhysicsGuard(bot, options = {}) {
           restoreEntityLook(bot?.entity, good);
         }
       }
+      repairedThisTick = true;
+      repairedState = restored && good ? { pos: { ...good.pos } } : null;
       const payload = {
         input,
         output,
@@ -325,6 +355,8 @@ export function installPhysicsGuard(bot, options = {}) {
     try {
       spawnedAt = safeDateNow(nowFn);
       lastPhysicsTickAt = spawnedAt;
+      repairedThisTick = false;
+      repairedState = null;
       rememberGoodState();
     } catch { /* best effort */ }
   };
@@ -340,7 +372,10 @@ export function installPhysicsGuard(bot, options = {}) {
       let ready = true;
       try { ready = Boolean(isReady()); } catch { ready = true; }
       if (!ready) return;
-      if (bot?.isAlive === false) return;
+      if (bot?.isAlive === false) {
+        lastPhysicsTickAt = now;
+        return;
+      }
       if (now - spawnedAt <= stallMs) return;
       if (now - lastPhysicsTickAt <= stallMs) return;
       if (stalled) return;

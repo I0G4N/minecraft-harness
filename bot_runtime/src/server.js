@@ -208,6 +208,7 @@ class Session {
     // still ready, so never fork a replacement just because the gate is set.
     if (this.softResetting && this.worker?.ready && !this.worker.expectedExit && !this.worker.killPromise) return this.worker;
     if (this.worker?.expectedExit && this.worker.killPromise) await this.worker.killPromise;
+    if (this.closed) throw new Error('Session closed');
     if (this.worker?.ready && !this.worker.expectedExit) return this.worker;
     if (this.starting) return this.starting;
     if (!this.reservedRuntimeEpoch) this.runtimeEpoch += 1;
@@ -221,6 +222,7 @@ class Session {
     let watchdog;
     if (remote) {
       const factory = this.config.workerFactory ?? (await import('./remote-worker.js')).createRemoteWorker;
+      if (this.closed) throw new Error('Session closed');
       child = factory({ endpoint: remote.endpoint, token: remote.token, workerConfig, instanceId: this.config.instanceId, agentId: this.agentId, watchdogMs: this.config.parentWatchdogMs });
       child.remote = true;
     } else {
@@ -258,6 +260,10 @@ class Session {
       if (this.worker !== child || child.expectedExit) return;
       if (message.type === 'ready') {
         if (child.ready) return; // startup metadata is immutable after admitting generated programs.
+        if (this.closed) {
+          readyReject(new Error('Session closed'));
+          this.killWorker('session_closed').catch(() => {}); return;
+        }
         child.modulePolicy = message.module_policy ?? null;
         child.sandbox = message.sandbox ?? null;
         if (this.lifecycle === 'paper_aligned' && this.config.mode === 'minecraft' && (!child.remote || !child.sandbox?.native_filter || !child.security?.identity_bound)) {
@@ -300,7 +306,7 @@ class Session {
         this.event('program_log', { level: message.level, message: message.message }, record.execution_id, 'agent_claim');
       } else if (message.type === 'abort_ack') {
         const entry = this.aborting.get(message.execution_id);
-        if (entry) { clearTimeout(entry.timer); this.aborting.delete(message.execution_id); }
+        if (entry) { clearTimeout(entry.timer); this.aborting.delete(message.execution_id); entry.resolve?.(); }
       } else if (message.type === 'completed' && this.current?.record.execution_id === message.execution_id) {
         const status = this.current.cancelRequested ? 'cancelled' : message.timed_out ? 'timed_out' : message.error ? 'failed' : 'succeeded';
         // A completion that announces an in-process client reset must open the
@@ -336,7 +342,7 @@ class Session {
       // dispatch (and session close) cannot hang on a dead soft reset.
       this._settleSoftReset();
       for (const [executionId, entry] of this.aborting) {
-        if (entry.active?.child === child) { clearTimeout(entry.timer); this.aborting.delete(executionId); }
+        if (entry.active?.child === child) { clearTimeout(entry.timer); this.aborting.delete(executionId); entry.resolve?.(); }
       }
       clearTimeout(startupTimer);
       clearInterval(pulse);
@@ -396,13 +402,13 @@ class Session {
   async killWorker(reason) {
     this._settleSoftReset();
     for (const [executionId, entry] of this.aborting) {
-      clearTimeout(entry.timer); this.aborting.delete(executionId);
+      clearTimeout(entry.timer); this.aborting.delete(executionId); entry.resolve?.();
     }
     const child = this.worker;
     if (!child) return;
     if (child.killPromise) return child.killPromise;
     child.expectedExit = true;
-    child.killPromise = (async () => {
+    const killPromise = (async () => {
       const exited = child.exitCode === null && child.signalCode === null ? new Promise(resolve => child.once('exit', resolve)) : Promise.resolve();
       try {
         if (!child.remote && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
@@ -411,10 +417,15 @@ class Session {
       } catch (error) { if (error.code !== 'ESRCH') throw error; }
       await exited;
       if (this.worker === child) this.worker = null;
+      if (this.current?.child === child && !this.current.finishing) {
+        await this.finish(this.current, 'interrupted', { error: { name: 'FencedError', message: reason }, reset_reason: reason }, false);
+      }
       for (const job of this.jobs.values()) if (!TERMINAL.has(job.status)) this.finishJob(job.job_id, 'interrupted', { reset_reason: reason });
       this.event('runtime_reset', { reason, globals_lost: true, confirmed_old_process_exit: true });
     })();
-    return child.killPromise;
+    child.killPromise = killPromise;
+    killPromise.catch(() => { if (child.killPromise === killPromise) child.killPromise = null; });
+    return killPromise;
   }
 
   submit(body) {
@@ -464,6 +475,14 @@ class Session {
     this.draining = true;
     try {
       while (!this.closed && !this.paused && this.queue.length) {
+        if (this.aborting.size) {
+          // Wait for pending abort_ack (or abortGraceMs hard-kill) before
+          // dispatching the next program so a wedged worker is replaced rather
+          // than fed another queued execution.
+          await Promise.all([...this.aborting.values()].map(entry => entry.done));
+          if (this.closed || this.paused) break;
+          continue;
+        }
         if (this.softResetting) {
           // Do not dispatch into a worker whose Mineflayer client is being
           // recreated; the gate settles on soft_ready or on kill/exit.
@@ -496,7 +515,46 @@ class Session {
             this.current = active;
             active.timer = setTimeout(() => {
               if (this.config.leftoverPolicy === 'allow') {
-                try { active.child.send({ type: 'abort_execution', execution_id: record.execution_id }); } catch {}
+                const previous = this.aborting.get(record.execution_id);
+                if (previous) { clearTimeout(previous.timer); previous.resolve?.(); }
+                let resolveAbort;
+                const done = new Promise(resolve => { resolveAbort = resolve; });
+                const clearAbort = () => {
+                  const entry = this.aborting.get(record.execution_id);
+                  if (entry && entry.timer === graceTimer) {
+                    clearTimeout(entry.timer);
+                    this.aborting.delete(record.execution_id);
+                    entry.resolve?.();
+                  }
+                };
+                const graceTimer = setTimeout(() => {
+                  const entry = this.aborting.get(record.execution_id);
+                  if (!entry || entry.timer !== graceTimer) return;
+                  if (this.worker === active.child && !active.child.expectedExit) {
+                    this.event('runtime_abort_grace_expired', {
+                      execution_id: record.execution_id,
+                      abort_grace_ms: this.config.abortGraceMs,
+                    }, record.execution_id);
+                    this.killWorker('abort_grace_timeout').catch(() => {}).finally(clearAbort);
+                  } else {
+                    clearAbort();
+                  }
+                }, this.config.abortGraceMs);
+                graceTimer.unref?.();
+                this.aborting.set(record.execution_id, { active, timer: graceTimer, done, resolve: resolveAbort });
+                try {
+                  if (!active.child.connected) {
+                    this.killWorker('abort_worker_disconnected').catch(() => {}).finally(clearAbort);
+                  } else {
+                    active.child.send({ type: 'abort_execution', execution_id: record.execution_id }, error => {
+                      if (error) {
+                        this.killWorker('abort_dispatch_error').catch(() => {}).finally(clearAbort);
+                      }
+                    });
+                  }
+                } catch {
+                  this.killWorker('abort_dispatch_error').catch(() => {}).finally(clearAbort);
+                }
                 this.finish(active, 'timed_out', {
                   error: { name: 'TimeoutError', message: `Program exceeded ${record.timeout_ms} ms` }, reset_reason: 'timeout' }, false).catch(() => {});
               } else {
@@ -673,16 +731,18 @@ class Session {
   async close() {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
-    this.closePromise = (async () => {
-    if (this.fencing) await this.fencing;
-    // A request can have left the queue while awaiting worker startup. Fence all
-    // accepted records, including that request, before returning final events.
-    for (const record of this.executions.values()) if (record.status === 'accepted') await this.cancel(record.execution_id);
-    this.queue = [];
-    if (this.current) await this.finish(this.current, 'interrupted', { error: { message: 'Session closed' }, reset_reason: 'session_closed' }, true);
-    await this.killWorker('session_closed');
+    const closePromise = (async () => {
+      if (this.fencing) await this.fencing;
+      // A request can have left the queue while awaiting worker startup. Fence all
+      // accepted records, including that request, before returning final events.
+      for (const record of this.executions.values()) if (record.status === 'accepted') await this.cancel(record.execution_id);
+      this.queue = [];
+      if (this.current) await this.finish(this.current, 'interrupted', { error: { message: 'Session closed' }, reset_reason: 'session_closed' }, true);
+      await this.killWorker('session_closed');
     })();
-    return this.closePromise;
+    this.closePromise = closePromise;
+    closePromise.catch(() => { if (this.closePromise === closePromise) this.closePromise = null; });
+    return closePromise;
   }
 
   async pause() {
@@ -771,7 +831,7 @@ export async function start(options = {}) {
     tokens.add(token);
   }
   if (typeof config.exitOnLeaseExpiry !== 'boolean') throw new Error('exitOnLeaseExpiry must be a boolean');
-  for (const key of ['leaseTimeoutMs', 'parentWatchdogMs', 'maxWorkerRssBytes', 'maxEvents', 'maxEventBytes', 'maxRetainedExecutions', 'maxQueue', 'maxLogs', 'maxLogBytes', 'maxResultBytes', 'maxResponseBytes', 'maxSessions', 'startupTimeoutMs', 'maxTimeoutMs']) {
+  for (const key of ['leaseTimeoutMs', 'parentWatchdogMs', 'maxWorkerRssBytes', 'maxEvents', 'maxEventBytes', 'maxRetainedExecutions', 'maxQueue', 'maxLogs', 'maxLogBytes', 'maxResultBytes', 'maxResponseBytes', 'maxSessions', 'startupTimeoutMs', 'maxTimeoutMs', 'abortGraceMs']) {
     if (!Number.isSafeInteger(config[key]) || config[key] < 1) throw new Error(`${key} must be a positive safe integer`);
   }
   if (config.maxResponseBytes < config.maxResultBytes * 4 || config.maxEventBytes < 1024) throw new Error('Response/event byte limits are too small');
@@ -900,7 +960,11 @@ export async function start(options = {}) {
       response.end(JSON.stringify({ error: String(error.message) }));
     }
   });
-  server.requestTimeout = 15000; server.headersTimeout = 10000; server.keepAliveTimeout = 2000; server.timeout = 15000; server.maxRequestsPerSocket = 1000;
+  server.requestTimeout = 30000;
+  server.headersTimeout = 10000;
+  server.keepAliveTimeout = 2000;
+  server.timeout = Math.max(config.startupTimeoutMs, config.parentWatchdogMs + 20000, 60000) + 15000;
+  server.maxRequestsPerSocket = 1000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.port, config.bind, resolve); });
   async function closeRuntime() {
     if (closePromise) return closePromise;

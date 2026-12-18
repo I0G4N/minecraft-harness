@@ -53,6 +53,7 @@ let softResetCount = 0;
 let physicsGuard = null;
 let attackGuardDispose = null;
 let deathMovementGuard = null;
+let botListenerDisposers = [];
 let movementSuppressedLogs = 0;
 let intentionalBotQuit = false;
 let preventedLogs = 0;
@@ -106,10 +107,10 @@ function cleanup(scope) {
   // exists. Run native cleanup outside the now-closed scope.
   scopes.run(undefined, () => {
     for (const [name, owner] of controlOwners) if (owner === scope) {
-      try { bot.setControlState?.(name, false); controlsStopped++; } catch {}
+      try { bot?.setControlState?.(name, false); controlsStopped++; } catch {}
       controlOwners.delete(name);
     }
-    if (goalOwner === scope) { try { bot.pathfinder?.setGoal(null); goalStopped = true; } catch {} goalOwner = null; }
+    if (goalOwner === scope) { try { bot?.pathfinder?.setGoal(null); goalStopped = true; } catch {} goalOwner = null; }
   });
   const summary = { logs_suppressed: scope.logsSuppressed, logs_truncated: scope.logsTruncated, log_bytes: scope.logBytes, timers_cleared: scope.timers.size, listeners_removed: scope.listeners.length, unfinished_actions: scope.actions.size, movement_controls_stopped: controlsStopped, pathfinder_goal_stopped: goalStopped };
   for (const [handle, stop] of scope.timers) stop(handle);
@@ -117,7 +118,16 @@ function cleanup(scope) {
   scope.timers.clear(); scope.listeners.length = 0; scope.actions.clear();
   return summary;
 }
-const errorValue = error => ({ name: String(error?.name ?? 'Error').slice(0, 128), message: String(error?.message ?? error).slice(0, 16384), stack: String(error?.stack ?? '').slice(0, 32768) });
+function safeString(value, fallback = '') {
+  try { return String(value); } catch { return fallback; }
+}
+const errorValue = error => {
+  let name = 'Error', message = 'Error', stack = '';
+  try { name = safeString(error?.name ?? 'Error', 'Error'); } catch {}
+  try { message = safeString(error?.message ?? error, 'Error'); } catch {}
+  try { stack = safeString(error?.stack ?? '', ''); } catch {}
+  return { name: name.slice(0, 128), message: message.slice(0, 16384), stack: stack.slice(0, 32768) };
+};
 function scopedLogger() {
   return Object.fromEntries(['log', 'info', 'warn', 'error', 'debug'].map(level => [level, (...values) => {
     const scope = scopes.getStore();
@@ -252,9 +262,25 @@ function entitySnapshot(entity) {
   for (const key of ['position', 'velocity']) {
     const vector = entity[key];
     if (vector && typeof vector === 'object') {
-      try { clone[key] = new vector.constructor(vector.x, vector.y, vector.z); }
-      catch { clone[key] = { x: vector.x, y: vector.y, z: vector.z }; }
+      if (typeof vector.clone === 'function') {
+        try { clone[key] = vector.clone(); continue; } catch {}
+      }
+      if (vector.constructor && vector.constructor !== Object) {
+        try {
+          const copy = new vector.constructor(vector.x, vector.y, vector.z);
+          if (copy && copy.x === vector.x && copy.y === vector.y && copy.z === vector.z) {
+            clone[key] = copy;
+            continue;
+          }
+        } catch {}
+      }
+      clone[key] = { x: vector.x, y: vector.y, z: vector.z };
     }
+  }
+  // Shallow-clone metadata array so agent mutations cannot corrupt live
+  // Mineflayer entity metadata while preserving indices like dragon.metadata[9]/[16].
+  if (Array.isArray(entity.metadata)) {
+    clone.metadata = entity.metadata.slice();
   }
   return clone;
 }
@@ -276,7 +302,17 @@ function snapshotPlayers(players) {
 }
 
 function finitePoint(point) {
-  return point && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z);
+  return Boolean(point) && typeof point === 'object'
+    && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z);
+}
+
+function assertFiniteGoalCoordinates(goal) {
+  if (typeof goal !== 'object' || goal === null) return;
+  for (const axis of ['x', 'y', 'z']) {
+    if (axis in goal && !Number.isFinite(goal[axis])) {
+      throw new TypeError('pathfinder goal requires finite coordinates');
+    }
+  }
 }
 
 function makeAgentFacingBot(getReal) {
@@ -293,10 +329,30 @@ function makeAgentFacingBot(getReal) {
   let pathfinderProxy = null;
   const hidden = new Set(['_client', 'client', 'creative', '_events', '_socket', 'physics']);
   const readonly = new Set(['physicsEnabled']);
+  const snapshotProps = new Set(['entity', 'entities', 'players']);
+  const protectedProps = new Set([...hidden, ...readonly, ...snapshotProps]);
   const current = () => {
     try { return typeof getReal === 'function' ? getReal() : getReal; } catch { return null; }
   };
   const bound = (target, value) => typeof value === 'function' ? value.bind(target) : value;
+  const getPathfinderProxy = (real) => {
+    if (!real?.pathfinder) return undefined;
+    if (pathfinderTarget !== real.pathfinder) {
+      pathfinderTarget = real.pathfinder;
+      pathfinderProxy = new Proxy(real.pathfinder, {
+        get(pt, p) {
+          if (p === 'bot') return proxy;
+          if (p === 'setGoal' || p === 'goto') return (...args) => {
+            assertFiniteGoalCoordinates(args[0]);
+            return pt[p](...args);
+          };
+          return bound(pt, Reflect.get(pt, p, pt));
+        },
+        set(pt, p, value) { if (p === 'bot') return false; pt[p] = value; return true; },
+      });
+    }
+    return pathfinderProxy;
+  };
   const proxy = new Proxy({}, {
     get(_target, prop) {
       const real = current();
@@ -305,6 +361,17 @@ function makeAgentFacingBot(getReal) {
       if (prop === 'entity') return entitySnapshot(real.entity);
       if (prop === 'entities') return snapshotEntities(real.entities);
       if (prop === 'players') return snapshotPlayers(real.players);
+      if (prop === 'nearestEntity') return (match) => {
+        if (typeof real.nearestEntity !== 'function') return undefined;
+        if (typeof match === 'function') {
+          return entitySnapshot(real.nearestEntity(entity => match(entitySnapshot(entity))));
+        }
+        return entitySnapshot(real.nearestEntity(match));
+      };
+      if (prop === 'entityAtCursor') return (...args) => {
+        if (typeof real.entityAtCursor !== 'function') return undefined;
+        return entitySnapshot(real.entityAtCursor(...args));
+      };
       if (prop === 'look') return (yaw, pitch, force) => {
         if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) throw new TypeError('look requires finite yaw/pitch');
         return real.look(yaw, pitch, force);
@@ -314,29 +381,14 @@ function makeAgentFacingBot(getReal) {
         return real.lookAt(point, force);
       };
       if (prop === 'pathfinder' && real.pathfinder) {
-        if (pathfinderTarget !== real.pathfinder) {
-          pathfinderTarget = real.pathfinder;
-          pathfinderProxy = new Proxy(real.pathfinder, {
-            get(pt, p) {
-              if (p === 'bot') return proxy;
-              if (p === 'setGoal' || p === 'goto') return (...args) => {
-                const goal = args[0];
-                if (goal && ('x' in goal || 'y' in goal || 'z' in goal) && !finitePoint(goal)) throw new TypeError('pathfinder goal requires finite coordinates');
-                return pt[p](...args);
-              };
-              return bound(pt, Reflect.get(pt, p, pt));
-            },
-            set(pt, p, value) { if (p === 'bot') return false; pt[p] = value; return true; },
-          });
-        }
-        return pathfinderProxy;
+        return getPathfinderProxy(real);
       }
       return bound(real, Reflect.get(real, prop, real));
     },
     set(_target, prop, value) {
       const real = current();
       if (!real) return true;
-      if (hidden.has(prop) || readonly.has(prop) || prop === 'entity') return false;
+      if (protectedProps.has(prop)) return false;
       real[prop] = value;
       return true;
     },
@@ -346,19 +398,33 @@ function makeAgentFacingBot(getReal) {
       return hidden.has(prop) ? false : Reflect.has(real, prop);
     },
     // Keep the agent-visible object shape identical to the previous
-    // Proxy(real, ...) implementation even though the target is now a stable
-    // placeholder (the real client is resolved per access through the getter).
+    // Proxy(real, ...) implementation while hiding protected internals.
     ownKeys(_target) {
       const real = current();
       if (!real) return [];
-      try { return Reflect.ownKeys(real); } catch { return []; }
+      try { return Reflect.ownKeys(real).filter(key => !hidden.has(key)); } catch { return []; }
     },
     getOwnPropertyDescriptor(_target, prop) {
       const real = current();
-      if (!real) return undefined;
+      if (!real || hidden.has(prop)) return undefined;
       try {
         const descriptor = Reflect.getOwnPropertyDescriptor(real, prop);
         if (!descriptor) return undefined;
+        if (prop === 'entity') {
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: entitySnapshot(real.entity) };
+        }
+        if (prop === 'entities') {
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: snapshotEntities(real.entities) };
+        }
+        if (prop === 'players') {
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: snapshotPlayers(real.players) };
+        }
+        if (prop === 'pathfinder' && real.pathfinder) {
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: getPathfinderProxy(real) };
+        }
+        if (readonly.has(prop)) {
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: Reflect.get(real, prop, real) };
+        }
         return { ...descriptor, configurable: true };
       } catch { return undefined; }
     },
@@ -369,11 +435,13 @@ function makeAgentFacingBot(getReal) {
     deleteProperty(_target, prop) {
       const real = current();
       if (!real) return true;
+      if (protectedProps.has(prop)) return false;
       try { return Reflect.deleteProperty(real, prop); } catch { return false; }
     },
     defineProperty(_target, prop, descriptor) {
       const real = current();
       if (!real) return false;
+      if (protectedProps.has(prop)) return false;
       try { return Reflect.defineProperty(real, prop, descriptor); } catch { return false; }
     },
   });
@@ -418,6 +486,7 @@ function sleep(ms) {
 }
 
 function fatalExit(message, extra = {}) {
+  if (fatalExitScheduled) return;
   fatalExitScheduled = true;
   try { stderrEvidence('WORKER_FATAL', { error: String(message ?? 'worker fatal').slice(0, 2000), ...extra }); } catch {}
   try { send({ type: 'fatal', error: String(message ?? 'worker fatal').slice(0, 32768), ...extra }); } catch {}
@@ -526,12 +595,31 @@ async function createBotClient({ timeoutMs = SPAWN_TIMEOUT_MS } = {}) {
   }
 }
 
-function installBot(client) {
-  botGeneration += 1;
-  bot = client;
+function detachBotListeners() {
+  for (const dispose of botListenerDisposers.splice(0)) {
+    try { dispose(); } catch {}
+  }
   if (physicsGuard) { try { physicsGuard.uninstall(); } catch {} physicsGuard = null; }
   if (attackGuardDispose) { try { attackGuardDispose(); } catch {} attackGuardDispose = null; }
   if (deathMovementGuard) { try { deathMovementGuard.uninstall(); } catch {} deathMovementGuard = null; }
+  if (viewer?.detach) { try { viewer.detach(); } catch {} }
+}
+
+function addBotListener(client, event, handler) {
+  const guarded = (...args) => {
+    if (client !== bot) return;
+    return handler(...args);
+  };
+  client.on(event, guarded);
+  botListenerDisposers.push(() => {
+    try { client.removeListener(event, guarded); } catch {}
+  });
+}
+
+function installBot(client) {
+  detachBotListeners();
+  botGeneration += 1;
+  bot = client;
   try {
     const stallConfig = Number(config.physicsStallMs);
     physicsGuard = installPhysicsGuard(client, {
@@ -593,19 +681,25 @@ function installBot(client) {
     stderrEvidence('BOT_INSTRUMENT_FAILED', { error: String(error?.message ?? error).slice(0, 500) });
   }
   for (const event of ['chat', 'whisper', 'death', 'respawn', 'kicked', 'end', 'error']) {
-    client.on(event, (...args) => {
+    addBotListener(client, event, (...args) => {
       const encoded = boundedValue(args, 32768);
       send({ type: 'event', kind: event, payload: encoded.value, payload_truncated: encoded.truncated });
     });
   }
-  client.on('end', () => {
+  addBotListener(client, 'end', () => {
     if (intentionalBotQuit || resetState) return;
     softReset('bot_disconnected', { reason: 'bot_end' });
   });
-  client.on('kicked', reason => {
+  addBotListener(client, 'kicked', reason => {
     if (intentionalBotQuit || resetState) return;
     softReset('bot_disconnected', { reason: 'kicked', detail: String(reason ?? '').slice(0, 500) });
   });
+  if (config.chatDelivery === 'program_output') {
+    addBotListener(client, 'chat', (username, message) => {
+      pendingChat.push({ username: String(username ?? '').slice(0, 64), message: String(message ?? '').slice(0, 4096), received_at: new Date().toISOString() });
+      while (pendingChat.length > 100) pendingChat.shift();
+    });
+  }
   try { instrumentEmitter(client); } catch {}
   // Pre-existing Mineflayer/Paper failure modes: suppress outgoing movement
   // packets while dead (Paper correction-echo loops) and validate attack
@@ -628,12 +722,6 @@ function installBot(client) {
     stderrEvidence('ATTACK_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 300) });
   }
   if (viewer) { try { viewer.attach(client); } catch (error) { stderrEvidence('VIEWER_ATTACH_FAILED', { error: String(error?.message ?? error).slice(0, 300) }); } }
-  if (config.chatDelivery === 'program_output') {
-    client.on('chat', (username, message) => {
-      pendingChat.push({ username: String(username ?? '').slice(0, 64), message: String(message ?? '').slice(0, 4096), received_at: new Date().toISOString() });
-      while (pendingChat.length > 100) pendingChat.shift();
-    });
-  }
   return client;
 }
 
@@ -693,21 +781,31 @@ async function startBot({ initial = false, reason = null } = {}) {
 }
 
 function softReset(reason, detail = null) {
+  if (fatalExitScheduled) return Promise.resolve(null);
   if (resetState) return resetState.promise;
   const decision = rateLimitDecision(softResetTimes, {
     limit: SOFT_RESET_RATE_LIMIT,
     windowMs: SOFT_RESET_RATE_WINDOW_MS,
   });
   if (!decision.allowed) {
-    fatalExit('Soft reset rate limit exceeded (' + SOFT_RESET_RATE_LIMIT + ' in '
-      + Math.round(SOFT_RESET_RATE_WINDOW_MS / 1000) + 's): ' + String(reason), { reason });
+    // Keep resetState latched until fatalExit terminates the process so no
+    // microtask spam can emit duplicate fatal frames during the 100 ms flush.
     const rejected = Promise.resolve(null);
     resetState = { promise: rejected, reason };
-    rejected.then(() => { if (resetState?.promise === rejected) resetState = null; });
+    fatalExit('Soft reset rate limit exceeded (' + SOFT_RESET_RATE_LIMIT + ' in '
+      + Math.round(SOFT_RESET_RATE_WINDOW_MS / 1000) + 's): ' + String(reason), { reason });
     return rejected;
   }
   softResetTimes.length = 0;
   softResetTimes.push(...decision.times);
+  // Assign resetState sentinel BEFORE calling performSoftReset so any
+  // synchronous re-entrant softReset() triggered during completeScope,
+  // cleanup, quiesceNativeActions, or oldBot.quit() joins this single-flight
+  // promise instead of starting a second concurrent reset.
+  let resolveDeferred;
+  const deferred = new Promise(resolve => { resolveDeferred = resolve; });
+  const state = { promise: deferred, reason };
+  resetState = state;
   // The reset may be triggered from a program/AsyncLocalStorage context whose
   // scope is already closed. Run the recovery outside that store: internal
   // Mineflayer timers created from a closed scope would otherwise get an
@@ -719,9 +817,10 @@ function softReset(reason, detail = null) {
     fatalExit('Soft reset failed: ' + String(error?.message ?? error), { soft_reset_failed: true, reason });
     return null;
   });
-  resetState = { promise, reason };
-  const settle = () => {
-    if (resetState?.promise === promise) resetState = null;
+  state.promise = promise;
+  const settle = value => {
+    if (resetState === state) resetState = null;
+    resolveDeferred(value);
     // `performSoftReset`/`startBot` send soft_ready and try to drain while
     // resetState is still held, so that drain is a no-op. Drain again now that
     // the single-flight gate is actually clear; otherwise the next execute
@@ -799,18 +898,20 @@ async function performSoftReset(reason, detail) {
     detail: boundedDetail(detail),
   });
   // 8. Disconnect the old client; the identity proxy needs it active=false
-  //    before a new login can be admitted.
+  //    before a new login can be admitted. Detach all listeners and null `bot`
+  //    before destroying the old socket / clearing intentionalBotQuit so late
+  //    events from oldBot can never emit spurious bot_end or trigger a second
+  //    softReset against the replacement client.
   const oldBot = bot;
   intentionalBotQuit = true;
+  detachBotListeners();
+  bot = null;
+  botReady = false;
   if (oldBot) {
     try { oldBot.quit?.(); } catch {}
     await waitForBotEnd(oldBot, 3000);
     try { oldBot._client?.socket?.destroy?.(); } catch {}
   }
-  try { physicsGuard?.uninstall(); } catch {}
-  physicsGuard = null;
-  bot = null;
-  botReady = false;
   intentionalBotQuit = false;
   // Give the identity proxy's single-active-connection slot time to observe the
   // old socket close before the login is retried; otherwise the replacement
@@ -1014,8 +1115,15 @@ function setupViewer() {
     const delay = Math.min(5000, 500 + viewerRestarts * 250);
     viewerRestartTimer = setTimeout(() => { viewerRestartTimer = null; viewerStart(); }, delay);
   }
+  let viewerClientDisposers = [];
+  function detachViewerClient() {
+    for (const dispose of viewerClientDisposers.splice(0)) {
+      try { dispose(); } catch {}
+    }
+  }
   function viewerStop() {
     viewerStopping = true;
+    detachViewerClient();
     if (viewerRestartTimer) { clearTimeout(viewerRestartTimer); viewerRestartTimer = null; }
     if (repaintTimer) { clearTimeout(repaintTimer); repaintTimer = null; }
     const thread = viewerThread; viewerThread = null;
@@ -1039,6 +1147,7 @@ function setupViewer() {
     // thread: drop the stale chunk cache and re-register all hooks so the
     // existing viewer repaints from the new client. The thread itself is only
     // restarted on exit/heartbeat-timeout, not on a soft reset.
+    detachViewerClient();
     viewerChunks.clear();
     viewerEntityAt.clear();
     const previousVersion = viewerVersion;
@@ -1048,18 +1157,27 @@ function setupViewer() {
     if (previousVersion && viewerVersion && previousVersion !== viewerVersion && viewerThread) {
       try { viewerThread.terminate().catch(() => {}); } catch {}
     }
-    client.on('chunkColumnLoad', viewerChunk);
-    client.on('move', () => viewerPosition());
-    client.on('entitySpawn', (entity) => viewerEntity(entity, true));
-    client.on('entityMoved', viewerEntity);
-    client.on('entityGone', (entity) => viewerSend({ type: 'entity', entity: { id: entity.id, delete: true } }));
-    client.on('blockUpdate', viewerBlockUpdate);
+    const addViewerListener = (event, handler, once = false) => {
+      const guarded = (...args) => {
+        if (client !== bot) return;
+        return handler(...args);
+      };
+      if (once) client.once(event, guarded);
+      else client.on(event, guarded);
+      viewerClientDisposers.push(() => { try { client.removeListener(event, guarded); } catch {} });
+    };
+    addViewerListener('chunkColumnLoad', viewerChunk);
+    addViewerListener('move', () => viewerPosition());
+    addViewerListener('entitySpawn', (entity) => viewerEntity(entity, true));
+    addViewerListener('entityMoved', viewerEntity);
+    addViewerListener('entityGone', (entity) => viewerSend({ type: 'entity', entity: { id: entity.id, delete: true } }));
+    addViewerListener('blockUpdate', viewerBlockUpdate);
     // The new client is already spawned when the worker installs it; request a
     // fresh repaint shortly after chunks start decoding.
     scheduleRepaint(50);
-    client.once('chunkColumnLoad', () => scheduleRepaint(25));
+    addViewerListener('chunkColumnLoad', () => scheduleRepaint(25), true);
   }
-  viewer = { attach, stop: viewerStop };
+  viewer = { attach, detach: detachViewerClient, stop: viewerStop };
   // The initial bot was installed before the viewer existed, so attach it here;
   // later generations are attached from installBot(). A generation's listeners
   // live on its own client object, so a soft reset never double-registers them.
@@ -1151,14 +1269,26 @@ function startBotStateGuard() {
 function makeFakeBot() {
   const fake = new EventEmitter();
   fake.username = config.username;
-  fake.entity = { position: { x: 0, y: 64, z: 0 } };
+  fake.isAlive = true;
+  fake.physicsEnabled = true;
+  fake._client = { _fakeProtocol: true };
+  fake.physics = { _fakePhysics: true };
+  fake.entity = { id: 1, name: 'player', position: { x: 0, y: 64, z: 0 } };
+  fake.entities = {
+    1: fake.entity,
+    2: { id: 2, name: 'zombie', type: 'mob', position: { x: 2, y: 64, z: 0 }, metadata: [] },
+    3: { id: 3, name: 'ender_dragon', type: 'mob', position: { x: 10, y: 70, z: 0 }, metadata: Object.assign([], { 9: 200, 16: 3 }) },
+  };
+  fake.players = { [config.username]: { username: config.username, entity: fake.entity } };
+  fake.nearestEntity = (filter) => Object.values(fake.entities).find(e => e !== fake.entity && (!filter || filter(e))) ?? null;
+  fake.attack = (entity) => entity;
   fake.health = 20;
   fake.food = 20;
   fake.inventory = { items: () => [] };
   fake.controlState = {};
   fake.clearControlStates = () => { fake.controlState = {}; };
   fake.setControlState = (name, value) => { fake.controlState[name] = value; };
-  fake.pathfinder = { setGoal: () => {}, isMoving: () => false };
+  fake.pathfinder = { setGoal: () => {}, goto: async () => {}, isMoving: () => false };
   fake.chat = (message) => send({ type: 'fake_chat_broadcast', username: fake.username, message: String(message).slice(0, 4096) });
   fake.fake = {
     mode: 'fake',
@@ -1171,9 +1301,9 @@ function makeFakeBot() {
 }
 
 function snapshot() {
-  return serialize({ mode: config.mode, username: bot.username, position: bot.entity?.position,
-    health: bot.health, food: bot.food, dimension: bot.game?.dimension,
-    inventory: bot.inventory?.items().map(item => ({ name: item.name, count: item.count, slot: item.slot })) ?? [] });
+  return serialize({ mode: config.mode, username: bot?.username, position: bot?.entity?.position,
+    health: bot?.health, food: bot?.food, dimension: bot?.game?.dimension,
+    inventory: bot?.inventory?.items().map(item => ({ name: item.name, count: item.count, slot: item.slot })) ?? [] });
 }
 
 const timerAPI = {};
@@ -1198,7 +1328,7 @@ for (const [name, stop] of [['clearTimeout', clearTimeout], ['clearInterval', cl
 }
 
 const context = vm.createContext({ ...timerAPI, globals: Object.create(null) });
-context.__mcWindowCheck = () => {
+const mcWindowCheck = () => {
   const scope = currentScope;
   if (!scope || scope.aborted) return;
   if (scope.checkDeadline && performance.now() > scope.checkDeadline) {
@@ -1208,6 +1338,39 @@ context.__mcWindowCheck = () => {
     throw error;
   }
 };
+let pendingInvoke = null;
+const invokePending = () => {
+  const call = pendingInvoke;
+  pendingInvoke = null;
+  if (typeof call !== 'function') return undefined;
+  return call();
+};
+const INVOKE_KEY = '__mcInternalInvoke_' + randomUUID().replace(/-/g, '');
+// Lock internal loop-guard and invocation hooks non-writable/non-configurable
+// at context creation time so agent code tampering with globalThis (including
+// Object.freeze(globalThis) or defining non-writable __paperInvoke) cannot
+// disable loop checks or brick subsequent executions.
+Object.defineProperty(context, '__mcWindowCheck', {
+  value: mcWindowCheck,
+  writable: false,
+  configurable: false,
+  enumerable: false,
+});
+Object.defineProperty(context, INVOKE_KEY, {
+  value: invokePending,
+  writable: false,
+  configurable: false,
+  enumerable: false,
+});
+function hooksIntact() {
+  try {
+    const checkDesc = Object.getOwnPropertyDescriptor(context, '__mcWindowCheck');
+    const invokeDesc = Object.getOwnPropertyDescriptor(context, INVOKE_KEY);
+    return checkDesc?.value === mcWindowCheck && invokeDesc?.value === invokePending;
+  } catch {
+    return false;
+  }
+}
 // vm is used for persistent JavaScript globals, never as a security boundary.
 const allowedModules = new Set(modulePolicy(config.lifecycle).allowed);
 const requireAllowed = (name) => {
@@ -1221,6 +1384,7 @@ const requireAllowed = (name) => {
 function retainLeftover(scope) {
   if (!scope.actions.size && !scope.timers.size && !scope.listeners.length) {
     scope.closed = true;
+    leftoverScopes.delete(scope);
     return;
   }
   leftoverScopes.add(scope);
@@ -1255,6 +1419,10 @@ async function execute(message) {
       // rejecting a valid program. Surface the fallback for observability.
       onFallback: reason => stderrEvidence('LOOP_GUARD_FALLBACK', { reason, execution_id: scope.id }),
     });
+    if (!hooksIntact()) {
+      fatalExit('VM internal execution hooks tampered or corrupted');
+      return;
+    }
     const fn = vm.runInContext(`(async function(bot, require, console, globalThis, isCancelled, jobs) {\n${guardedSource}\n})`, context,
       { filename: `execution-${scope.id}.js` });
     // Enforce the synchronous portion of the program inside V8's interruptible
@@ -1263,14 +1431,14 @@ async function execute(message) {
     // still falls back to the supervisor's abort grace.
     const syncBudget = Math.max(10, Math.min(Number(message.timeout_ms) || 60000,
       (Number(message.timeout_ms) || 60000) - 100));
-    context.__paperInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context,
+    pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context,
       () => Boolean(scopes.getStore()?.cancelled || scopes.getStore()?.closed), config.paperSingleProgram === true ? undefined : jobAPI);
     try {
       result = await scopes.run(scope, () => {
         if (config.chatDelivery === 'program_output' && pendingChat.length) {
           for (const item of pendingChat.splice(0, 50)) logger.log('[chat] ' + item.username + ': ' + item.message);
         }
-        return vm.runInContext('__paperInvoke()', context, { timeout: syncBudget });
+        return vm.runInContext(`${INVOKE_KEY}()`, context, { timeout: syncBudget });
       });
     } catch (caught) {
       if (caught && (caught.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || caught.code === 'ERR_EXECUTION_DEADLINE')) {
@@ -1280,7 +1448,7 @@ async function execute(message) {
         error = errorValue(caught);
       }
     } finally {
-      try { delete context.__paperInvoke; } catch {}
+      pendingInvoke = null;
     }
   } catch (caught) {
     error = errorValue(caught);
@@ -1292,7 +1460,6 @@ async function execute(message) {
     drainPendingExecutions();
     return;
   }
-  if (scope.aborted) return;
   completeScope(scope, result, error, timedOut);
   drainPendingExecutions();
 }
@@ -1302,7 +1469,7 @@ function completeScope(scope, result, error, timedOut, options = {}) {
   scope.completed = true;
   if (currentScope === scope) currentScope = null;
   const unfinishedActions = scope.actions.size;
-  const moving = Object.values(bot.controlState ?? {}).some(Boolean) || Boolean(bot.targetDigBlock) || Boolean(bot.pathfinder?.isMoving?.());
+  const moving = Object.values(bot?.controlState ?? {}).some(Boolean) || Boolean(bot?.targetDigBlock) || Boolean(bot?.pathfinder?.isMoving?.());
   let summary;
   let needsReset = false;
   let resetReason = timedOut ? 'timeout' : null;
@@ -1319,7 +1486,7 @@ function completeScope(scope, result, error, timedOut, options = {}) {
     // A registered background task may own movement. Foreground cleanup must not
     // stop it; explicit task cancellation / session fencing owns that lifecycle.
     const backgroundActive = [...jobs.values()].some(job => !job.closed);
-    if (!backgroundActive) try { bot.clearControlStates?.(); bot.pathfinder?.setGoal(null); bot.stopDigging?.(); } catch {}
+    if (!backgroundActive) try { bot?.clearControlStates?.(); bot?.pathfinder?.setGoal(null); bot?.stopDigging?.(); } catch {}
     needsReset = timedOut || unfinishedActions > 0 || (moving && !backgroundActive);
     if (!resetReason) resetReason = unfinishedActions > 0 ? 'unfinished_async_action' : moving && !backgroundActive ? 'unfinished_movement' : null;
   }
@@ -1331,7 +1498,13 @@ function completeScope(scope, result, error, timedOut, options = {}) {
 }
 
 function abortExecution(executionId) {
-  if (!currentScope || currentScope.id !== executionId) return false;
+  if (!currentScope || currentScope.id !== executionId) {
+    // Always acknowledge even if the execution already completed right before
+    // abort_execution arrived, so the server's abortGraceMs watchdog knows the
+    // worker event loop is responsive and does not spuriously hard-kill it.
+    send({ type: 'abort_ack', execution_id: executionId });
+    return false;
+  }
   const scope = currentScope;
   scope.aborted = true;
   currentScope = null;

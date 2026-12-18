@@ -163,6 +163,72 @@ test('consecutive bad ticks fire onRepeated once and a good physicsTick resets t
   assert.ok(repeated[1].consecutive >= CONSECUTIVE_BAD_LIMIT);
 });
 
+test('regression P0-7: repaired ticks followed by apply() + physicsTick still escalate to onRepeated', t => {
+  const bot = makeBot();
+  const prevented = [];
+  const repeated = [];
+  const guard = installPhysicsGuard(bot, {
+    onPrevented: payload => prevented.push(payload),
+    onRepeated: stats => repeated.push(stats),
+  });
+  t.after(() => guard.uninstall());
+
+  // Mirror real Mineflayer tick order: simulatePlayer().apply(bot); emit('physicsTick').
+  bot.__nextState = () => badState(bot);
+  for (let tick = 0; tick < CONSECUTIVE_BAD_LIMIT; tick += 1) {
+    const out = bot.physics.simulatePlayer({}, {});
+    out.apply(bot);
+    bot.emit('physicsTick');
+  }
+  assert.equal(prevented.length, CONSECUTIVE_BAD_LIMIT);
+  assert.equal(repeated.length, 1, 'consecutive repaired NaN ticks must escalate even when physicsTick fires each tick');
+  assert.equal(repeated[0].consecutive, CONSECUTIVE_BAD_LIMIT);
+
+  // A genuine finite tick (simulatePlayer clean -> apply -> physicsTick) resets the episode.
+  bot.__nextState = () => ({
+    pos: new FakeVec3(1, 64, 1),
+    vel: new FakeVec3(0, 0, 0),
+    yaw: 0.5,
+    pitch: 0.25,
+    onGround: true,
+    apply(target) {
+      target.entity.position = this.pos;
+      target.entity.velocity = this.vel;
+    },
+  });
+  const clean = bot.physics.simulatePlayer({}, {});
+  clean.apply(bot);
+  bot.emit('physicsTick');
+  assert.equal(guard.stats().consecutive, 0);
+  assert.equal(guard.stats().repeatedFired, false);
+
+  // Intermittent NaN (1 bad tick, 1 good tick) still reaches BAD_WINDOW_LIMIT (10/60s).
+  for (let i = 0; i < 10; i += 1) {
+    bot.__nextState = () => badState(bot);
+    const bad = bot.physics.simulatePlayer({}, {});
+    bad.apply(bot);
+    bot.emit('physicsTick');
+    if (i < 9) {
+      bot.__nextState = () => ({
+        pos: new FakeVec3(1, 64, 1),
+        vel: new FakeVec3(0, 0, 0),
+        yaw: 0.5,
+        pitch: 0.25,
+        onGround: true,
+        apply(target) {
+          target.entity.position = this.pos;
+          target.entity.velocity = this.vel;
+        },
+      });
+      const ok = bot.physics.simulatePlayer({}, {});
+      ok.apply(bot);
+      bot.emit('physicsTick');
+    }
+  }
+  assert.equal(repeated.length, 2, '10 intermittent repaired ticks in 60s must escalate via BAD_WINDOW_LIMIT');
+  assert.equal(repeated[1].inWindow, 10);
+});
+
 test('nonfinite simulate output with no last-good state escalates immediately', () => {
   // First-tick corruption with no finite state to restore: the bad PlayerState
   // is about to be applied, so the guard must escalate immediately. For a

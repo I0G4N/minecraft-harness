@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  resolveTrackedEntity,
   isTrackedEntity,
   assertAttackable,
   installAttackGuard,
@@ -52,6 +53,57 @@ test('installAttackGuard blocks invalid targets before use_entity and uninstalls
   assert.equal(bot.attack === original, false);
   dispose();
   assert.equal(bot.attack, original, 'uninstall restores the original attack method');
+});
+
+test('P0-8: cloned snapshot entities resolve to live tracked entity and bypass 6.5m clamp for ender_dragon and end_crystal', () => {
+  const { bot, writes } = makeBot();
+  const dragon = { id: 20, name: 'ender_dragon', type: 'mob', position: { x: 12, y: 70, z: 0 }, metadata: Object.assign([], { 9: 200, 16: 3 }) };
+  const crystal = { id: 21, name: 'end_crystal', type: 'object', position: { x: 0, y: 72, z: 0 } };
+  const droppedItem = { id: 22, name: 'item', type: 'object', position: { x: 1, y: 64, z: 0 } };
+  const xpOrb = { id: 23, name: 'experience_orb', type: 'orb', position: { x: 1, y: 64, z: 0 } };
+  const arrow = { id: 24, name: 'arrow', type: 'projectile', position: { x: 1, y: 64, z: 0 } };
+  const nanMob = { id: 25, name: 'zombie', type: 'mob', position: { x: Number.NaN, y: 64, z: 0 } };
+  bot.entities[20] = dragon;
+  bot.entities[21] = crystal;
+  bot.entities[22] = droppedItem;
+  bot.entities[23] = xpOrb;
+  bot.entities[24] = arrow;
+  bot.entities[25] = nanMob;
+
+  const dispose = installAttackGuard(bot);
+  try {
+    // Snapshot clones from makeAgentFacingBot resolve to live entity references.
+    const zombieSnapshot = { ...bot.entities[9], position: { ...bot.entities[9].position } };
+    assert.equal(resolveTrackedEntity(bot, zombieSnapshot), bot.entities[9]);
+    assert.equal(isTrackedEntity(bot, zombieSnapshot), true);
+    bot.attack(zombieSnapshot);
+    assert.equal(writes.at(-1).target, bot.entities[9], 'original attack must receive the LIVE entity');
+
+    // Paper #21: Ender Dragon (>6.5m center) and End Crystal (>6.5m center) must be attackable.
+    const dragonSnapshot = { ...dragon, position: { ...dragon.position }, metadata: dragon.metadata.slice() };
+    const crystalSnapshot = { ...crystal, position: { ...crystal.position } };
+    bot.attack(dragonSnapshot);
+    assert.equal(writes.at(-1).target, dragon);
+    bot.attack(crystalSnapshot);
+    assert.equal(writes.at(-1).target, crystal);
+
+    // Snapshot of self is still rejected as self-attack.
+    const selfSnapshot = { ...bot.entity, position: { ...bot.entity.position } };
+    assert.throws(() => bot.attack(selfSnapshot), /cannot attack self/);
+
+    // Vanilla/Paper kick entity types must be rejected locally.
+    assert.throws(() => bot.attack(droppedItem), /non-attackable/);
+    assert.throws(() => bot.attack(xpOrb), /non-attackable/);
+    assert.throws(() => bot.attack(arrow), /non-attackable/);
+
+    // Non-finite positions must never silently bypass validation.
+    assert.throws(() => bot.attack(nanMob), /finite/);
+    assert.throws(() => bot.attack({ ...zombieSnapshot, position: { x: Number.NaN, y: 64, z: 0 } }), /non-finite/);
+    bot.entity.position.x = Number.NaN;
+    assert.throws(() => bot.attack(dragonSnapshot), /finite/);
+  } finally {
+    dispose();
+  }
 });
 
 test('dead bots do not send position/position_look/flying packets, but keep teleport_confirm', () => {

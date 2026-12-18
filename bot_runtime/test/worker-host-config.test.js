@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildContainerCreateArgs,
+  containerEngineEnv,
   copySafeWorkerConfig,
+  DEFAULT_WORKER_NPROC_LIMIT,
+  normalizeSocketPath,
   PHYSICS_STALL_MS_DEFAULT,
   PHYSICS_STALL_MS_MAX,
   PHYSICS_STALL_MS_MIN,
+  resolveSandboxRuntime,
   SAFE_WORKER_FIELDS,
 } from '../src/worker-host.js';
 
@@ -58,4 +63,90 @@ test('a non-object worker configuration is rejected', () => {
   for (const value of [null, undefined, 'worker', 42, []]) {
     assert.throws(() => copySafeWorkerConfig(value, fixed), /object/i);
   }
+});
+
+test('containerEngineEnv preserves rootless Podman env and strips secrets', () => {
+  const source = {
+    PATH: '/usr/local/bin:/usr/bin',
+    DOCKER_HOST: 'unix:///var/run/docker.sock',
+    HOME: '/home/logan',
+    XDG_RUNTIME_DIR: '/run/user/1004',
+    XDG_CONFIG_HOME: '/home/logan/.config',
+    XDG_DATA_HOME: '/home/logan/.local/share',
+    CONTAINER_HOST: 'unix:///run/user/1004/podman/podman.sock',
+    CONTAINERS_CONF: '/etc/containers/containers.conf',
+    CONTAINERS_STORAGE_CONF: '/etc/containers/storage.conf',
+    TMPDIR: '/ssd_data1/users/logan/tmp',
+    WORKER_HOST_TOKEN: 'super-secret-token-value',
+    OPENAI_API_KEY: 'sk-secret',
+  };
+  const dockerEnv = containerEngineEnv('docker', source);
+  assert.deepEqual(dockerEnv, { PATH: source.PATH, DOCKER_HOST: source.DOCKER_HOST });
+
+  const podmanEnv = containerEngineEnv('podman', source);
+  assert.equal(podmanEnv.PATH, source.PATH);
+  assert.equal(podmanEnv.HOME, source.HOME);
+  assert.equal(podmanEnv.XDG_RUNTIME_DIR, source.XDG_RUNTIME_DIR);
+  assert.equal(podmanEnv.XDG_CONFIG_HOME, source.XDG_CONFIG_HOME);
+  assert.equal(podmanEnv.XDG_DATA_HOME, source.XDG_DATA_HOME);
+  assert.equal(podmanEnv.CONTAINER_HOST, source.CONTAINER_HOST);
+  assert.equal(podmanEnv.CONTAINERS_CONF, source.CONTAINERS_CONF);
+  assert.equal(podmanEnv.CONTAINERS_STORAGE_CONF, source.CONTAINERS_STORAGE_CONF);
+  assert.equal(podmanEnv.TMPDIR, source.TMPDIR);
+  assert.equal(podmanEnv.WORKER_HOST_TOKEN, undefined);
+  assert.equal(podmanEnv.OPENAI_API_KEY, undefined);
+  assert.equal(podmanEnv.DOCKER_HOST, undefined);
+
+  assert.throws(() => containerEngineEnv('nerdctl', source), /docker or podman/);
+});
+
+test('buildContainerCreateArgs emits Docker/Podman read-only, runsc, and P1-33 nproc ulimit flags', () => {
+  const baseConfig = {
+    containerEngine: 'docker',
+    maxWorkerMemory: '512m',
+    sandboxRuntime: '',
+    nprocLimit: DEFAULT_WORKER_NPROC_LIMIT,
+    viewerPort: 0,
+    workerIp: '172.24.0.11',
+    network: 'mc_worker1',
+    image: 'minecraft-harness-worker:research',
+  };
+  const safeWorker = copySafeWorkerConfig(workerConfig(), fixed);
+
+  // Docker + default (runc): --pids-limit 64, no --read-only-tmpfs=false.
+  const dockerDefault = buildContainerCreateArgs(baseConfig, { name: 'w1', label: 'l=1', safeWorker });
+  assert.equal(dockerDefault[0], 'create');
+  assert.ok(dockerDefault.includes('--pids-limit'));
+  assert.ok(!dockerDefault.includes('--read-only-tmpfs=false'));
+  assert.ok(!dockerDefault.includes('--ulimit'));
+
+  // Docker + runsc: omits --pids-limit, adds --ulimit nproc=256:256 and --runtime runsc after create.
+  const dockerRunsc = buildContainerCreateArgs({ ...baseConfig, sandboxRuntime: 'runsc' }, { name: 'w1', label: 'l=1', safeWorker });
+  assert.equal(dockerRunsc[0], 'create');
+  assert.ok(!dockerRunsc.includes('--pids-limit'));
+  assert.equal(dockerRunsc[dockerRunsc.indexOf('--ulimit') + 1], 'nproc=256:256');
+  assert.equal(dockerRunsc[dockerRunsc.indexOf('--runtime') + 1], 'runsc');
+
+  // Podman + default (crun): adds --read-only-tmpfs=false + --pids-limit 64.
+  const podmanDefault = buildContainerCreateArgs({ ...baseConfig, containerEngine: 'podman' }, { name: 'w1', label: 'l=1', safeWorker });
+  assert.equal(podmanDefault[0], 'create');
+  assert.ok(podmanDefault.includes('--read-only-tmpfs=false'));
+  assert.ok(podmanDefault.includes('--pids-limit'));
+
+  // Podman + runsc: global --runtime /usr/local/bin/runsc --runtime-flag=ignore-cgroups BEFORE create + --ulimit nproc=128:128.
+  const podmanRunsc = buildContainerCreateArgs(
+    { ...baseConfig, containerEngine: 'podman', sandboxRuntime: 'runsc', nprocLimit: 128 },
+    { name: 'w1', label: 'l=1', safeWorker, existsSyncFn: p => p === '/usr/local/bin/runsc' },
+  );
+  const createIndex = podmanRunsc.indexOf('create');
+  assert.equal(createIndex, 3);
+  assert.deepEqual(podmanRunsc.slice(0, 3), ['--runtime', '/usr/local/bin/runsc', '--runtime-flag=ignore-cgroups']);
+  assert.ok(podmanRunsc.includes('--read-only-tmpfs=false'));
+  assert.ok(!podmanRunsc.includes('--pids-limit'));
+  assert.equal(podmanRunsc[podmanRunsc.indexOf('--ulimit') + 1], 'nproc=128:128');
+
+  assert.equal(resolveSandboxRuntime('podman', 'runsc', () => false), 'runsc');
+  assert.equal(normalizeSocketPath('unix:///tmp/mc-worker.sock'), '/tmp/mc-worker.sock');
+  assert.equal(normalizeSocketPath('/tmp/mc-worker.sock'), '/tmp/mc-worker.sock');
+  assert.throws(() => normalizeSocketPath('relative.sock'), /absolute path/);
 });

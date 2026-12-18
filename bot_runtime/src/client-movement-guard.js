@@ -27,47 +27,98 @@
 
 const MOVEMENT_PACKETS = new Set(['position', 'position_look', 'flying']);
 const ATTACK_RANGE = 6.5;
+// Vanilla/Paper 1.20.4 disconnects with `invalid_entity_attacked` if a client
+// sends `use_entity` (attack) for items, experience orbs, arrows, or self.
+const UNATTACKABLE_ENTITY_NAMES = new Set([
+  'item',
+  'xp_orb',
+  'experience_orb',
+  'arrow',
+  'spectral_arrow',
+  'trident',
+]);
+const UNATTACKABLE_ENTITY_TYPES = new Set(['orb']);
+// Large/multipart entities whose center can be > 6.5m from player feet while
+// still in legitimate melee range (e.g. 16x8x16 Ender Dragon head/wings and
+// End Crystals hit from below per arXiv:2610.22319v1 Fig. 11). Vanilla/Paper
+// silently ignores out-of-range attacks without kicking.
+const RANGE_EXEMPT_ENTITY_NAMES = new Set([
+  'ender_dragon',
+  'end_crystal',
+  'ender_crystal',
+]);
 
 function finitePoint(point) {
-  return point && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z);
+  return Boolean(point) && typeof point === 'object'
+    && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z);
+}
+
+/**
+ * Resolve an entity (either a live Mineflayer Entity or a cloned agent-facing
+ * snapshot from `bot.entities`/`bot.players`/`bot.nearestEntity`) to the live
+ * tracked entity in `bot.entities`. Rejects stale/recycled IDs whose identity
+ * fields (`uuid`, `name`, `type`) no longer match the live entity.
+ */
+export function resolveTrackedEntity(bot, entity) {
+  if (!bot || !entity || typeof entity !== 'object' || !Number.isInteger(entity.id)) return null;
+  const tracked = bot.entities?.[entity.id];
+  if (!tracked || typeof tracked !== 'object') return null;
+  if (tracked === entity) return tracked;
+  if (entity.uuid !== tracked.uuid) return null;
+  if (entity.name !== tracked.name) return null;
+  if (entity.type !== tracked.type) return null;
+  return tracked;
 }
 
 export function isTrackedEntity(bot, entity) {
-  if (!bot || !entity || typeof entity !== 'object' || !Number.isInteger(entity.id)) return false;
-  const tracked = bot.entities?.[entity.id];
-  return Boolean(tracked) && tracked === entity;
+  return resolveTrackedEntity(bot, entity) !== null;
 }
 
 export function assertAttackable(bot, target) {
   if (!target || typeof target !== 'object') throw new TypeError('attack requires an entity object');
   if (!Number.isInteger(target.id)) throw new TypeError('attack requires an entity with a numeric id');
-  if (!isTrackedEntity(bot, target)) throw new Error('attack target is not a live tracked entity');
+  const live = resolveTrackedEntity(bot, target);
+  if (!live) throw new Error('attack target is not a live tracked entity');
   if (bot.isAlive === false) throw new Error('cannot attack while dead');
   const self = bot.entity;
-  if (self && (target === self || target.id === self.id)) throw new Error('cannot attack self');
+  if (self && (live === self || live.id === self.id)) throw new Error('cannot attack self');
+  const entityName = typeof live.name === 'string' ? live.name.toLowerCase() : '';
+  const entityType = typeof live.type === 'string' ? live.type.toLowerCase() : '';
+  if (UNATTACKABLE_ENTITY_NAMES.has(entityName) || UNATTACKABLE_ENTITY_TYPES.has(entityType)) {
+    throw new Error(`cannot attack non-attackable entity (${live.name ?? live.type})`);
+  }
   const selfPosition = self?.position;
-  const targetPosition = target.position;
-  if (finitePoint(selfPosition) && finitePoint(targetPosition)) {
+  const targetPosition = live.position;
+  if (!finitePoint(selfPosition) || !finitePoint(targetPosition)) {
+    throw new Error('attack requires finite entity positions');
+  }
+  if (target.position !== undefined && !finitePoint(target.position)) {
+    throw new Error('attack target snapshot has non-finite position');
+  }
+  if (!RANGE_EXEMPT_ENTITY_NAMES.has(entityName)) {
     const dx = targetPosition.x - selfPosition.x;
     const dy = targetPosition.y - selfPosition.y;
     const dz = targetPosition.z - selfPosition.z;
-    if (Math.sqrt(dx * dx + dy * dy + dz * dz) > ATTACK_RANGE) {
+    const hitboxPad = (Number.isFinite(live.width) && live.width > 0 ? live.width / 2 : 0)
+      + (Number.isFinite(live.height) && live.height > 0 ? live.height / 2 : 0);
+    if (Math.sqrt(dx * dx + dy * dy + dz * dz) > ATTACK_RANGE + hitboxPad) {
       throw new Error('attack target is out of reach');
     }
   }
-  return target;
+  return live;
 }
 
 /**
  * Wrap `bot.attack` (and therefore the agent-facing proxy) with target
- * validation. Returns a disposer.
+ * validation. Always passes the resolved live entity to the underlying
+ * Mineflayer `attack()` implementation. Returns a disposer.
  */
 export function installAttackGuard(bot) {
   if (!bot || typeof bot.attack !== 'function') return () => {};
   const original = bot.attack;
   const guardedAttack = function guardedAttack(target) {
-    assertAttackable(bot, target);
-    return original.call(this, target);
+    const live = assertAttackable(bot, target);
+    return original.call(this, live);
   };
   bot.attack = guardedAttack;
   return () => {

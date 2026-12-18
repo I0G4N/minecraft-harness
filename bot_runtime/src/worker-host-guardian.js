@@ -3,15 +3,25 @@
 import { spawn } from 'node:child_process';
 const id = process.env.WORKER_HOST_GUARD_ID;
 const timeoutMs = Number(process.env.WORKER_HOST_GUARD_MS ?? 10000);
-if (!/^[A-Za-z0-9_-]{1,48}$/.test(id ?? '') || !Number.isSafeInteger(timeoutMs) || timeoutMs < 100) process.exit(79);
+const engine = process.env.CONTAINER_ENGINE || 'docker';
+if (!/^[A-Za-z0-9_-]{1,48}$/.test(id ?? '') || !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || (engine !== 'docker' && engine !== 'podman')) process.exit(79);
 let last = performance.now(); let stopping = false;
 function command(args) {
   return new Promise((resolve, reject) => {
-    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    let output = ''; const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Docker guardian deadline')); }, 15000);
+    const child = spawn(engine, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    let output = '';
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(reject, new Error(`${engine} guardian deadline`)); }, 15000);
     child.stdout.on('data', chunk => { output = (output + chunk).slice(-65536); });
-    child.on('error', error => { clearTimeout(timer); reject(error); });
-    child.on('exit', code => { clearTimeout(timer); code === 0 ? resolve(output) : reject(new Error('Docker guardian operation failed')); });
+    child.once('error', error => finish(reject, error));
+    // Resolve on 'close' (not 'exit') so stdout has fully flushed before reading container IDs.
+    child.once('close', code => code === 0 ? finish(resolve, output) : finish(reject, new Error(`${engine} guardian operation failed`)));
   });
 }
 async function fence() {

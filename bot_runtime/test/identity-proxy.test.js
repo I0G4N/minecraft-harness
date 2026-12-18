@@ -86,15 +86,35 @@ test('movement sanitizer rejects non-finite and truncated position packets', () 
   assert.equal(inspectMovement(far, 1, 'position').reason, 'out-of-range');
 
   assert.equal(inspectMovement(Buffer.alloc(5), 1, 'position').reason, 'truncated');
+
+  const lookOk = Buffer.alloc(10);
+  lookOk.writeFloatBE(45, 1); lookOk.writeFloatBE(-10, 5); lookOk[9] = 1;
+  assert.equal(inspectMovement(lookOk, 1, 'look'), null);
+  const lookNan = Buffer.from(lookOk); lookNan.writeFloatBE(NaN, 1);
+  assert.equal(inspectMovement(lookNan, 1, 'look').reason, 'nonfinite');
+
+  const vehicleOk = Buffer.alloc(33);
+  vehicleOk.writeDoubleBE(10, 1); vehicleOk.writeDoubleBE(64, 9); vehicleOk.writeDoubleBE(-5, 17);
+  vehicleOk.writeFloatBE(0, 25); vehicleOk.writeFloatBE(0, 29);
+  assert.equal(inspectMovement(vehicleOk, 1, 'vehicle_move'), null);
+  const vehicleInf = Buffer.from(vehicleOk); vehicleInf.writeFloatBE(Infinity, 29);
+  assert.equal(inspectMovement(vehicleInf, 1, 'vehicle_move').reason, 'nonfinite');
 });
 
 
-test('serverbound chat strings over 256 bytes are rejected before the server', () => {
-  const ok = Buffer.concat([varint(256), Buffer.alloc(256)]);
+test('serverbound chat strings validate UTF-16 length and reject illegal MC characters', () => {
+  const ok = Buffer.concat([varint(256), Buffer.alloc(256, 0x61)]);
   assert.equal(inspectChat(ok, 0, 'chat_message'), null);
-  const long = Buffer.concat([varint(257), Buffer.alloc(257)]);
+  const cjk = '龙'.repeat(100); // 100 UTF-16 code units, 300 UTF-8 bytes
+  const cjkBuf = Buffer.concat([varint(Buffer.byteLength(cjk)), Buffer.from(cjk, 'utf8')]);
+  assert.equal(inspectChat(cjkBuf, 0, 'chat_message'), null);
+  const long = Buffer.concat([varint(257), Buffer.alloc(257, 0x61)]);
   assert.deepEqual(inspectChat(long, 0, 'chat_message'), { reason: 'string-too-long', length: 257 });
-  const short = Buffer.concat([varint(10), Buffer.alloc(3)]);
+  for (const badText of ['hi§c', 'line1\nline2', 'cr\rhere', 'nul\0byte', 'del\x7f']) {
+    const buf = Buffer.concat([varint(Buffer.byteLength(badText)), Buffer.from(badText, 'utf8')]);
+    assert.equal(inspectChat(buf, 0, 'chat_message').reason, 'illegal-character');
+  }
+  const short = Buffer.concat([varint(10), Buffer.alloc(3, 0x61)]);
   assert.deepEqual(inspectChat(short, 0, 'chat_command'), { reason: 'truncated', length: 10 });
   assert.equal(inspectChat(long, 0, 'position'), null);
 });

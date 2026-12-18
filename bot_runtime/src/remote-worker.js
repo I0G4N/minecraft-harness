@@ -2,13 +2,29 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 
-function parseEndpoint(value) {
+export function parseEndpoint(value) {
+  if (typeof value !== 'string' || !value) throw new Error('Remote worker endpoint must be tcp://host:port or unix:///path');
   const url = new URL(value);
-  if (url.protocol !== 'tcp:' || !url.hostname || !url.port || url.username || url.password || (url.pathname && url.pathname !== '/') || url.search || url.hash) throw new Error('Remote worker endpoint must be tcp://host:port');
-  return { host: url.hostname, port: Number(url.port) };
+  if (url.protocol === 'tcp:') {
+    if (!url.hostname || !url.port || url.username || url.password || (url.pathname && url.pathname !== '/') || url.search || url.hash) {
+      throw new Error('Remote worker endpoint must be tcp://host:port');
+    }
+    return { host: url.hostname, port: Number(url.port) };
+  }
+  if (url.protocol === 'unix:') {
+    if (url.hostname || url.port || url.username || url.password || url.search || url.hash) {
+      throw new Error('Remote worker unix endpoint must be unix:///absolute/path');
+    }
+    const socketPath = decodeURIComponent(url.pathname);
+    if (!socketPath.startsWith('/') || socketPath.length < 2 || socketPath.includes('\0')) {
+      throw new Error('Remote worker unix endpoint must be unix:///absolute/path');
+    }
+    return { path: socketPath };
+  }
+  throw new Error('Remote worker endpoint must be tcp://host:port or unix:///path');
 }
 
-export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, agentId, watchdogMs }) {
+export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, agentId, watchdogMs, confirmTimeoutMs }) {
   const address = parseEndpoint(endpoint);
   if (typeof token !== 'string' || token.length < 16) throw new Error('Remote worker host token too short');
   const child = new EventEmitter();
@@ -30,9 +46,10 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
     clearInterval(pulse); socket?.destroy();
     child.emit('exit', code, signal);
   }
-  function open(message, onFrame, onClose) {
+  function open(message, onFrame, onClose, { emitError = true } = {}) {
     const connection = net.createConnection(address);
-    connection.setNoDelay(true); connection.setEncoding('utf8'); let buffer = '';
+    if (!address.path) connection.setNoDelay(true);
+    connection.setEncoding('utf8'); let buffer = '';
     connection.once('connect', () => connection.write(JSON.stringify(message) + '\n'));
     connection.on('data', chunk => {
       buffer += chunk.toString('utf8');
@@ -43,22 +60,25 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
         try { onFrame(JSON.parse(line)); } catch (error) { connection.destroy(error); }
       }
     });
-    connection.on('error', error => { if (!stopped) child.emit('error', error); });
+    connection.on('error', error => { if (emitError && !stopped) child.emit('error', error); });
     connection.once('close', onClose);
     return connection;
   }
   async function confirmStopped() {
     if (stopped) return;
     if (confirmPromise) return confirmPromise;
-    confirmPromise = (async () => {
-      const deadline = performance.now() + Math.max(15000, watchdogMs + 5000);
+    const promise = (async () => {
+      const timeoutBudget = Number.isFinite(confirmTimeoutMs) && confirmTimeoutMs > 0
+        ? confirmTimeoutMs
+        : Math.max(15000, watchdogMs + 5000);
+      const deadline = performance.now() + timeoutBudget;
       while (!stopped && performance.now() < deadline) {
         const answer = await new Promise(resolve => {
           let probe;
           const timer = setTimeout(() => { probe.destroy(); resolve(null); }, 1000);
           probe = open({ type: 'status', token, connection_id: child.connectionId, agent_id: agentId }, message => {
             clearTimeout(timer); probe.end(); resolve(message);
-          }, () => { clearTimeout(timer); resolve(null); });
+          }, () => { clearTimeout(timer); resolve(null); }, { emitError: false });
         });
         if (answer?.type === 'stopped' && answer.confirmed_stopped === true) { exited(answer.code ?? 0, answer.signal ?? null); return; }
         if (answer?.type === 'active') {
@@ -70,7 +90,11 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
       }
       if (!stopped) throw new Error('Remote launcher could not confirm sandbox removal; recreation forbidden');
     })();
-    return confirmPromise;
+    confirmPromise = promise;
+    // Never permanently cache a rejected confirmation so subsequent stop/close
+    // attempts can recover after a transient launcher outage.
+    promise.catch(() => { if (confirmPromise === promise) confirmPromise = null; });
+    return promise;
   }
   child.send = (message, callback) => {
     try {
@@ -84,11 +108,13 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
   child.stop = () => {
     if (stopped) return Promise.resolve();
     if (stopPromise) return stopPromise;
-    stopPromise = (async () => {
+    const promise = (async () => {
       try { write({ type: 'stop' }); } catch {}
       await confirmStopped();
     })();
-    return stopPromise;
+    stopPromise = promise;
+    promise.catch(() => { if (stopPromise === promise) stopPromise = null; });
+    return promise;
   };
   child.disconnect = () => socket?.destroy();
   child.kill = () => { child.stop().catch(error => child.emit('error', error)); return true; };
@@ -104,7 +130,7 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
     else if (message.type === 'error') child.emit('error', new Error(String(message.error).slice(0, 4096)));
   }, () => {
     disconnected = true; child.connected = false; clearInterval(pulse);
-    if (!stopped) {
+    if (!stopped && !stopPromise) {
       child.emit('error', new Error('Remote control channel closed; sandbox state requires confirmation'));
       confirmStopped().catch(error => child.emit('error', error));
     }
