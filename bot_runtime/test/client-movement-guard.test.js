@@ -7,17 +7,18 @@ import {
   assertAttackable,
   installAttackGuard,
   installDeathMovementSuppression,
+  normalizeAttackGuardMode,
 } from '../src/client-movement-guard.js';
 
 function makeBot() {
   const writes = [];
   const bot = {
     isAlive: true,
-    entity: { id: 7, position: { x: 0, y: 64, z: 0 } },
+    entity: { id: 7, name: 'player', type: 'player', position: { x: 0, y: 64, z: 0 } },
     entities: {
       7: undefined, // filled below
-      9: { id: 9, name: 'zombie', position: { x: 2, y: 64, z: 0 } },
-      10: { id: 10, name: 'far', position: { x: 100, y: 64, z: 0 } },
+      9: { id: 9, name: 'zombie', type: 'mob', position: { x: 2, y: 64, z: 0 } },
+      10: { id: 10, name: 'far', type: 'mob', position: { x: 100, y: 64, z: 0 } },
     },
     _client: {
       write(name, params) { writes.push({ name, params }); return true; },
@@ -28,40 +29,73 @@ function makeBot() {
   return { bot, writes };
 }
 
-test('tracked entity validation rejects stale/self/out-of-range targets', () => {
+test('tracked entity validation throws only for Vanilla kick conditions; vanished/dead/out-of-range never throw', () => {
   const { bot } = makeBot();
   assert.equal(isTrackedEntity(bot, bot.entities[9]), true);
   assert.equal(isTrackedEntity(bot, { id: 9, name: 'stale' }), false);
+
+  // Hard invalid / Vanilla invalid_entity_attacked kick conditions still throw.
   assert.throws(() => assertAttackable(bot, null), TypeError);
   assert.throws(() => assertAttackable(bot, { id: '9' }), TypeError);
-  assert.throws(() => assertAttackable(bot, { id: 9, name: 'stale' }), /not a live tracked/);
-  bot.isAlive = false;
-  assert.throws(() => assertAttackable(bot, bot.entities[9]), /cannot attack while dead/);
-  bot.isAlive = true;
   assert.throws(() => assertAttackable(bot, bot.entity), /cannot attack self/);
-  assert.throws(() => assertAttackable(bot, { id: 7, name: 'self-copy', position: bot.entity.position }), /not a live tracked/);
-  assert.throws(() => assertAttackable(bot, bot.entities[10]), /out of reach/);
+  assert.throws(() => assertAttackable(bot, { id: 7, name: 'self-copy', position: bot.entity.position }), /cannot attack self/);
+
+  // Vanished / just-despawned / stale target and dead bot silently return null (no-op).
+  assert.equal(assertAttackable(bot, { id: 9, name: 'stale' }), null);
+  assert.equal(assertAttackable(bot, { id: 999, name: 'despawned_zombie', type: 'mob' }), null);
+  bot.isAlive = false;
+  assert.equal(assertAttackable(bot, bot.entities[9]), null);
+  bot.isAlive = true;
+
+  // Out-of-range live targets (e.g. knockback / Enderman teleport) NEVER throw locally.
+  assert.equal(assertAttackable(bot, bot.entities[10]), bot.entities[10]);
   assert.equal(assertAttackable(bot, bot.entities[9]), bot.entities[9]);
 });
 
-test('installAttackGuard blocks invalid targets before use_entity and uninstalls cleanly', () => {
-  const { bot } = makeBot();
+test('installAttackGuard silently no-ops vanished/dead targets, passes through out-of-range, supports mode=off, and uninstalls cleanly', () => {
+  const { bot, writes } = makeBot();
   const original = bot.attack;
   const dispose = installAttackGuard(bot);
-  assert.throws(() => bot.attack({ id: 9, name: 'stale' }), /not a live tracked/);
+
+  // Vanished / stale entity returns undefined silently without calling original.
+  assert.equal(bot.attack({ id: 9, name: 'stale' }), undefined);
+  assert.equal(bot.attack({ id: 404, name: 'zombie', type: 'mob' }), undefined);
+  assert.equal(writes.length, 0);
+
+  // Dead bot returns undefined silently without calling original.
+  bot.isAlive = false;
+  assert.equal(bot.attack(bot.entities[9]), undefined);
+  assert.equal(writes.length, 0);
+  bot.isAlive = true;
+
+  // In-range and out-of-range live entities pass live entity to original.
   bot.attack(bot.entities[9]);
+  assert.equal(writes.at(-1).target, bot.entities[9]);
+  bot.attack(bot.entities[10]);
+  assert.equal(writes.at(-1).target, bot.entities[10]);
+
   assert.equal(bot.attack === original, false);
   dispose();
   assert.equal(bot.attack, original, 'uninstall restores the original attack method');
+
+  // mode: 'off' leaves bot.attack completely untouched.
+  const disposeOff = installAttackGuard(bot, { mode: 'off' });
+  assert.equal(bot.attack, original);
+  disposeOff();
+  assert.equal(normalizeAttackGuardMode('anti_kick'), 'anti_kick');
+  assert.equal(normalizeAttackGuardMode('off'), 'off');
+  assert.throws(() => normalizeAttackGuardMode('invalid'), /Invalid ATTACK_GUARD_MODE/);
 });
 
-test('P0-8: cloned snapshot entities resolve to live tracked entity and bypass 6.5m clamp for ender_dragon and end_crystal', () => {
+test('P0-8: snapshot and live-proxy entities resolve to live tracked entity and block only Vanilla kick targets', () => {
   const { bot, writes } = makeBot();
   const dragon = { id: 20, name: 'ender_dragon', type: 'mob', position: { x: 12, y: 70, z: 0 }, metadata: Object.assign([], { 9: 200, 16: 3 }) };
   const crystal = { id: 21, name: 'end_crystal', type: 'object', position: { x: 0, y: 72, z: 0 } };
   const droppedItem = { id: 22, name: 'item', type: 'object', position: { x: 1, y: 64, z: 0 } };
   const xpOrb = { id: 23, name: 'experience_orb', type: 'orb', position: { x: 1, y: 64, z: 0 } };
   const arrow = { id: 24, name: 'arrow', type: 'projectile', position: { x: 1, y: 64, z: 0 } };
+  const spectralArrow = { id: 26, name: 'spectral_arrow', type: 'projectile', position: { x: 1, y: 64, z: 0 } };
+  const trident = { id: 27, name: 'trident', type: 'projectile', position: { x: 1, y: 64, z: 0 } };
   const nanMob = { id: 25, name: 'zombie', type: 'mob', position: { x: Number.NaN, y: 64, z: 0 } };
   bot.entities[20] = dragon;
   bot.entities[21] = crystal;
@@ -69,15 +103,21 @@ test('P0-8: cloned snapshot entities resolve to live tracked entity and bypass 6
   bot.entities[23] = xpOrb;
   bot.entities[24] = arrow;
   bot.entities[25] = nanMob;
+  bot.entities[26] = spectralArrow;
+  bot.entities[27] = trident;
 
   const dispose = installAttackGuard(bot);
   try {
-    // Snapshot clones from makeAgentFacingBot resolve to live entity references.
+    // Snapshot clones and read-only proxies resolve to live entity references.
     const zombieSnapshot = { ...bot.entities[9], position: { ...bot.entities[9].position } };
+    const zombieProxy = new Proxy(bot.entities[9], { set: () => false });
     assert.equal(resolveTrackedEntity(bot, zombieSnapshot), bot.entities[9]);
+    assert.equal(resolveTrackedEntity(bot, zombieProxy), bot.entities[9]);
     assert.equal(isTrackedEntity(bot, zombieSnapshot), true);
     bot.attack(zombieSnapshot);
     assert.equal(writes.at(-1).target, bot.entities[9], 'original attack must receive the LIVE entity');
+    bot.attack(zombieProxy);
+    assert.equal(writes.at(-1).target, bot.entities[9], 'original attack must receive the LIVE entity from proxy');
 
     // Paper #21: Ender Dragon (>6.5m center) and End Crystal (>6.5m center) must be attackable.
     const dragonSnapshot = { ...dragon, position: { ...dragon.position }, metadata: dragon.metadata.slice() };
@@ -95,6 +135,8 @@ test('P0-8: cloned snapshot entities resolve to live tracked entity and bypass 6
     assert.throws(() => bot.attack(droppedItem), /non-attackable/);
     assert.throws(() => bot.attack(xpOrb), /non-attackable/);
     assert.throws(() => bot.attack(arrow), /non-attackable/);
+    assert.throws(() => bot.attack(spectralArrow), /non-attackable/);
+    assert.throws(() => bot.attack(trident), /non-attackable/);
 
     // Non-finite positions must never silently bypass validation.
     assert.throws(() => bot.attack(nanMob), /finite/);

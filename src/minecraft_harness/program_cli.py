@@ -15,6 +15,42 @@ import uuid
 import httpx
 
 
+_PENDING_STATUSES = frozenset({"queued", "accepted", "running"})
+
+
+def _resolve_wait_ms(args) -> int:
+    wait_ms = getattr(args, "wait_ms", None)
+    if args.command == "exec":
+        if wait_ms is None:
+            return int(args.timeout_ms) + 5000
+        return int(wait_ms)
+    if args.command == "submit":
+        return 0 if wait_ms is None else int(wait_ms)
+    return 0
+
+
+def _format_cli_error(exc: Exception, *, secret: str | None = None) -> str:
+    detail = ""
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        status = exc.response.status_code
+        body_detail = ""
+        try:
+            payload = exc.response.json()
+            if isinstance(payload, dict) and payload.get("error"):
+                body_detail = str(payload["error"])
+        except Exception:
+            body_detail = (exc.response.text or "").strip()
+        detail = f"HTTP {status}: {body_detail}" if body_detail else f"HTTP {status}"
+    else:
+        detail = str(exc).strip()
+    if secret and detail:
+        detail = detail.replace(secret, "[REDACTED]")
+    detail = detail.replace("\r", " ").replace("\n", " ").strip()[:500]
+    if detail:
+        return f"{type(exc).__name__}: {detail}"
+    return type(exc).__name__
+
+
 async def invoke(args):
     url = args.url or os.environ.get("MC_RUNTIME_URL")
     agent = args.agent or os.environ.get("MC_AGENT_ID")
@@ -26,14 +62,22 @@ async def invoke(args):
         raise ValueError("invalid runtime URL")
     if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", agent):
         raise ValueError("invalid Minecraft player ID")
+    wait_ms = _resolve_wait_ms(args)
+    if args.command in {"exec", "submit"}:
+        if wait_ms < 0 or args.timeout_ms < 10:
+            raise ValueError("wait must be nonnegative and execution timeout at least 10ms")
     endpoint = url.rstrip("/") + f"/v1/sessions/{agent}/programs"
-    client_options = {"timeout": 60, "trust_env": False, "headers": {"Authorization": f"Bearer {token}"}}
+    effective_wait_s = (wait_ms / 1000.0) if args.command == "exec" else 0.0
+    read_timeout = max(60.0, effective_wait_s + 15.0)
+    client_options = {
+        "timeout": httpx.Timeout(connect=15.0, read=read_timeout, write=30.0, pool=15.0),
+        "trust_env": False,
+        "headers": {"Authorization": f"Bearer {token}"},
+    }
     if os.environ.get("MC_RUNTIME_SOCKET"):
         client_options["transport"] = httpx.AsyncHTTPTransport(uds=os.environ["MC_RUNTIME_SOCKET"])
     async with httpx.AsyncClient(**client_options) as client:
         if args.command in {"exec", "submit"}:
-            if args.wait_ms < 0 or args.timeout_ms < 10:
-                raise ValueError("wait must be nonnegative and execution timeout at least 10ms")
             with args.file.open("rb") as stream:
                 raw_source = stream.read(524289)
             if len(raw_source) > 524288:
@@ -55,9 +99,12 @@ async def invoke(args):
             result = response.json()
             if args.command == "submit":
                 return result
-            wait_until = time.monotonic() + args.wait_ms / 1000
-            while result["status"] in {"accepted", "running"} and time.monotonic() < wait_until:
-                await asyncio.sleep(min(0.1, max(0, wait_until - time.monotonic())))
+            wait_until = time.monotonic() + wait_ms / 1000.0
+            while result.get("status") in _PENDING_STATUSES:
+                remaining = wait_until - time.monotonic()
+                if remaining <= 0:
+                    return {**result, "wait_expired": True}
+                await asyncio.sleep(min(0.1, remaining))
                 remaining = wait_until - time.monotonic()
                 if remaining <= 0:
                     return {**result, "wait_expired": True}
@@ -142,15 +189,37 @@ def render_program_text(result):
             lines.append("Returned: " + returned)
         else:
             lines.append("Returned: " + json.dumps(returned, ensure_ascii=False, default=str))
+    if result.get("output_truncated"):
+        lines.append("[truncated: program return value exceeded size limit]")
+    cleanup = result.get("cleanup")
+    if isinstance(cleanup, dict):
+        logs_truncated = cleanup.get("logs_truncated")
+        logs_suppressed = cleanup.get("logs_suppressed")
+        if logs_truncated:
+            count = f" ({logs_truncated} message(s))" if isinstance(logs_truncated, int) and not isinstance(logs_truncated, bool) else ""
+            lines.append(f"[truncated: program logs exceeded limit{count}]")
+        if logs_suppressed:
+            count = f" ({logs_suppressed} message(s))" if isinstance(logs_suppressed, int) and not isinstance(logs_suppressed, bool) else ""
+            lines.append(f"[truncated: program logs suppressed{count}]")
     error = result.get("error")
     if isinstance(error, dict):
         lines.append("Error: " + str(error.get("message", error)))
         lines.extend(_render_error_location(error.get("stack")))
     elif error:
         lines.append("Error: " + str(error))
+    if result.get("reason") and not error:
+        lines.append("Reason: " + str(result["reason"]))
     status = result.get("status")
     if status and status not in {"succeeded", "done"}:
         lines.append("Status: " + str(status))
+    if result.get("wait_expired"):
+        execution_id = result.get("execution_id")
+        if execution_id:
+            lines.append(f"Wait expired; execution is still in progress (execution_id: {execution_id})")
+        else:
+            lines.append("Wait expired; execution is still in progress")
+    elif result.get("reason") and not error and result.get("execution_id"):
+        lines.append("Execution ID: " + str(result["execution_id"]))
     return "\n".join(lines) if lines else "(program produced no output)"
 
 
@@ -164,7 +233,7 @@ def main(argv=None):
         execute = commands.add_parser(command)
         execute.add_argument("--file", required=True, type=Path)
         execute.add_argument("--timeout-ms", type=int, default=60000)
-        execute.add_argument("--wait-ms", type=int, default=65000 if command == "exec" else 0)
+        execute.add_argument("--wait-ms", type=int, default=None if command == "exec" else 0)
         execute.add_argument("--request-id")
         execute.add_argument("--json", action="store_true", help="print the raw JSON result")
     commands.add_parser("jobs")
@@ -182,5 +251,6 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if result.get("status") in {"failed", "timed_out", "unknown", "interrupted", "rejected"} else 0
     except (ValueError, OSError, httpx.HTTPError) as exc:
-        print(f"mc error: {type(exc).__name__}", file=sys.stderr)
+        secret = os.environ.get(args.token_env)
+        print(f"mc error: {_format_cli_error(exc, secret=secret)}", file=sys.stderr)
         return 2

@@ -1,9 +1,12 @@
 # Mineflayer program runtime
 
 This independent Node service runs one persistent worker process per bot. Normal
-programs retain `globalThis` data/functions. It installs only Mineflayer and
-pathfinder: there are no built-in mining, crafting, combat, navigation strategies,
-or survival skills.
+programs retain `global` / `globalThis` data and functions. It installs only the
+published Mineflayer and `mineflayer-pathfinder@2.4.5` packages without modifying
+pathfinder by default (Paper §7): `postinstall` runs only `scripts/canvas-shim.mjs`,
+and `scripts/patch-pathfinder.mjs` is opt-in via `--apply` or `PATCH_PATHFINDER=1`.
+There are no built-in mining, crafting, combat, navigation strategies, or survival
+skills.
 
 Requires Node 22+. Install the exact dependency tree with `npm ci --ignore-scripts`,
 and run `npm test` for lifecycle/HTTP tests plus a local protocol fixture without
@@ -43,9 +46,14 @@ because an older data release crashes current chunk version comparisons.
 | `MAX_QUEUE` | `32` | Maximum queued programs. Total admission also respects bounded execution retention. |
 | `MAX_PROGRAM_LOGS` | `128` | Maximum console messages retained per program. |
 | `MAX_PROGRAM_LOG_BYTES` | `262144` | Maximum combined console message bytes per program. |
-| `MAX_RESULT_BYTES` | `262144` | Conservative result/snapshot serialization budget. |
+| `MAX_RESULT_BYTES` | `262144` | Conservative result/snapshot serialization budget (clamped safely below the 4 MiB IPC frame limit so oversized returns truncate with `output_truncated: true` instead of crashing the worker). |
 | `MAX_RESPONSE_BYTES` | `4194304` | HTTP JSON response cap; event pages are additionally limited by bytes. |
 | `MAX_SESSIONS` | `16` | Maximum simultaneous sessions in one HTTP process. |
+| `PHYSICS_GUARD` | `1` | Enable non-finite physics state repair and stall watchdog (`0`/`false` disables). Reported in `/health` and session `stability_guards`. |
+| `PATHFINDER_REJECTION_GUARD` | `1` | Ignore non-fatal unhandled pathfinder route rejections (`PathStopped`, `NoPath`, `GoalChanged`, pathfinder `Timeout`; `0`/`false` disables). Reported in `/health` and session `stability_guards`. |
+| `SOFT_RESET_ENABLED` | `1` | Allow in-process Mineflayer client reconnect preserving VM globals (`0`/`false` disables and falls back to hard worker restart). Reported in `/health` and session `stability_guards`. |
+| `ATTACK_GUARD_MODE` | `anti_kick` | `anti_kick` blocks only Vanilla 1.20.4 `invalid_entity_attacked` kick targets (self, items, XP orbs, arrows/tridents, non-finite positions, missing id) and silently no-ops vanished/dead attacks without throwing on out-of-range targets; `off` disables the guard completely. Reported in `/health` and session `stability_guards`. |
+| `PATCH_PATHFINDER` | `0` | Opt-in flag for `scripts/patch-pathfinder.mjs` (or pass `--apply`). Disabled by default so `mineflayer-pathfinder@2.4.5` remains unmodified as published. |
 
 The exported `start(options)` function accepts camelCase equivalents, including
 `port: 0`, `exitOnLeaseExpiry`, `leaseTimeoutMs`, `parentWatchdogMs`, `maxWorkerRssBytes`, `maxEvents`,
@@ -62,7 +70,7 @@ control credential. Responses never contain credentials.
 
 | Method / path | Request | Response |
 | --- | --- | --- |
-| `GET /health` | — | Protocol version 3 and negotiated capabilities, process memory, configured limits, and per-session buffer/RSS/lease/fault metrics. |
+| `GET /health` | — | Protocol version 3, negotiated capabilities, active `stability_guards`, process memory, configured limits, and per-session buffer/RSS/lease/fault metrics. |
 | `POST /v1/sessions` | `{agent_id, username?, run_id?, world_epoch?, paused?, lifecycle?, max_background_jobs?, remaining_run_ms?}` | Session descriptor, after the bot has spawned. Default run is `development`; default paused is false. Supervisor only. |
 | `GET /v1/sessions` | — | `{sessions:[...]}`. Supervisor only. |
 | `GET /v1/sessions/:agent` | — | Session descriptor including `connected`, `runtime_epoch`, active execution, and cursor. |
@@ -131,15 +139,34 @@ logging behavior. Console output, return values, before/after snapshots, and
 
 ## JavaScript interface and cleanup
 
-The `source` is an async function body with `bot`, allowlisted `require`,
-`console`, persistent `globalThis`, `isCancelled`, and `jobs` arguments. A persistent
-`globals` dictionary is also available as a convenience namespace. Standard
-JavaScript intrinsics plus managed `setTimeout`, `setInterval`, `setImmediate`,
-and their clear functions are available. The module allowlist contains `vec3`,
-`minecraft-data`, and `mineflayer-pathfinder`. Paper-aligned mode also exposes pure
-the installed `mineflayer` package and Node modules `assert`, `buffer`, `crypto`, `events`, `path`, `querystring`,
-`string_decoder`, `url`, `util`, `zlib` (bare and `node:` names). Health/session
-descriptors publish the exact module policy. Module selection is not the security boundary.
+The `source` is an async function body receiving `(bot, require, console, globalThis)`
+with persistent `global` and `globalThis` sharing the VM context (in legacy non-`paperSingleProgram`
+mode, `jobs` and `isCancelled` are also exposed as writable non-enumerable globals so
+agent code defining `const isCancelled = () => ...` or `let jobs = ...` never hits a
+`SyntaxError`). A persistent `globals` dictionary is also available as a convenience
+namespace. Standard JavaScript intrinsics, standard safe Node 22 globals (`Buffer`,
+`URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `AbortController`,
+`AbortSignal`, `Event`, `EventTarget`, `performance`, `queueMicrotask`,
+`structuredClone`, `atob`, `btoa`, `crypto`), and managed `setTimeout`,
+`setInterval`, `setImmediate`, and their clear functions are available.
+
+Entity views (`bot.entity`, `bot.entities`, `bot.players`, `bot.nearestEntity()`,
+`bot.entityAtCursor()`) are `WeakMap`-cached live read-only `Proxy` views so entity
+identity (`bot.entities[bot.entity.id] === bot.entity`), `GoalFollow`, `Vec3` methods,
+and `metadata` reads reflect live updates while blocking accidental mutations.
+
+The module allowlist contains `vec3`, `minecraft-data`, and `mineflayer-pathfinder`.
+Paper-aligned mode also exposes the installed `mineflayer` and Prismarine packages
+(`prismarine-item`, `prismarine-block`, `prismarine-entity`, `prismarine-windows`,
+`prismarine-recipe`, `prismarine-chat`, `prismarine-world`, `prismarine-chunk`,
+`prismarine-nbt`, `prismarine-physics`, `prismarine-registry`, `prismarine-biome`,
+`minecraft-protocol`) and safe Node built-ins (`assert`, `assert/strict`, `buffer`,
+`console`, `constants`, `crypto`, `events`, `fs` (read-only), `fs/promises` (read-only),
+`os`, `path`, `path/posix`, `perf_hooks`, `querystring`, `readline`, `stream`,
+`stream/consumers`, `stream/promises`, `string_decoder`, `timers`, `timers/promises`,
+`tty`, `url`, `util`, `util/types`, `zlib` — bare and `node:` names). Health/session
+descriptors publish the exact module policy and active `stability_guards`. Module
+selection is not the security boundary.
 
 Example observation body:
 

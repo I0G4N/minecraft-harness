@@ -16,19 +16,25 @@
  *    normally on respawn because the server sends a fresh position packet.
  *
  * 2. `multiplayer.disconnect.invalid_entity_attacked`: `bot.attack(entity)`
- *    forwards `entity.id` without checking that the target is still a tracked,
- *    non-self, in-range entity. After respawn/soft reset, a stale or self
- *    entity object can be submitted and Paper kicks the bot. Validate targets
- *    before sending `use_entity`.
+ *    forwards `entity.id` without checking Vanilla/Paper kick conditions
+ *    (self-attack, items, experience orbs, arrows/tridents, non-finite
+ *    positions, or missing/invalid entity id). Under `ATTACK_GUARD_MODE=anti_kick`
+ *    (default), validate ONLY those Vanilla kick conditions and resolve live
+ *    tracked entities before passing the real entity to `original.call(this, live)`.
+ *    Out-of-range targets pass through (Vanilla 1.20.4 silently ignores them
+ *    without kicking) and vanished/just-despawned entities or dead-bot calls
+ *    return `undefined` silently as a no-op so standard combat loops do not
+ *    crash on knockback, Enderman teleport, or mob death.
+ *    Under `ATTACK_GUARD_MODE=off`, the guard is disabled completely.
  *
  * Both helpers are duck-typed (no Mineflayer import) and never throw from
  * bookkeeping. They are installed by worker.js on every new client generation.
  */
 
 const MOVEMENT_PACKETS = new Set(['position', 'position_look', 'flying']);
-const ATTACK_RANGE = 6.5;
+export const ATTACK_GUARD_MODES = Object.freeze(['anti_kick', 'off']);
 // Vanilla/Paper 1.20.4 disconnects with `invalid_entity_attacked` if a client
-// sends `use_entity` (attack) for items, experience orbs, arrows, or self.
+// sends `use_entity` (attack) for items, experience orbs, arrows, tridents, or self.
 const UNATTACKABLE_ENTITY_NAMES = new Set([
   'item',
   'xp_orb',
@@ -38,24 +44,31 @@ const UNATTACKABLE_ENTITY_NAMES = new Set([
   'trident',
 ]);
 const UNATTACKABLE_ENTITY_TYPES = new Set(['orb']);
-// Large/multipart entities whose center can be > 6.5m from player feet while
-// still in legitimate melee range (e.g. 16x8x16 Ender Dragon head/wings and
-// End Crystals hit from below per arXiv:2610.22319v1 Fig. 11). Vanilla/Paper
-// silently ignores out-of-range attacks without kicking.
-const RANGE_EXEMPT_ENTITY_NAMES = new Set([
-  'ender_dragon',
-  'end_crystal',
-  'ender_crystal',
-]);
+
+export function normalizeAttackGuardMode(value, fallback = 'anti_kick') {
+  if (value === undefined || value === null || value === '') return fallback;
+  const normalized = String(value).trim().toLowerCase();
+  if (!ATTACK_GUARD_MODES.includes(normalized)) {
+    throw new Error(`Invalid ATTACK_GUARD_MODE: ${value} (expected anti_kick or off)`);
+  }
+  return normalized;
+}
 
 function finitePoint(point) {
   return Boolean(point) && typeof point === 'object'
     && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z);
 }
 
+function isUnattackableEntity(entity) {
+  if (!entity || typeof entity !== 'object') return false;
+  const entityName = typeof entity.name === 'string' ? entity.name.toLowerCase() : '';
+  const entityType = typeof entity.type === 'string' ? entity.type.toLowerCase() : '';
+  return UNATTACKABLE_ENTITY_NAMES.has(entityName) || UNATTACKABLE_ENTITY_TYPES.has(entityType);
+}
+
 /**
- * Resolve an entity (either a live Mineflayer Entity or a cloned agent-facing
- * snapshot from `bot.entities`/`bot.players`/`bot.nearestEntity`) to the live
+ * Resolve an entity (either a live Mineflayer Entity, a live read-only proxy, or
+ * a snapshot from `bot.entities`/`bot.players`/`bot.nearestEntity`) to the live
  * tracked entity in `bot.entities`. Rejects stale/recycled IDs whose identity
  * fields (`uuid`, `name`, `type`) no longer match the live entity.
  */
@@ -74,17 +87,35 @@ export function isTrackedEntity(bot, entity) {
   return resolveTrackedEntity(bot, entity) !== null;
 }
 
+/**
+ * Validate `bot.attack(target)` against Vanilla 1.20.4 `invalid_entity_attacked`
+ * kick conditions only.
+ *
+ * - Throws ONLY for Vanilla kick / invalid-argument conditions:
+ *   null/non-object target, missing/non-integer id, self-attack, non-attackable
+ *   entity (`item`, `xp_orb`, `experience_orb`, `arrow`, `spectral_arrow`,
+ *   `trident`, `type === 'orb'`), or non-finite positions.
+ * - Returns `null` (silent no-op, never throws) when the bot is dead or the
+ *   target has vanished / is no longer a live tracked entity.
+ * - Returns the live tracked entity (never throws for distance/range) so
+ *   out-of-range targets behave identically to standard Mineflayer + Vanilla 1.20.4.
+ */
 export function assertAttackable(bot, target) {
   if (!target || typeof target !== 'object') throw new TypeError('attack requires an entity object');
   if (!Number.isInteger(target.id)) throw new TypeError('attack requires an entity with a numeric id');
+  const self = bot?.entity;
+  if (self && (target === self || target.id === self.id)) throw new Error('cannot attack self');
+  if (isUnattackableEntity(target)) {
+    throw new Error(`cannot attack non-attackable entity (${target.name ?? target.type})`);
+  }
+  if (target.position !== undefined && !finitePoint(target.position)) {
+    throw new Error('attack target snapshot has non-finite position');
+  }
+  if (bot?.isAlive === false) return null;
   const live = resolveTrackedEntity(bot, target);
-  if (!live) throw new Error('attack target is not a live tracked entity');
-  if (bot.isAlive === false) throw new Error('cannot attack while dead');
-  const self = bot.entity;
+  if (!live) return null;
   if (self && (live === self || live.id === self.id)) throw new Error('cannot attack self');
-  const entityName = typeof live.name === 'string' ? live.name.toLowerCase() : '';
-  const entityType = typeof live.type === 'string' ? live.type.toLowerCase() : '';
-  if (UNATTACKABLE_ENTITY_NAMES.has(entityName) || UNATTACKABLE_ENTITY_TYPES.has(entityType)) {
+  if (isUnattackableEntity(live)) {
     throw new Error(`cannot attack non-attackable entity (${live.name ?? live.type})`);
   }
   const selfPosition = self?.position;
@@ -92,33 +123,23 @@ export function assertAttackable(bot, target) {
   if (!finitePoint(selfPosition) || !finitePoint(targetPosition)) {
     throw new Error('attack requires finite entity positions');
   }
-  if (target.position !== undefined && !finitePoint(target.position)) {
-    throw new Error('attack target snapshot has non-finite position');
-  }
-  if (!RANGE_EXEMPT_ENTITY_NAMES.has(entityName)) {
-    const dx = targetPosition.x - selfPosition.x;
-    const dy = targetPosition.y - selfPosition.y;
-    const dz = targetPosition.z - selfPosition.z;
-    const hitboxPad = (Number.isFinite(live.width) && live.width > 0 ? live.width / 2 : 0)
-      + (Number.isFinite(live.height) && live.height > 0 ? live.height / 2 : 0);
-    if (Math.sqrt(dx * dx + dy * dy + dz * dz) > ATTACK_RANGE + hitboxPad) {
-      throw new Error('attack target is out of reach');
-    }
-  }
   return live;
 }
 
 /**
- * Wrap `bot.attack` (and therefore the agent-facing proxy) with target
- * validation. Always passes the resolved live entity to the underlying
- * Mineflayer `attack()` implementation. Returns a disposer.
+ * Wrap `bot.attack` (and therefore the agent-facing proxy) with anti-kick target
+ * validation when `mode === 'anti_kick'` (default). Always passes the resolved
+ * live entity to the underlying Mineflayer `attack()` implementation.
+ * When `mode === 'off'`, leaves `bot.attack` untouched and returns a no-op disposer.
  */
-export function installAttackGuard(bot) {
-  if (!bot || typeof bot.attack !== 'function') return () => {};
+export function installAttackGuard(bot, options = {}) {
+  const mode = normalizeAttackGuardMode(options?.mode, 'anti_kick');
+  if (mode === 'off' || !bot || typeof bot.attack !== 'function') return () => {};
   const original = bot.attack;
-  const guardedAttack = function guardedAttack(target) {
+  const guardedAttack = function guardedAttack(target, ...rest) {
     const live = assertAttackable(bot, target);
-    return original.call(this, live);
+    if (!live) return undefined;
+    return original.call(this, live, ...rest);
   };
   bot.attack = guardedAttack;
   return () => {

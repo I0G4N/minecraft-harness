@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
@@ -10,18 +11,20 @@ from unittest.mock import patch
 
 import httpx
 
-from minecraft_harness.program_cli import invoke
+from minecraft_harness.program_cli import _format_cli_error, _resolve_wait_ms, invoke, main, render_program_text
 
 
 class ProgramCliTests(unittest.IsolatedAsyncioTestCase):
-    async def _invoke(self, handler, wait_ms=1000):
+    async def _invoke(self, handler, wait_ms=1000, timeout_ms=60000, captured_timeouts=None):
         original = httpx.AsyncClient
         def client(**kwargs):
+            if captured_timeouts is not None:
+                captured_timeouts.append(kwargs.get("timeout"))
             return original(**kwargs, transport=httpx.MockTransport(handler))
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "action.js"
             source.write_text("return bot.health")
-            args = argparse.Namespace(url="http://runtime.test", agent="alice", token_env="TEST_PLAYER_TOKEN", command="exec", file=source, request_id="stable-request", timeout_ms=60000, wait_ms=wait_ms)
+            args = argparse.Namespace(url="http://runtime.test", agent="alice", token_env="TEST_PLAYER_TOKEN", command="exec", file=source, request_id="stable-request", timeout_ms=timeout_ms, wait_ms=wait_ms)
             with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": "test-player-token"}), patch("minecraft_harness.program_cli.httpx.AsyncClient", client):
                 return await invoke(args)
 
@@ -53,6 +56,56 @@ class ProgramCliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["execution_id"], "known")
         self.assertLess(time.monotonic() - started, 0.6)
 
+    async def test_default_wait_ms_scales_with_timeout_ms_and_httpx_read_timeout(self):
+        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=60000, wait_ms=None)), 65000)
+        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=180000, wait_ms=None)), 185000)
+        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=180000, wait_ms=12000)), 12000)
+        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="submit", timeout_ms=180000, wait_ms=None)), 0)
+
+        captured_timeouts = []
+        async def handle(request):
+            if request.url.path.endswith("/sessions/alice"):
+                return httpx.Response(200, json={"run_id": "run", "world_epoch": 0})
+            if request.method == "POST":
+                return httpx.Response(202, json={"status": "succeeded", "execution_id": "fast", "result": 20})
+            return httpx.Response(200, json={"status": "succeeded", "execution_id": "fast", "result": 20})
+
+        result = await self._invoke(handle, wait_ms=None, timeout_ms=180000, captured_timeouts=captured_timeouts)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(len(captured_timeouts), 1)
+        self.assertIsInstance(captured_timeouts[0], httpx.Timeout)
+        self.assertGreaterEqual(captured_timeouts[0].read, 185.0)
+
+    async def test_queued_status_is_polled_until_terminal(self):
+        polls = []
+        async def handle(request):
+            if request.url.path.endswith("/sessions/alice"):
+                return httpx.Response(200, json={"run_id": "run", "world_epoch": 1})
+            if request.method == "POST":
+                return httpx.Response(202, json={"status": "queued", "execution_id": "queued-exec"})
+            polls.append(request.url.path)
+            if len(polls) == 1:
+                return httpx.Response(200, json={"status": "accepted", "execution_id": "queued-exec"})
+            if len(polls) == 2:
+                return httpx.Response(200, json={"status": "running", "execution_id": "queued-exec"})
+            return httpx.Response(200, json={"status": "succeeded", "execution_id": "queued-exec", "result": "done"})
+
+        result = await self._invoke(handle, wait_ms=2000)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["result"], "done")
+        self.assertEqual(len(polls), 3)
+
+    async def test_wait_ms_zero_marks_wait_expired_for_pending_status(self):
+        async def handle(request):
+            if request.url.path.endswith("/sessions/alice"):
+                return httpx.Response(200, json={"run_id": "run", "world_epoch": 1})
+            return httpx.Response(202, json={"status": "queued", "execution_id": "still-queued"})
+
+        result = await self._invoke(handle, wait_ms=0)
+        self.assertTrue(result["wait_expired"])
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["execution_id"], "still-queued")
+
 
 class RenderProgramTextTests(unittest.TestCase):
     """The paper text output keeps a bounded source location for errors.
@@ -63,12 +116,10 @@ class RenderProgramTextTests(unittest.TestCase):
     """
 
     def test_success_output_prints_logs_then_returned(self):
-        from minecraft_harness.program_cli import render_program_text
         text = render_program_text({"status": "succeeded", "logs": [{"message": "hello"}], "result": "ok"})
         self.assertEqual(text, "hello\nReturned: ok")
 
     def test_syntax_error_renders_line_code_and_caret(self):
-        from minecraft_harness.program_cli import render_program_text
         result = {
             "status": "failed",
             "error": {
@@ -89,7 +140,6 @@ class RenderProgramTextTests(unittest.TestCase):
         self.assertEqual(lines[3].strip(), "^")
 
     def test_runtime_error_renders_first_execution_frame(self):
-        from minecraft_harness.program_cli import render_program_text
         result = {
             "status": "failed",
             "error": {
@@ -104,17 +154,14 @@ class RenderProgramTextTests(unittest.TestCase):
         )
 
     def test_error_without_stack_stays_compact(self):
-        from minecraft_harness.program_cli import render_program_text
         result = {"status": "failed", "error": {"name": "Error", "message": "boom"}}
         self.assertEqual(render_program_text(result), "Error: boom\nStatus: failed")
 
     def test_non_dict_error_and_status_line(self):
-        from minecraft_harness.program_cli import render_program_text
         result = {"status": "timed_out", "error": "timeout", "result": None}
         self.assertEqual(render_program_text(result), "Error: timeout\nStatus: timed_out")
 
     def test_location_is_bounded(self):
-        from minecraft_harness.program_cli import render_program_text
         long_code = "x" * 1000
         result = {
             "status": "failed",
@@ -125,3 +172,48 @@ class RenderProgramTextTests(unittest.TestCase):
         }
         lines = render_program_text(result).splitlines()
         self.assertTrue(all(len(line) <= 250 for line in lines))
+
+    def test_truncation_notices_emitted_for_output_and_logs(self):
+        text = render_program_text({
+            "status": "succeeded",
+            "logs": [{"message": "partial"}],
+            "result": "cut...",
+            "output_truncated": True,
+            "cleanup": {"logs_truncated": 3, "logs_suppressed": 12},
+        })
+        self.assertIn("[truncated: program return value exceeded size limit]", text)
+        self.assertIn("[truncated: program logs exceeded limit (3 message(s))]", text)
+        self.assertIn("[truncated: program logs suppressed (12 message(s))]", text)
+
+    def test_wait_expired_prints_execution_id(self):
+        text = render_program_text({
+            "status": "running",
+            "execution_id": "exec-12345",
+            "wait_expired": True,
+        })
+        self.assertIn("Status: running", text)
+        self.assertIn("exec-12345", text)
+        self.assertIn("Wait expired", text)
+
+    def test_cli_error_formatting_surfaces_readable_messages_and_redacts_secret(self):
+        req = httpx.Request("POST", "http://runtime.test/v1/sessions/alice/programs")
+        resp = httpx.Response(400, json={"error": "timeout_ms must be between 10 and 180000"}, request=req)
+        http_err = httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+        formatted_http = _format_cli_error(http_err)
+        self.assertIn("HTTP 400", formatted_http)
+        self.assertIn("timeout_ms must be between 10 and 180000", formatted_http)
+
+        val_err = ValueError("bad token secret-xyz-999 in input")
+        formatted_val = _format_cli_error(val_err, secret="secret-xyz-999")
+        self.assertIn("ValueError", formatted_val)
+        self.assertIn("[REDACTED]", formatted_val)
+        self.assertNotIn("secret-xyz-999", formatted_val)
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "action.js"
+            source.write_text("return 1")
+            stderr = io.StringIO()
+            with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": ""}, clear=False), patch("sys.stderr", stderr):
+                rc = main(["--url", "http://runtime.test", "--agent", "alice", "--token-env", "TEST_PLAYER_TOKEN", "exec", "--file", str(source)])
+            self.assertEqual(rc, 2)
+            self.assertIn("ValueError: runtime URL, player ID and player-token environment variable are required", stderr.getvalue())

@@ -67,6 +67,30 @@ test('a non-object worker configuration is rejected', () => {
   }
 });
 
+test('stability guard flags default cleanly and validate types in copySafeWorkerConfig', () => {
+  const defaults = copySafeWorkerConfig(workerConfig(), fixed);
+  assert.equal(defaults.physicsGuard, true);
+  assert.equal(defaults.pathfinderRejectionGuard, true);
+  assert.equal(defaults.softResetEnabled, true);
+  assert.equal(defaults.attackGuardMode, 'anti_kick');
+
+  const disabled = copySafeWorkerConfig(workerConfig({
+    physicsGuard: false,
+    pathfinderRejectionGuard: false,
+    softResetEnabled: false,
+    attackGuardMode: 'off',
+  }), fixed);
+  assert.equal(disabled.physicsGuard, false);
+  assert.equal(disabled.pathfinderRejectionGuard, false);
+  assert.equal(disabled.softResetEnabled, false);
+  assert.equal(disabled.attackGuardMode, 'off');
+
+  assert.throws(() => copySafeWorkerConfig(workerConfig({ physicsGuard: '0' }), fixed), /physicsGuard/);
+  assert.throws(() => copySafeWorkerConfig(workerConfig({ pathfinderRejectionGuard: 0 }), fixed), /pathfinderRejectionGuard/);
+  assert.throws(() => copySafeWorkerConfig(workerConfig({ softResetEnabled: 'false' }), fixed), /softResetEnabled/);
+  assert.throws(() => copySafeWorkerConfig(workerConfig({ attackGuardMode: 'strict' }), fixed), /attackGuardMode/);
+});
+
 test('containerEngineEnv preserves rootless Podman env and strips secrets', () => {
   const source = {
     PATH: '/usr/local/bin:/usr/bin',

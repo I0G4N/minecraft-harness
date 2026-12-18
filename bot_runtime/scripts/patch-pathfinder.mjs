@@ -1,24 +1,35 @@
 #!/usr/bin/env node
 /**
- * P0 pathfinder patch for mineflayer-pathfinder 2.4.5.
+ * Optional opt-in pathfinder patch for mineflayer-pathfinder 2.4.5.
  *
- * Why: the published 2.4.5 has two known movement defects used by the
- * reference dsh-mc-agent project:
+ * OFF by default to preserve Paper §7 fidelity ("standard Mineflayer library,
+ * as published, with its pathfinding plugin. We added nothing on top.").
+ *
+ * When explicitly enabled via `--apply` or `PATCH_PATHFINDER=1`, applies two
+ * optional movement workarounds to `node_modules/mineflayer-pathfinder`:
  *   1. lib/physics.js canStraightLine() reports "straight is clear" after the
  *      player is already slightly clipped into a wall, so the executor walks
  *      into the corner instead of jumping.
  *   2. lib/movements.js getMoveDiagonal() may cut a raised corner (a 1-block
  *      step), which the mineflayer physics engine cannot slide around.
  *
- * This script is idempotent. It is invoked by postinstall and explicitly by the
- * bot image build (the image uses npm ci --ignore-scripts). `--check` only
- * reports, and exits 1 when a patch is missing.
+ * Usage:
+ *   - Default (no `--apply` and `PATCH_PATHFINDER` unset/0/false): no-op (exit 0),
+ *     leaving `mineflayer-pathfinder@2.4.5` unmodified.
+ *   - `--apply` or `PATCH_PATHFINDER=1`: idempotently apply patches.
+ *   - `--check`: report whether patches are applied; exits 1 if any are missing.
  */
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
 const checkOnly = args.includes('--check');
+const envOptIn = ['1', 'true'].includes(String(process.env.PATCH_PATHFINDER ?? '').trim().toLowerCase());
+const applyExplicit = args.includes('--apply') || envOptIn;
+if (!checkOnly && !applyExplicit) {
+  console.log('[patch-pathfinder] skipped (disabled by default for Paper §7 published mineflayer-pathfinder@2.4.5 fidelity; pass --apply or set PATCH_PATHFINDER=1 to patch)');
+  process.exit(0);
+}
 const rootArg = args.indexOf('--root') >= 0 ? args[args.indexOf('--root') + 1] : null;
 const root = resolve(rootArg ?? process.cwd());
 const pfDir = join(root, 'node_modules', 'mineflayer-pathfinder');

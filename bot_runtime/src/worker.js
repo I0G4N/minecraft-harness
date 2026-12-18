@@ -4,18 +4,45 @@ import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { instrumentLoopDeadlines } from './loop-guard.mjs';
-import { boundedValue } from './limits.js';
+import { boundedValue, MAX_IPC_FRAME_BYTES, MAX_SERIALIZED_RESULT_BYTES } from './limits.js';
 import { modulePolicy } from './capabilities.js';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { isPathfinderRejection } from './pathfinder-rejection.js';
 import { quiesceNativeActions } from './native-action-guard.js';
 import { installPhysicsGuard, clientState as physicsClientState, stateIsFinite as physicsStateIsFinite, nonfiniteFields as physicsNonfiniteFields, rateLimitDecision } from './physics-guard.js';
-import { installAttackGuard, installDeathMovementSuppression } from './client-movement-guard.js';
+import { installAttackGuard, installDeathMovementSuppression, normalizeAttackGuardMode } from './client-movement-guard.js';
 
 const nativeRequire = createRequire(import.meta.url);
 const config = JSON.parse(process.env.BOT_WORKER_CONFIG);
 const leftoverPolicy = config.leftoverPolicy === 'allow';
+function resolveWorkerBool(configVal, envVal, defaultVal = true) {
+  if (typeof configVal === 'boolean') return configVal;
+  if (configVal !== undefined && configVal !== null && configVal !== '') {
+    return !['0', 'false', 'off', 'no'].includes(String(configVal).trim().toLowerCase());
+  }
+  if (envVal !== undefined && envVal !== '') {
+    return !['0', 'false', 'off', 'no'].includes(String(envVal).trim().toLowerCase());
+  }
+  return defaultVal;
+}
+const physicsGuardEnabled = resolveWorkerBool(config.physicsGuard, process.env.PHYSICS_GUARD, true);
+const pathfinderRejectionGuardEnabled = resolveWorkerBool(config.pathfinderRejectionGuard, process.env.PATHFINDER_REJECTION_GUARD, true);
+const softResetEnabled = resolveWorkerBool(config.softResetEnabled, process.env.SOFT_RESET_ENABLED, true);
+const attackGuardMode = normalizeAttackGuardMode(
+  config.attackGuardMode !== undefined ? config.attackGuardMode : process.env.ATTACK_GUARD_MODE,
+  'anti_kick',
+);
+const activeStabilityGuards = Object.freeze({
+  physics_guard: physicsGuardEnabled,
+  pathfinder_rejection_guard: pathfinderRejectionGuardEnabled,
+  soft_reset_enabled: softResetEnabled,
+  attack_guard_mode: attackGuardMode,
+});
+const effectiveResultLimit = Math.max(
+  64,
+  Math.min(Number(config.maxResultBytes ?? 262144) || 262144, MAX_SERIALIZED_RESULT_BYTES),
+);
 const MUTATING_FS = new Set(['appendFile','appendFileSync','chmod','chmodSync','chown','chownSync','copyFile','copyFileSync','cp','cpSync','createWriteStream','link','linkSync','mkdir','mkdirSync','mkdtemp','mkdtempSync','rename','renameSync','rm','rmSync','rmdir','rmdirSync','symlink','symlinkSync','truncate','truncateSync','unlink','unlinkSync','utimes','utimesSync','write','writeFile','writeFileSync','writeSync','writev','writevSync']);
 function readOnlyFs(fs) {
   return new Proxy(fs, { get(target, prop) {
@@ -148,7 +175,13 @@ function finishJob(scope, status = 'succeeded', error = null) {
   const summary = cleanup(scope);
   clearInterval(scope.monitor);
   scope.status = status;
-  send({ type: 'job_finished', job_id: scope.jobId, execution_id: scope.id, status, error, cleanup: summary, result: serialize(scope.result) });
+  send(serializeWithinFrame(
+    (result, outputTruncated) => ({
+      type: 'job_finished', job_id: scope.jobId, execution_id: scope.id,
+      status, error, cleanup: summary, result, output_truncated: outputTruncated,
+    }),
+    scope.result,
+  ));
   // Native actions cannot be proved stopped without recreating the client.
   // Escalate to the in-process soft reset instead of a hard worker exit.
   if (summary.unfinished_actions && !resetState) {
@@ -194,7 +227,25 @@ const jobAPI = Object.freeze({
   list() { return [...jobs.keys()].map(id => jobAPI.status(id)); },
 });
 
-function serialize(value, maxBytes = config.maxResultBytes ?? 262144) { return boundedValue(value, maxBytes).value; }
+function serialize(value, maxBytes = effectiveResultLimit) {
+  return boundedValue(value, Math.min(maxBytes, MAX_SERIALIZED_RESULT_BYTES)).value;
+}
+
+function serializeWithinFrame(buildMessage, rawResult, resultLimit = effectiveResultLimit) {
+  let serialized = boundedValue(rawResult, resultLimit);
+  let message = buildMessage(serialized.value, serialized.truncated);
+  try {
+    const size = Buffer.byteLength(JSON.stringify(message));
+    if (size <= MAX_IPC_FRAME_BYTES) return message;
+    const resultBytes = Buffer.byteLength(JSON.stringify(serialized.value));
+    const overhead = Math.max(0, size - resultBytes);
+    const remainingBudget = Math.max(64, MAX_IPC_FRAME_BYTES - overhead - 4096);
+    serialized = boundedValue(rawResult, Math.min(resultLimit, remainingBudget));
+    message = buildMessage(serialized.value, true);
+    if (Buffer.byteLength(JSON.stringify(message)) <= MAX_IPC_FRAME_BYTES) return message;
+  } catch {}
+  return buildMessage('[Truncated]', true);
+}
 
 function trackPromise(scope, value) {
   if (!scope || !value || typeof value.then !== 'function') return value;
@@ -255,50 +306,230 @@ function instrumentEmitter(target) {
   }
 }
 
-function entitySnapshot(entity) {
-  if (!entity || typeof entity !== 'object') return entity;
-  const clone = Object.create(Object.getPrototypeOf(entity));
-  Object.assign(clone, entity);
-  for (const key of ['position', 'velocity']) {
-    const vector = entity[key];
-    if (vector && typeof vector === 'object') {
-      if (typeof vector.clone === 'function') {
-        try { clone[key] = vector.clone(); continue; } catch {}
-      }
-      if (vector.constructor && vector.constructor !== Object) {
-        try {
-          const copy = new vector.constructor(vector.x, vector.y, vector.z);
-          if (copy && copy.x === vector.x && copy.y === vector.y && copy.z === vector.z) {
-            clone[key] = copy;
-            continue;
-          }
-        } catch {}
-      }
-      clone[key] = { x: vector.x, y: vector.y, z: vector.z };
+const entityViewCache = new WeakMap();
+const proxyToRealEntity = new WeakMap();
+const entityVectorCaches = new WeakMap();
+const arrayViewCache = new WeakMap();
+const entitiesViewCache = new WeakMap();
+const playerViewCache = new WeakMap();
+const playersViewCache = new WeakMap();
+
+function makeReadOnlyVectorProxy(getVec) {
+  const read = () => {
+    try {
+      const vector = getVec();
+      return vector && typeof vector === 'object' ? vector : null;
+    } catch {
+      return null;
     }
-  }
-  // Shallow-clone metadata array so agent mutations cannot corrupt live
-  // Mineflayer entity metadata while preserving indices like dragon.metadata[9]/[16].
-  if (Array.isArray(entity.metadata)) {
-    clone.metadata = entity.metadata.slice();
-  }
-  return clone;
+  };
+  return new Proxy({}, {
+    get(_target, prop, receiver) {
+      const vector = read();
+      if (!vector) return undefined;
+      const value = Reflect.get(vector, prop, receiver);
+      // Keep `this` bound to the read-only proxy so pure Vec3 methods
+      // (.distanceTo, .offset, .clone, .floored) work on live coordinates while
+      // mutating methods (.set, .add, .floor) hit the `set` trap and fail safely.
+      if (typeof value === 'function') {
+        return function (...args) { return value.apply(receiver, args); };
+      }
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    has(_target, prop) {
+      const vector = read();
+      return vector ? Reflect.has(vector, prop) : false;
+    },
+    ownKeys() {
+      const vector = read();
+      return vector ? Reflect.ownKeys(vector) : [];
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      const vector = read();
+      if (!vector) return undefined;
+      const desc = Reflect.getOwnPropertyDescriptor(vector, prop);
+      if (!desc) return undefined;
+      return {
+        configurable: true,
+        enumerable: Boolean(desc.enumerable),
+        writable: false,
+        value: Reflect.get(vector, prop, vector),
+      };
+    },
+    getPrototypeOf() {
+      const vector = read();
+      return vector ? Object.getPrototypeOf(vector) : Object.prototype;
+    },
+  });
 }
 
-function snapshotEntities(entities) {
+function getEntityVectorView(entity, key) {
+  const raw = entity?.[key];
+  if (!raw || typeof raw !== 'object') return raw;
+  let cache = entityVectorCaches.get(entity);
+  if (!cache) {
+    cache = Object.create(null);
+    entityVectorCaches.set(entity, cache);
+  }
+  if (!cache[key]) {
+    cache[key] = makeReadOnlyVectorProxy(() => entity[key]);
+  }
+  return cache[key];
+}
+
+function readOnlyArrayView(arr) {
+  if (!Array.isArray(arr)) return arr;
+  let proxy = arrayViewCache.get(arr);
+  if (proxy) return proxy;
+  proxy = new Proxy(arr, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value === 'function') {
+        return function (...args) { return value.apply(receiver, args); };
+      }
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (!desc) return undefined;
+      if (!desc.configurable) return desc;
+      return { ...desc, writable: false };
+    },
+  });
+  arrayViewCache.set(arr, proxy);
+  return proxy;
+}
+
+function entityView(entity) {
+  if (!entity || typeof entity !== 'object') return entity;
+  if (proxyToRealEntity.has(entity)) return entity;
+  let proxy = entityViewCache.get(entity);
+  if (proxy) return proxy;
+  proxy = new Proxy(entity, {
+    get(target, prop, receiver) {
+      if (prop === 'position' || prop === 'velocity') return getEntityVectorView(target, prop);
+      if (prop === 'metadata' && Array.isArray(target.metadata)) return readOnlyArrayView(target.metadata);
+      if (prop === 'vehicle') return entityView(target.vehicle);
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value === 'function') {
+        return function (...args) { return value.apply(receiver, args); };
+      }
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (!desc) return undefined;
+      if (!desc.configurable && !desc.writable) return desc;
+      let value;
+      if (prop === 'position' || prop === 'velocity') value = getEntityVectorView(target, prop);
+      else if (prop === 'metadata' && Array.isArray(target.metadata)) value = readOnlyArrayView(target.metadata);
+      else if (prop === 'vehicle') value = entityView(target.vehicle);
+      else value = Reflect.get(target, prop, target);
+      return desc.configurable
+        ? { configurable: true, enumerable: Boolean(desc.enumerable), writable: false, value }
+        : { ...desc, value };
+    },
+  });
+  entityViewCache.set(entity, proxy);
+  proxyToRealEntity.set(proxy, entity);
+  return proxy;
+}
+
+function entitiesView(entities) {
   if (!entities || typeof entities !== 'object') return entities;
-  const out = {};
-  for (const [key, entity] of Object.entries(entities)) out[key] = entitySnapshot(entity);
-  return out;
+  let proxy = entitiesViewCache.get(entities);
+  if (proxy) return proxy;
+  proxy = new Proxy(entities, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (Object.hasOwn(target, prop)) return entityView(value);
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (!desc) return undefined;
+      if (!desc.configurable && !desc.writable) return desc;
+      const value = entityView(Reflect.get(target, prop, target));
+      return desc.configurable
+        ? { configurable: true, enumerable: Boolean(desc.enumerable), writable: false, value }
+        : { ...desc, value };
+    },
+  });
+  entitiesViewCache.set(entities, proxy);
+  return proxy;
 }
 
-function snapshotPlayers(players) {
+function playerView(player) {
+  if (!player || typeof player !== 'object') return player;
+  let proxy = playerViewCache.get(player);
+  if (proxy) return proxy;
+  proxy = new Proxy(player, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (prop === 'entity') return entityView(value);
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (!desc) return undefined;
+      if (!desc.configurable && !desc.writable) return desc;
+      const raw = Reflect.get(target, prop, target);
+      const value = prop === 'entity' ? entityView(raw) : raw;
+      return desc.configurable
+        ? { configurable: true, enumerable: Boolean(desc.enumerable), writable: false, value }
+        : { ...desc, value };
+    },
+  });
+  playerViewCache.set(player, proxy);
+  return proxy;
+}
+
+function playersView(players) {
   if (!players || typeof players !== 'object') return players;
-  const out = {};
-  for (const [key, player] of Object.entries(players)) {
-    out[key] = { ...player, entity: entitySnapshot(player && player.entity) };
-  }
-  return out;
+  let proxy = playersViewCache.get(players);
+  if (proxy) return proxy;
+  proxy = new Proxy(players, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (Object.hasOwn(target, prop)) return playerView(value);
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (!desc) return undefined;
+      if (!desc.configurable && !desc.writable) return desc;
+      const value = playerView(Reflect.get(target, prop, target));
+      return desc.configurable
+        ? { configurable: true, enumerable: Boolean(desc.enumerable), writable: false, value }
+        : { ...desc, value };
+    },
+  });
+  playersViewCache.set(players, proxy);
+  return proxy;
 }
 
 function finitePoint(point) {
@@ -358,19 +589,19 @@ function makeAgentFacingBot(getReal) {
       const real = current();
       if (!real) return undefined;
       if (hidden.has(prop)) return undefined;
-      if (prop === 'entity') return entitySnapshot(real.entity);
-      if (prop === 'entities') return snapshotEntities(real.entities);
-      if (prop === 'players') return snapshotPlayers(real.players);
+      if (prop === 'entity') return entityView(real.entity);
+      if (prop === 'entities') return entitiesView(real.entities);
+      if (prop === 'players') return playersView(real.players);
       if (prop === 'nearestEntity') return (match) => {
         if (typeof real.nearestEntity !== 'function') return undefined;
         if (typeof match === 'function') {
-          return entitySnapshot(real.nearestEntity(entity => match(entitySnapshot(entity))));
+          return entityView(real.nearestEntity(entity => match(entityView(entity))));
         }
-        return entitySnapshot(real.nearestEntity(match));
+        return entityView(real.nearestEntity(match));
       };
       if (prop === 'entityAtCursor') return (...args) => {
         if (typeof real.entityAtCursor !== 'function') return undefined;
-        return entitySnapshot(real.entityAtCursor(...args));
+        return entityView(real.entityAtCursor(...args));
       };
       if (prop === 'look') return (yaw, pitch, force) => {
         if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) throw new TypeError('look requires finite yaw/pitch');
@@ -411,13 +642,13 @@ function makeAgentFacingBot(getReal) {
         const descriptor = Reflect.getOwnPropertyDescriptor(real, prop);
         if (!descriptor) return undefined;
         if (prop === 'entity') {
-          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: entitySnapshot(real.entity) };
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: entityView(real.entity) };
         }
         if (prop === 'entities') {
-          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: snapshotEntities(real.entities) };
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: entitiesView(real.entities) };
         }
         if (prop === 'players') {
-          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: snapshotPlayers(real.players) };
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: playersView(real.players) };
         }
         if (prop === 'pathfinder' && real.pathfinder) {
           return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: getPathfinderProxy(real) };
@@ -620,55 +851,57 @@ function installBot(client) {
   detachBotListeners();
   botGeneration += 1;
   bot = client;
-  try {
-    const stallConfig = Number(config.physicsStallMs);
-    physicsGuard = installPhysicsGuard(client, {
-      stallMs: Number.isFinite(stallConfig) && stallConfig > 0 ? stallConfig : undefined,
-      isReady: () => botReady,
-      recentApi: () => recentApi,
-      onPrevented: payload => {
-        if (preventedLogs >= 5) return;
-        preventedLogs += 1;
-        stderrEvidence('PHYSICS_NONFINITE_PREVENTED', {
-          reason: 'nonfinite_bot_state',
-          execution_id: currentScope?.id ?? null,
-          bad_fields: payload.badFields,
-          restored: payload.restored,
-          recent_api: (payload.recentApi ?? []).slice(-5),
-        });
-      },
-      onRepeated: stats => {
-        stderrEvidence('PHYSICS_NONFINITE_REPEATED', {
-          reason: 'nonfinite_bot_state',
-          execution_id: currentScope?.id ?? null,
-          bad_fields: stats.badFields,
-          consecutive: stats.consecutive,
-          in_window: stats.inWindow,
-          recent_api: (stats.recentApi ?? []).slice(-5),
-        });
-        if (!resetState) softReset('nonfinite_bot_state', {
-          source: 'physics_guard',
-          bad_fields: stats.badFields,
-          recent_api: (stats.recentApi ?? []).slice(-10),
-        });
-      },
-      onStalled: payload => {
-        stderrEvidence('PHYSICS_STALLED', {
-          reason: 'physics_stalled',
-          execution_id: currentScope?.id ?? null,
-          ms_since_tick: payload.msSinceTick,
-          ms_since_spawn: payload.msSinceSpawn,
-          last_physics_tick_at: payload.lastPhysicsTickAt,
-        });
-        if (!resetState) softReset('physics_stalled', {
-          ms_since_tick: payload.msSinceTick,
-          ms_since_spawn: payload.msSinceSpawn,
-          last_physics_tick_at: payload.lastPhysicsTickAt,
-        });
-      },
-    });
-  } catch (error) {
-    stderrEvidence('PHYSICS_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 500) });
+  if (physicsGuardEnabled) {
+    try {
+      const stallConfig = Number(config.physicsStallMs);
+      physicsGuard = installPhysicsGuard(client, {
+        stallMs: Number.isFinite(stallConfig) && stallConfig > 0 ? stallConfig : undefined,
+        isReady: () => botReady,
+        recentApi: () => recentApi,
+        onPrevented: payload => {
+          if (preventedLogs >= 5) return;
+          preventedLogs += 1;
+          stderrEvidence('PHYSICS_NONFINITE_PREVENTED', {
+            reason: 'nonfinite_bot_state',
+            execution_id: currentScope?.id ?? null,
+            bad_fields: payload.badFields,
+            restored: payload.restored,
+            recent_api: (payload.recentApi ?? []).slice(-5),
+          });
+        },
+        onRepeated: stats => {
+          stderrEvidence('PHYSICS_NONFINITE_REPEATED', {
+            reason: 'nonfinite_bot_state',
+            execution_id: currentScope?.id ?? null,
+            bad_fields: stats.badFields,
+            consecutive: stats.consecutive,
+            in_window: stats.inWindow,
+            recent_api: (stats.recentApi ?? []).slice(-5),
+          });
+          if (!resetState) softReset('nonfinite_bot_state', {
+            source: 'physics_guard',
+            bad_fields: stats.badFields,
+            recent_api: (stats.recentApi ?? []).slice(-10),
+          });
+        },
+        onStalled: payload => {
+          stderrEvidence('PHYSICS_STALLED', {
+            reason: 'physics_stalled',
+            execution_id: currentScope?.id ?? null,
+            ms_since_tick: payload.msSinceTick,
+            ms_since_spawn: payload.msSinceSpawn,
+            last_physics_tick_at: payload.lastPhysicsTickAt,
+          });
+          if (!resetState) softReset('physics_stalled', {
+            ms_since_tick: payload.msSinceTick,
+            ms_since_spawn: payload.msSinceSpawn,
+            last_physics_tick_at: payload.lastPhysicsTickAt,
+          });
+        },
+      });
+    } catch (error) {
+      stderrEvidence('PHYSICS_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 500) });
+    }
   }
   const emitterMethods = new Set(['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'off', 'removeListener', 'removeAllListeners', 'emit']);
   try {
@@ -717,7 +950,7 @@ function installBot(client) {
     stderrEvidence('DEAD_MOVEMENT_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 300) });
   }
   try {
-    attackGuardDispose = installAttackGuard(client);
+    attackGuardDispose = installAttackGuard(client, { mode: attackGuardMode });
   } catch (error) {
     stderrEvidence('ATTACK_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 300) });
   }
@@ -742,6 +975,7 @@ async function startBot({ initial = false, reason = null } = {}) {
       mode: config.mode,
       generation: botGeneration,
       module_policy: modulePolicy(config.lifecycle),
+      stability_guards: activeStabilityGuards,
       sandbox: {
         native_filter: process.env.HARNESS_NATIVE_SANDBOX === 'seccomp-v1',
         version: process.env.HARNESS_NATIVE_SANDBOX === 'seccomp-v1' ? 1 : null,
@@ -782,6 +1016,14 @@ async function startBot({ initial = false, reason = null } = {}) {
 
 function softReset(reason, detail = null) {
   if (fatalExitScheduled) return Promise.resolve(null);
+  if (!softResetEnabled) {
+    fatalExit('Soft reset disabled: ' + String(reason), {
+      reason,
+      soft_reset_disabled: true,
+      detail: boundedDetail(detail),
+    });
+    return Promise.resolve(null);
+  }
   if (resetState) return resetState.promise;
   const decision = rateLimitDecision(softResetTimes, {
     limit: SOFT_RESET_RATE_LIMIT,
@@ -1205,7 +1447,7 @@ function startBotStateGuard() {
   // whenever the client generation changes. It tries restoring the last finite
   // state first and only escalates to an in-process soft reset when the state
   // stays nonfinite for 3 checks (~1.5 s).
-  if (config.mode !== 'minecraft') return;
+  if (config.mode !== 'minecraft' || !physicsGuardEnabled) return;
   let hadFinite = false;
   let lastGoodState = null;
   let nonfiniteChecks = 0;
@@ -1266,6 +1508,20 @@ function startBotStateGuard() {
   timer.unref?.();
 }
 
+class FakeVec3 {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  clone() { return new FakeVec3(this.x, this.y, this.z); }
+  offset(dx, dy, dz) { return new FakeVec3(this.x + dx, this.y + dy, this.z + dz); }
+  floored() { return new FakeVec3(Math.floor(this.x), Math.floor(this.y), Math.floor(this.z)); }
+  distanceTo(other) {
+    const dx = this.x - other.x;
+    const dy = this.y - other.y;
+    const dz = this.z - other.z;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+}
+
 function makeFakeBot() {
   const fake = new EventEmitter();
   fake.username = config.username;
@@ -1273,11 +1529,11 @@ function makeFakeBot() {
   fake.physicsEnabled = true;
   fake._client = { _fakeProtocol: true };
   fake.physics = { _fakePhysics: true };
-  fake.entity = { id: 1, name: 'player', position: { x: 0, y: 64, z: 0 } };
+  fake.entity = { id: 1, name: 'player', type: 'player', position: new FakeVec3(0, 64, 0), velocity: new FakeVec3(0, 0, 0) };
   fake.entities = {
     1: fake.entity,
-    2: { id: 2, name: 'zombie', type: 'mob', position: { x: 2, y: 64, z: 0 }, metadata: [] },
-    3: { id: 3, name: 'ender_dragon', type: 'mob', position: { x: 10, y: 70, z: 0 }, metadata: Object.assign([], { 9: 200, 16: 3 }) },
+    2: { id: 2, name: 'zombie', type: 'mob', position: new FakeVec3(2, 64, 0), velocity: new FakeVec3(0, 0, 0), metadata: [] },
+    3: { id: 3, name: 'ender_dragon', type: 'mob', position: new FakeVec3(10, 70, 0), velocity: new FakeVec3(0, 0, 0), metadata: Object.assign([], { 9: 200, 16: 3 }) },
   };
   fake.players = { [config.username]: { username: config.username, entity: fake.entity } };
   fake.nearestEntity = (filter) => Object.values(fake.entities).find(e => e !== fake.entity && (!filter || filter(e))) ?? null;
@@ -1294,6 +1550,36 @@ function makeFakeBot() {
     mode: 'fake',
     wait: (ms) => new Promise(resolve => setTimeout(() => resolve('fake_wait_done'), ms)),
     never: () => new Promise(() => {}),
+    moveEntity: (id, x, y, z, replace = false) => {
+      const target = fake.entities[id];
+      if (!target) return false;
+      if (replace) target.position = new FakeVec3(x, y, z);
+      else target.position.set(x, y, z);
+      return true;
+    },
+    setEntityMetadata: (id, index, value) => {
+      const target = fake.entities[id];
+      if (!target || !Array.isArray(target.metadata)) return false;
+      target.metadata[index] = value;
+      return true;
+    },
+    despawnEntity: (id) => {
+      if (!(id in fake.entities)) return false;
+      delete fake.entities[id];
+      return true;
+    },
+    spawnEntity: (entity) => {
+      if (!entity || !Number.isInteger(entity.id)) return false;
+      const spawned = { ...entity };
+      if (spawned.position && !(spawned.position instanceof FakeVec3)) {
+        spawned.position = new FakeVec3(spawned.position.x, spawned.position.y, spawned.position.z);
+      }
+      if (spawned.velocity && !(spawned.velocity instanceof FakeVec3)) {
+        spawned.velocity = new FakeVec3(spawned.velocity.x, spawned.velocity.y, spawned.velocity.z);
+      }
+      fake.entities[spawned.id] = spawned;
+      return true;
+    },
   };
   instrumentMethod(fake.fake, 'wait');
   instrumentMethod(fake.fake, 'never');
@@ -1303,7 +1589,8 @@ function makeFakeBot() {
 function snapshot() {
   return serialize({ mode: config.mode, username: bot?.username, position: bot?.entity?.position,
     health: bot?.health, food: bot?.food, dimension: bot?.game?.dimension,
-    inventory: bot?.inventory?.items().map(item => ({ name: item.name, count: item.count, slot: item.slot })) ?? [] });
+    inventory: bot?.inventory?.items().map(item => ({ name: item.name, count: item.count, slot: item.slot })) ?? [] },
+  Math.min(effectiveResultLimit, 262144));
 }
 
 const timerAPI = {};
@@ -1327,11 +1614,46 @@ for (const [name, stop] of [['clearTimeout', clearTimeout], ['clearInterval', cl
   timerAPI[name] = (handle) => { scopes.getStore()?.timers.delete(handle); stop(handle); };
 }
 
-const context = vm.createContext({ ...timerAPI, globals: Object.create(null) });
+const nodeGlobals = {
+  Buffer,
+  URL,
+  URLSearchParams,
+  TextEncoder,
+  TextDecoder,
+  AbortController,
+  AbortSignal,
+  Event,
+  EventTarget,
+  performance,
+  queueMicrotask,
+  structuredClone,
+  atob,
+  btoa,
+  crypto: globalThis.crypto,
+};
+const context = vm.createContext({ ...nodeGlobals, ...timerAPI, globals: Object.create(null) });
+context.global = context;
+if (config.paperSingleProgram !== true) {
+  // Legacy non-paperSingleProgram mode exposes `jobs` and `isCancelled` on the
+  // VM global object (not as formal wrapper parameters) so agent code defining
+  // `const isCancelled = () => ...` or `let jobs = ...` never hits SyntaxError.
+  Object.defineProperty(context, 'jobs', {
+    value: jobAPI,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  Object.defineProperty(context, 'isCancelled', {
+    value: () => Boolean(scopes.getStore()?.cancelled || scopes.getStore()?.closed),
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
 const mcWindowCheck = () => {
-  const scope = currentScope;
-  if (!scope || scope.aborted) return;
-  if (scope.checkDeadline && performance.now() > scope.checkDeadline) {
+  const active = scopes.getStore();
+  if (!active || active !== currentScope || active.aborted) return;
+  if (active.checkDeadline && performance.now() > active.checkDeadline) {
     const error = new Error('Program exceeded its deadline inside a loop');
     error.name = 'TimeoutError';
     error.code = 'ERR_EXECUTION_DEADLINE';
@@ -1423,7 +1745,7 @@ async function execute(message) {
       fatalExit('VM internal execution hooks tampered or corrupted');
       return;
     }
-    const fn = vm.runInContext(`(async function(bot, require, console, globalThis, isCancelled, jobs) {\n${guardedSource}\n})`, context,
+    const fn = vm.runInContext(`(async function(bot, require, console, globalThis) {\n${guardedSource}\n})`, context,
       { filename: `execution-${scope.id}.js` });
     // Enforce the synchronous portion of the program inside V8's interruptible
     // vm watchdog. This interrupts pure `while(true){}` loops before the HTTP
@@ -1431,8 +1753,7 @@ async function execute(message) {
     // still falls back to the supervisor's abort grace.
     const syncBudget = Math.max(10, Math.min(Number(message.timeout_ms) || 60000,
       (Number(message.timeout_ms) || 60000) - 100));
-    pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context,
-      () => Boolean(scopes.getStore()?.cancelled || scopes.getStore()?.closed), config.paperSingleProgram === true ? undefined : jobAPI);
+    pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context);
     try {
       result = await scopes.run(scope, () => {
         if (config.chatDelivery === 'program_output' && pendingChat.length) {
@@ -1492,9 +1813,15 @@ function completeScope(scope, result, error, timedOut, options = {}) {
   }
   if (options.forceNeedsReset === false) needsReset = false;
   if (options.resetReason) resetReason = options.resetReason;
-  const serialized = boundedValue(result, config.maxResultBytes ?? 262144);
-  send({ type: 'completed', execution_id: scope.id, result: serialized.value, error, output_truncated: serialized.truncated,
-    before: scope.before ?? null, after: safeSnapshot(), timed_out: timedOut, needs_reset: needsReset, reset_reason: resetReason, cleanup: summary });
+  const afterSnapshot = safeSnapshot();
+  send(serializeWithinFrame(
+    (serializedResult, outputTruncated) => ({
+      type: 'completed', execution_id: scope.id, result: serializedResult, error,
+      output_truncated: outputTruncated, before: scope.before ?? null, after: afterSnapshot,
+      timed_out: timedOut, needs_reset: needsReset, reset_reason: resetReason, cleanup: summary,
+    }),
+    result,
+  ));
 }
 
 function abortExecution(executionId) {
@@ -1567,7 +1894,7 @@ let ignoredPathfinderRejections = 0;
 process.on('unhandledRejection', error => {
   // Pathfinder's normal route outcomes can reject derived/background promises
   // after their caller has moved on. That is not a worker-fatal condition.
-  if (isPathfinderRejection(error)) {
+  if (pathfinderRejectionGuardEnabled && isPathfinderRejection(error)) {
     ignoredPathfinderRejections++;
     if (ignoredPathfinderRejections <= 20) {
       process.stderr.write('PATHFINDER_REJECTION_IGNORED ' + JSON.stringify({

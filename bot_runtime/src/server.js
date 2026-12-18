@@ -6,6 +6,26 @@ import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { modulePolicy } from './capabilities.js';
+import { normalizeAttackGuardMode } from './client-movement-guard.js';
+
+function parseBoolFlag(optionValue, envValue, defaultValue = true, name = 'flag') {
+  if (typeof optionValue === 'boolean') return optionValue;
+  const raw = optionValue !== undefined ? optionValue : (envValue !== undefined && envValue !== '' ? envValue : defaultValue);
+  if (typeof raw === 'boolean') return raw;
+  const normalized = String(raw).trim().toLowerCase();
+  if (['0', 'false', 'off', 'no'].includes(normalized)) return false;
+  if (['1', 'true', 'on', 'yes'].includes(normalized)) return true;
+  throw new Error(`${name} must be a boolean (0/1/true/false)`);
+}
+
+function describeStabilityGuards(cfg) {
+  return {
+    physics_guard: Boolean(cfg.physicsGuard),
+    pathfinder_rejection_guard: Boolean(cfg.pathfinderRejectionGuard),
+    soft_reset_enabled: Boolean(cfg.softResetEnabled),
+    attack_guard_mode: cfg.attackGuardMode ?? 'anti_kick',
+  };
+}
 
 const watchdogPath = fileURLToPath(new URL('./watchdog.js', import.meta.url));
 const workerPath = fileURLToPath(new URL('./worker.js', import.meta.url));
@@ -187,7 +207,7 @@ class Session {
   }
 
   describe() {
-    return { worker_transport: this.config.workerEndpoints[this.agentId] ? 'remote' : 'local', native_sandbox: this.worker?.sandbox ?? null, execution_boundary: this.worker?.security ?? null, module_policy: this.worker?.modulePolicy ?? modulePolicy(this.lifecycle), lifecycle: this.lifecycle, protocol_version: 3, background_jobs: [...this.jobs.values()].filter(job => !TERMINAL.has(job.status)).length, remaining_run_ms: Math.max(0, Math.floor(this.runDeadline - performance.now())), session_id: this.sessionId, closed: this.closed, agent_id: this.agentId, username: this.username, run_id: this.runId, paused: this.paused, mode: this.config.mode,
+    return { worker_transport: this.config.workerEndpoints[this.agentId] ? 'remote' : 'local', native_sandbox: this.worker?.sandbox ?? null, execution_boundary: this.worker?.security ?? null, module_policy: this.worker?.modulePolicy ?? modulePolicy(this.lifecycle), stability_guards: this.worker?.stabilityGuards ?? describeStabilityGuards(this.config), lifecycle: this.lifecycle, protocol_version: 3, background_jobs: [...this.jobs.values()].filter(job => !TERMINAL.has(job.status)).length, remaining_run_ms: Math.max(0, Math.floor(this.runDeadline - performance.now())), session_id: this.sessionId, closed: this.closed, agent_id: this.agentId, username: this.username, run_id: this.runId, paused: this.paused, mode: this.config.mode,
       world_epoch: this.worldEpoch, runtime_epoch: this.runtimeEpoch, connected: Boolean(this.worker?.ready && !this.worker?.expectedExit && !this.reliabilityFault),
       active_execution_id: this.current?.record.execution_id ?? null, queued: this.queue.length,
       event_cursor: this.eventCursor, acked_cursor: this.ackedCursor, lease_expired: this.leaseExpired,
@@ -214,7 +234,7 @@ class Session {
     if (!this.reservedRuntimeEpoch) this.runtimeEpoch += 1;
     this.reservedRuntimeEpoch = false;
     const workerConfig = { mode: this.config.mode, username: this.username, host: this.config.mcHost,
-      port: this.config.mcPort, version: this.config.mcVersion, lifecycle: this.lifecycle, paperSingleProgram: this.config.paperSingleProgram, maxBackgroundJobs: this.maxBackgroundJobs, remainingRunMs: Math.max(0, Math.floor(this.runDeadline - performance.now())), runDeadlineAt: Date.now() + Math.max(0, this.runDeadline - performance.now()), maxLogs: this.config.maxLogs, maxLogBytes: this.config.maxLogBytes, maxResultBytes: this.config.maxResultBytes, leftoverPolicy: this.config.leftoverPolicy, chatDelivery: this.config.chatDelivery, maxLeftoverScopes: Number(process.env.MAX_LEFTOVER_SCOPES ?? 256), physicsStallMs: this.config.physicsStallMs };
+      port: this.config.mcPort, version: this.config.mcVersion, lifecycle: this.lifecycle, paperSingleProgram: this.config.paperSingleProgram, maxBackgroundJobs: this.maxBackgroundJobs, remainingRunMs: Math.max(0, Math.floor(this.runDeadline - performance.now())), runDeadlineAt: Date.now() + Math.max(0, this.runDeadline - performance.now()), maxLogs: this.config.maxLogs, maxLogBytes: this.config.maxLogBytes, maxResultBytes: this.config.maxResultBytes, leftoverPolicy: this.config.leftoverPolicy, chatDelivery: this.config.chatDelivery, maxLeftoverScopes: Number(process.env.MAX_LEFTOVER_SCOPES ?? 256), physicsStallMs: this.config.physicsStallMs, physicsGuard: this.config.physicsGuard, pathfinderRejectionGuard: this.config.pathfinderRejectionGuard, softResetEnabled: this.config.softResetEnabled, attackGuardMode: this.config.attackGuardMode };
     // Never pass gateway/model secrets to code execution children.
     const remote = this.config.workerEndpoints[this.agentId];
     let child;
@@ -265,6 +285,7 @@ class Session {
           this.killWorker('session_closed').catch(() => {}); return;
         }
         child.modulePolicy = message.module_policy ?? null;
+        child.stabilityGuards = message.stability_guards ?? null;
         child.sandbox = message.sandbox ?? null;
         if (this.lifecycle === 'paper_aligned' && this.config.mode === 'minecraft' && (!child.remote || !child.sandbox?.native_filter || !child.security?.identity_bound)) {
           readyReject(new Error('Paper-aligned worker isolation/native filter/identity boundary not confirmed'));
@@ -802,6 +823,10 @@ export async function start(options = {}) {
     maxTimeoutMs: options.maxTimeoutMs ?? Number(process.env.MAX_TIMEOUT_MS ?? 180000),
     softResetTimeoutMs: options.softResetTimeoutMs ?? Number(process.env.SOFT_RESET_TIMEOUT_MS ?? 60000),
     physicsStallMs: options.physicsStallMs ?? Number(process.env.PHYSICS_STALL_MS ?? 15000),
+    physicsGuard: parseBoolFlag(options.physicsGuard, process.env.PHYSICS_GUARD, true, 'physicsGuard'),
+    pathfinderRejectionGuard: parseBoolFlag(options.pathfinderRejectionGuard, process.env.PATHFINDER_REJECTION_GUARD, true, 'pathfinderRejectionGuard'),
+    softResetEnabled: parseBoolFlag(options.softResetEnabled, process.env.SOFT_RESET_ENABLED, true, 'softResetEnabled'),
+    attackGuardMode: normalizeAttackGuardMode(options.attackGuardMode !== undefined ? options.attackGuardMode : process.env.ATTACK_GUARD_MODE, 'anti_kick'),
     exitOnLeaseExpiry: options.exitOnLeaseExpiry ?? ['1', 'true'].includes(process.env.EXIT_ON_LEASE_EXPIRY ?? 'false'),
     leaseTimeoutMs: options.leaseTimeoutMs ?? Number(process.env.SUPERVISOR_LEASE_MS ?? 30000),
     parentWatchdogMs: options.parentWatchdogMs ?? Number(process.env.PARENT_WATCHDOG_MS ?? 10000),
@@ -873,7 +898,7 @@ export async function start(options = {}) {
       const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
       let result; let code = 200;
       if (request.method === 'GET' && url.pathname === '/health') {
-        result = { source_hash: sourceDigest, worker_transport: Object.keys(config.workerEndpoints).length ? 'remote' : 'local', worker_transports: Object.fromEntries(Object.keys(config.workerEndpoints).map(agent => [agent, 'remote'])), native_sandbox: { expected_for_remote: true, version: 1 }, status: closing ? 'closing' : 'ok', runtime_instance_id: config.instanceId, protocol_version: 3, capabilities: { durable_ack: true, leases: true, asynchronous_submission: true, background_jobs: true, lifecycles: ['strict', 'paper_aligned'], leftover_policies: ['reset', 'allow'], module_policies: { strict: modulePolicy('strict'), paper_aligned: modulePolicy('paper_aligned') } }, mode: config.mode, sessions: sessions.size,
+        result = { source_hash: sourceDigest, worker_transport: Object.keys(config.workerEndpoints).length ? 'remote' : 'local', worker_transports: Object.fromEntries(Object.keys(config.workerEndpoints).map(agent => [agent, 'remote'])), native_sandbox: { expected_for_remote: true, version: 1 }, status: closing ? 'closing' : 'ok', runtime_instance_id: config.instanceId, protocol_version: 3, capabilities: { durable_ack: true, leases: true, asynchronous_submission: true, background_jobs: true, lifecycles: ['strict', 'paper_aligned'], leftover_policies: ['reset', 'allow'], module_policies: { strict: modulePolicy('strict'), paper_aligned: modulePolicy('paper_aligned') } }, stability_guards: describeStabilityGuards(config), mode: config.mode, sessions: sessions.size,
           memory: process.memoryUsage(), session_metrics: [...sessions.values()].map(session => session.describe()),
           limits: { exitOnLeaseExpiry: config.exitOnLeaseExpiry, ...Object.fromEntries(['leaseTimeoutMs', 'parentWatchdogMs', 'maxWorkerRssBytes', 'maxEvents', 'maxEventBytes', 'maxRetainedExecutions', 'maxQueue', 'maxLogs', 'maxLogBytes', 'maxResultBytes', 'maxResponseBytes', 'maxSessions'].map(key => [key, config[key]])) },
           execution_security: sessions.size && [...sessions.values()].every(session => session.securityStatus() === 'remote_native_sandbox') ? 'remote_native_sandbox' : 'execution_boundary_unverified_or_mixed' };

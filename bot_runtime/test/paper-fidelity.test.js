@@ -1,0 +1,546 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+import { start } from '../src/server.js';
+import { modulePolicy } from '../src/capabilities.js';
+import { MAX_IPC_FRAME_BYTES } from '../src/limits.js';
+
+const admin = 'paper-fidelity-supervisor-token-123';
+
+async function fixture(t, options = {}) {
+  const runtime = await start({
+    port: 0,
+    mode: 'fake',
+    token: admin,
+    startupTimeoutMs: 4000,
+    ...options,
+  });
+  t.after(() => runtime.close());
+  const url = `http://127.0.0.1:${runtime.address.port}`;
+
+  async function req(method, path, body) {
+    const response = await fetch(`${url}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+  async function createSession(agent = 'alice') {
+    const created = await req('POST', '/v1/sessions', { agent_id: agent });
+    assert.equal(created.status, 201, JSON.stringify(created));
+    return { base: `/v1/sessions/${agent}`, session: created.body };
+  }
+  async function submit(base, source, extra = {}) {
+    const submitted = await req('POST', `${base}/programs`, {
+      source,
+      request_id: extra.request_id ?? randomUUID(),
+      timeout_ms: extra.timeout_ms ?? 2000,
+      world_epoch: extra.world_epoch ?? 1,
+      run_id: extra.run_id ?? 'development',
+    });
+    assert.equal(submitted.status, 202, JSON.stringify(submitted));
+    return submitted.body;
+  }
+  async function wait(base, id, timeout = 8000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const record = (await req('GET', `${base}/programs/${id}`)).body;
+      if (!['accepted', 'running'].includes(record.status)) return record;
+      await delay(15);
+    }
+    throw new Error(`execution ${id} timed out waiting for terminal state`);
+  }
+  return { runtime, req, createSession, submit, wait };
+}
+
+test('VM exposes global === globalThis and standard Node 22 globals across programs', async t => {
+  const f = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: true, leftoverPolicy: 'allow' });
+  const { base } = await f.createSession();
+
+  const first = await f.wait(base, (await f.submit(base, `
+    global.stopCounter = (global.stopCounter || 0) + 1;
+    const ac = new AbortController();
+    const et = new EventTarget();
+    let fired = false;
+    et.addEventListener('ping', () => { fired = true; });
+    et.dispatchEvent(new Event('ping'));
+    let microRan = false;
+    await new Promise(resolve => queueMicrotask(() => { microRan = true; resolve(); }));
+    return {
+      globalType: typeof global,
+      globalSelfRef: global.global === global,
+      globalThisSelfRef: globalThis.global === globalThis,
+      sharedStorage: global.stopCounter === globalThis.stopCounter && stopCounter === global.stopCounter,
+      buf: Buffer.from('dragon').toString('hex'),
+      url: new URL('https://example.test/a?k=v').searchParams.get('k'),
+      usp: new URLSearchParams('x=42').get('x'),
+      utf8: new TextDecoder().decode(new TextEncoder().encode('ender')),
+      abortSignal: ac.signal instanceof AbortSignal,
+      eventFired: fired,
+      perfType: typeof performance.now(),
+      microRan,
+      cloned: structuredClone({ nested: [1, 2, 3] }),
+      b64: atob(btoa('minecraft')),
+      uuidLen: crypto.randomUUID().length,
+      counter: global.stopCounter,
+    };
+  `)).execution_id);
+
+  assert.equal(first.status, 'succeeded', JSON.stringify(first.error));
+  assert.equal(first.result.globalType, 'object');
+  assert.equal(first.result.globalSelfRef, true);
+  assert.equal(first.result.globalThisSelfRef, true);
+  assert.equal(first.result.sharedStorage, true);
+  assert.equal(first.result.buf, '647261676f6e');
+  assert.equal(first.result.url, 'v');
+  assert.equal(first.result.usp, '42');
+  assert.equal(first.result.utf8, 'ender');
+  assert.equal(first.result.abortSignal, true);
+  assert.equal(first.result.eventFired, true);
+  assert.equal(first.result.perfType, 'number');
+  assert.equal(first.result.microRan, true);
+  assert.deepEqual(first.result.cloned, { nested: [1, 2, 3] });
+  assert.equal(first.result.b64, 'minecraft');
+  assert.equal(first.result.uuidLen, 36);
+  assert.equal(first.result.counter, 1);
+
+  const second = await f.wait(base, (await f.submit(base, `
+    global.stopCounter += 1;
+    return { fromGlobal: global.stopCounter, fromGlobalThis: globalThis.stopCounter, bare: stopCounter };
+  `)).execution_id);
+  assert.equal(second.status, 'succeeded', JSON.stringify(second.error));
+  assert.deepEqual(second.result, { fromGlobal: 2, fromGlobalThis: 2, bare: 2 });
+});
+
+test('agent code defining const isCancelled and let jobs never hits SyntaxError in paperSingleProgram or legacy mode', async t => {
+  // Paper single-program mode: neither isCancelled nor jobs injected.
+  const paper = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: true, leftoverPolicy: 'allow' });
+  const { base: paperBase } = await paper.createSession();
+
+  const undefCheck = await paper.wait(paperBase, (await paper.submit(paperBase, `
+    return { hasIsCancelled: typeof isCancelled, hasJobs: typeof jobs };
+  `)).execution_id);
+  assert.equal(undefCheck.status, 'succeeded', JSON.stringify(undefCheck.error));
+  assert.deepEqual(undefCheck.result, { hasIsCancelled: 'undefined', hasJobs: 'undefined' });
+
+  // Verbatim Paper p. 9 stop-counter pattern: const isCancelled = () => ...
+  const paperPattern = await paper.wait(paperBase, (await paper.submit(paperBase, `
+    const token = (global.stopCounter = (global.stopCounter || 0) + 1);
+    const isCancelled = () => global.stopCounter !== token;
+    let jobs = ['mine', 'craft'];
+    let ticks = 0;
+    while (!isCancelled() && ticks < 3) {
+      ticks += 1;
+    }
+    return { ticks, cancelled: isCancelled(), jobs };
+  `)).execution_id);
+  assert.equal(paperPattern.status, 'succeeded', JSON.stringify(paperPattern.error));
+  assert.deepEqual(paperPattern.result, { ticks: 3, cancelled: false, jobs: ['mine', 'craft'] });
+
+  // Legacy mode (paperSingleProgram: false): jobs is still available AND const isCancelled / let jobs still work!
+  const legacy = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: false });
+  const { base: legacyBase } = await legacy.createSession();
+
+  const legacyShadow = await legacy.wait(legacyBase, (await legacy.submit(legacyBase, `
+    const isCancelled = () => 'agent-owned';
+    let jobs = ['local-list'];
+    return { c: isCancelled(), jobs };
+  `)).execution_id);
+  assert.equal(legacyShadow.status, 'succeeded', JSON.stringify(legacyShadow.error));
+  assert.deepEqual(legacyShadow.result, { c: 'agent-owned', jobs: ['local-list'] });
+
+  const legacyJobsStillWork = await legacy.wait(legacyBase, (await legacy.submit(legacyBase, `
+    return { hasJobsStart: typeof jobs.start, hasIsCancelled: typeof isCancelled };
+  `)).execution_id);
+  assert.equal(legacyJobsStillWork.status, 'succeeded', JSON.stringify(legacyJobsStillWork.error));
+  assert.deepEqual(legacyJobsStillWork.result, { hasJobsStart: 'function', hasIsCancelled: 'function' });
+});
+
+test('WeakMap-cached live read-only entity proxy preserves identity, GoalFollow updates, metadata, and blocks mutation', async t => {
+  const f = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: true, leftoverPolicy: 'allow' });
+  const { base } = await f.createSession();
+
+  const record = await f.wait(base, (await f.submit(base, `
+    // 1. Entity identity checks: e === bot.entity MUST hold!
+    const selfFromMap = bot.entities[bot.entity.id];
+    const selfFromPlayers = bot.players[bot.username].entity;
+    const sameFromMap = selfFromMap === bot.entity;
+    const sameFromPlayers = selfFromPlayers === bot.entity;
+
+    // Standard teammate lookup MUST NOT match self when alone, and MUST find a teammate when spawned.
+    const aloneOtherPlayer = Object.values(bot.entities).find(e => e !== bot.entity && e.type === 'player') ?? null;
+    bot.fake.spawnEntity({ id: 42, name: 'player', type: 'player', username: 'gyldenia', position: { x: 5, y: 64, z: 0 } });
+    const foundTeammate = Object.values(bot.entities).find(e => e !== bot.entity && e.type === 'player');
+
+    // 2. GoalFollow-style cached entity reference sees live updating position (both in-place and replaced Vec3) + Vec3 methods!
+    const goalFollow = { entity: foundTeammate, range: 2 };
+    const posRef = goalFollow.entity.position;
+    const startX = goalFollow.entity.position.x;
+    const distBefore = goalFollow.entity.position.distanceTo(bot.entity.position);
+    const offsetPos = goalFollow.entity.position.offset(0, 1, 0);
+    const clonedPos = goalFollow.entity.position.clone();
+
+    // Move teammate in-place:
+    bot.fake.moveEntity(42, 12.6, 64, 0, false);
+    const afterInPlace = { x: goalFollow.entity.position.x, posRefX: posRef.x, flooredX: goalFollow.entity.position.floored().x };
+
+    // Move teammate by replacing entity.position with a new Vec3 instance:
+    bot.fake.moveEntity(42, 25.2, 65, -3.4, true);
+    const afterReplace = { x: goalFollow.entity.position.x, posRefX: posRef.x, y: goalFollow.entity.position.y, flooredZ: goalFollow.entity.position.floored().z };
+
+    // 3. Dragon metadata[9] and metadata[16] stay live while mutation is blocked.
+    const dragon = bot.nearestEntity(e => e.name === 'ender_dragon');
+    const dragonSame = dragon === bot.entities[dragon.id];
+    const metaStart = [dragon.metadata[9], dragon.metadata[16]];
+    bot.fake.setEntityMetadata(dragon.id, 9, 145);
+    bot.fake.setEntityMetadata(dragon.id, 16, 6);
+    const metaUpdated = [dragon.metadata[9], dragon.metadata[16]];
+
+    // 4. Accidental mutations are blocked without corrupting live Mineflayer state.
+    bot.entity.position.x = Number.NaN;
+    let setThrew = false;
+    try { bot.entity.position.set(Number.NaN, 0, 0); } catch { setThrew = true; }
+    bot.entity.health = 0;
+    dragon.metadata[9] = 0;
+    let pushThrew = false;
+    try { dragon.metadata.push(999); } catch { pushThrew = true; }
+    bot.entities[999] = { id: 999 };
+    delete bot.entities[2];
+
+    return {
+      sameFromMap,
+      sameFromPlayers,
+      aloneOtherPlayer,
+      teammateId: foundTeammate?.id,
+      startX,
+      distBefore,
+      offsetY: offsetPos.y,
+      clonedX: clonedPos.x,
+      afterInPlace,
+      afterReplace,
+      dragonSame,
+      metaStart,
+      metaUpdated,
+      liveSelfX: bot.entity.position.x,
+      liveDragonHp: dragon.metadata[9],
+      setThrew,
+      pushThrew,
+      hasFake999: 999 in bot.entities,
+      hasZombie2: 2 in bot.entities,
+    };
+  `)).execution_id);
+
+  assert.equal(record.status, 'succeeded', JSON.stringify(record.error));
+  assert.equal(record.result.sameFromMap, true);
+  assert.equal(record.result.sameFromPlayers, true);
+  assert.equal(record.result.aloneOtherPlayer, null);
+  assert.equal(record.result.teammateId, 42);
+  assert.equal(record.result.startX, 5);
+  assert.equal(record.result.distBefore, 5);
+  assert.equal(record.result.offsetY, 65);
+  assert.equal(record.result.clonedX, 5);
+  assert.deepEqual(record.result.afterInPlace, { x: 12.6, posRefX: 12.6, flooredX: 12 });
+  assert.deepEqual(record.result.afterReplace, { x: 25.2, posRefX: 25.2, y: 65, flooredZ: -4 });
+  assert.equal(record.result.dragonSame, true);
+  assert.deepEqual(record.result.metaStart, [200, 3]);
+  assert.deepEqual(record.result.metaUpdated, [145, 6]);
+  assert.equal(record.result.liveSelfX, 0);
+  assert.equal(record.result.liveDragonHp, 145);
+  assert.equal(record.result.setThrew, true);
+  assert.equal(record.result.pushThrew, true);
+  assert.equal(record.result.hasFake999, false);
+  assert.equal(record.result.hasZombie2, true);
+});
+
+test('mcWindowCheck scopes to current foreground execution so leftover keep-afloat loops survive another program deadline', async t => {
+  const f = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: true, leftoverPolicy: 'allow' });
+  const { base } = await f.createSession();
+
+  // Program 1 starts a persistent background setInterval containing an instrumented for-loop.
+  const bg = await f.wait(base, (await f.submit(base, `
+    global.keepAfloatTicks = 0;
+    global.keepAfloatErrors = 0;
+    global.keepAfloatTimer = setInterval(() => {
+      try {
+        let sum = 0;
+        for (let i = 0; i < 10; i++) sum += i;
+        if (sum === 45) global.keepAfloatTicks += 1;
+      } catch (err) {
+        global.keepAfloatErrors += 1;
+      }
+    }, 10);
+    return 'started';
+  `)).execution_id);
+  assert.equal(bg.status, 'succeeded', JSON.stringify(bg.error));
+
+  // Program 2 waits across its entire checkDeadline window (last 150ms) and times out cleanly.
+  const fgTimeout = await f.wait(base, (await f.submit(base, `
+    await bot.fake.wait(3000);
+    return 'never';
+  `, { timeout_ms: 350 })).execution_id);
+  assert.equal(fgTimeout.status, 'timed_out');
+
+  // Give leftover loop more ticks after Program 2 timed out.
+  await delay(80);
+
+  // Program 3 verifies leftover loop never threw TimeoutError, never triggered softReset, and is still ticking!
+  const verify = await f.wait(base, (await f.submit(base, `
+    const before = global.keepAfloatTicks;
+    await bot.fake.wait(60);
+    const after = global.keepAfloatTicks;
+    clearInterval(global.keepAfloatTimer);
+    return { before, after, errors: global.keepAfloatErrors };
+  `)).execution_id);
+  assert.equal(verify.status, 'succeeded', JSON.stringify(verify.error));
+  assert.equal(verify.runtime_epoch, 1);
+  assert.equal(verify.result.errors, 0, 'leftover loop must never receive foreground TimeoutError');
+  assert.ok(verify.result.before >= 10, `expected leftover ticks during fg timeout, got ${verify.result.before}`);
+  assert.ok(verify.result.after > verify.result.before, 'leftover loop must still be alive after fg timeout');
+
+  const events = (await f.req('GET', `${base}/events?limit=1000`)).body.events;
+  assert.equal(events.some(e => e.kind === 'runtime_soft_reset'), false, 'must not trigger softReset');
+  assert.equal(events.some(e => e.kind === 'runtime_reset'), false, 'must not trigger hard reset');
+});
+
+test('worker-stdio truncates huge return payloads cleanly with output_truncated: true instead of exit(73)', async t => {
+  const workerStdioPath = fileURLToPath(new URL('../src/worker-stdio.js', import.meta.url));
+  const workerConfig = {
+    mode: 'fake',
+    username: 'alice',
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    // Simulate compose.paper.yaml 64 MiB MAX_RESULT_BYTES (> 4 MiB IPC frame limit).
+    maxResultBytes: 64 * 1024 * 1024,
+    maxLogs: 128,
+    maxLogBytes: 262144,
+  };
+  const child = spawn(process.execPath, [workerStdioPath], {
+    env: { PATH: process.env.PATH, BOT_WORKER_CONFIG: JSON.stringify(workerConfig) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+
+  const messages = [];
+  const rawSizes = [];
+  let buf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      rawSizes.push(Buffer.byteLength(line));
+      messages.push(JSON.parse(line));
+    }
+  });
+  let exited = null;
+  child.once('exit', (code, signal) => { exited = { code, signal }; });
+
+  const waitMsg = async (pred, timeoutMs = 6000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const hit = messages.find(pred);
+      if (hit) return hit;
+      if (exited) throw new Error(`worker exited unexpectedly: ${JSON.stringify(exited)}`);
+      await delay(15);
+    }
+    throw new Error('timed out waiting for worker-stdio message');
+  };
+
+  await waitMsg(m => m.type === 'ready');
+
+  // 1. Return a 10 MiB string (would crash 1 MiB / 4 MiB frame if unclamped).
+  const id1 = randomUUID();
+  child.stdin.write(JSON.stringify({
+    type: 'execute',
+    execution_id: id1,
+    timeout_ms: 5000,
+    source: `global.survived = 'yes-still-here'; return 'z'.repeat(10 * 1024 * 1024);`,
+  }) + '\n');
+  const res1 = await waitMsg(m => m.type === 'completed' && m.execution_id === id1);
+  assert.equal(res1.error ?? null, null);
+  assert.equal(res1.output_truncated, true);
+  assert.equal(typeof res1.result, 'string');
+  assert.ok(rawSizes.every(sz => sz <= MAX_IPC_FRAME_BYTES), `every IPC frame must be <= ${MAX_IPC_FRAME_BYTES}`);
+  assert.equal(exited, null, 'worker must NOT exit(73)');
+
+  // 2. Return a huge nested array and verify global state survived!
+  const id2 = randomUUID();
+  child.stdin.write(JSON.stringify({
+    type: 'execute',
+    execution_id: id2,
+    timeout_ms: 5000,
+    source: `return { marker: global.survived, big: Array.from({ length: 4000 }, (_, i) => ({ i, s: 'a'.repeat(2000) })) };`,
+  }) + '\n');
+  const res2 = await waitMsg(m => m.type === 'completed' && m.execution_id === id2);
+  assert.equal(res2.error ?? null, null);
+  assert.equal(res2.output_truncated, true);
+  assert.equal(res2.result.marker, 'yes-still-here');
+  assert.equal(exited, null, 'worker must remain alive with globals intact');
+});
+
+test('capabilities allow missing safe Node built-ins and installed Prismarine packages in paper_aligned', async t => {
+  const policy = modulePolicy('paper_aligned');
+  const expectedBuiltins = [
+    'perf_hooks', 'assert/strict', 'stream/promises', 'stream/consumers',
+    'util/types', 'path/posix', 'readline', 'constants', 'console',
+  ];
+  const expectedPrismarine = [
+    'prismarine-recipe', 'prismarine-chat', 'prismarine-world', 'prismarine-chunk',
+    'prismarine-nbt', 'prismarine-physics', 'prismarine-registry', 'prismarine-biome',
+  ];
+  for (const mod of expectedBuiltins) {
+    assert.ok(policy.allowed.includes(mod), `missing bare built-in ${mod}`);
+    assert.ok(policy.allowed.includes(`node:${mod}`), `missing node:${mod}`);
+  }
+  for (const pkg of expectedPrismarine) {
+    assert.ok(policy.allowed.includes(pkg), `missing Prismarine package ${pkg}`);
+  }
+
+  // Verify every new Node built-in loads cleanly inside a live paper_aligned worker.
+  const f = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: true });
+  const { base } = await f.createSession();
+  const res = await f.wait(base, (await f.submit(base, `
+    const mods = ['perf_hooks', 'node:perf_hooks', 'assert/strict', 'node:assert/strict',
+      'stream/promises', 'node:stream/promises', 'stream/consumers', 'node:stream/consumers',
+      'util/types', 'node:util/types', 'path/posix', 'node:path/posix',
+      'readline', 'node:readline', 'constants', 'node:constants', 'console', 'node:console'];
+    return Object.fromEntries(mods.map(name => [name, typeof require(name)]));
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  for (const [name, type] of Object.entries(res.result)) {
+    assert.ok(type === 'object' || type === 'function', `${name} failed to load (${type})`);
+  }
+});
+
+test('bot.attack in worker never throws on out-of-range or vanished mobs while blocking Vanilla kick targets', async t => {
+  const f = await fixture(t, { lifecycle: 'paper_aligned', paperSingleProgram: true });
+  const { base } = await f.createSession();
+
+  const res = await f.wait(base, (await f.submit(base, `
+    // Out-of-range mob (100m away) -> must NOT throw!
+    bot.fake.spawnEntity({ id: 50, name: 'enderman', type: 'mob', position: { x: 100, y: 64, z: 0 } });
+    const farEnderman = bot.entities[50];
+    const farAttackOk = Boolean(bot.attack(farEnderman));
+
+    // Vanished / despawned mob -> silent no-op (returns undefined, no throw!).
+    bot.fake.despawnEntity(50);
+    const vanishedReturn = bot.attack(farEnderman);
+
+    // Self and item -> still throw locally (anti_kick).
+    bot.fake.spawnEntity({ id: 51, name: 'item', type: 'object', position: { x: 1, y: 64, z: 0 } });
+    const errs = [];
+    for (const bad of [bot.entity, bot.entities[51], null]) {
+      try { bot.attack(bad); errs.push('allowed'); }
+      catch (err) { errs.push(err.name); }
+    }
+    return { farAttackOk, vanishedIsUndefined: vanishedReturn === undefined, errs };
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  assert.equal(res.result.farAttackOk, true);
+  assert.equal(res.result.vanishedIsUndefined, true);
+  assert.deepEqual(res.result.errs, ['Error', 'Error', 'TypeError']);
+});
+
+test('stability airbags are configurable, disclosed in /health and session, and disable cleanly when turned off', async t => {
+  // 1. Default ON disclosure in /health and session metadata.
+  const def = await fixture(t);
+  const healthDef = (await def.req('GET', '/health')).body;
+  assert.deepEqual(healthDef.stability_guards, {
+    physics_guard: true,
+    pathfinder_rejection_guard: true,
+    soft_reset_enabled: true,
+    attack_guard_mode: 'anti_kick',
+  });
+  const { session: sessDef } = await def.createSession();
+  assert.deepEqual(sessDef.stability_guards, healthDef.stability_guards);
+
+  // 2. All airbags turned OFF (using env-style '0'/'false'/'off' strings too).
+  const off = await fixture(t, {
+    physicsGuard: '0',
+    pathfinderRejectionGuard: 'false',
+    softResetEnabled: '0',
+    attackGuardMode: 'off',
+  });
+  const healthOff = (await off.req('GET', '/health')).body;
+  assert.deepEqual(healthOff.stability_guards, {
+    physics_guard: false,
+    pathfinder_rejection_guard: false,
+    soft_reset_enabled: false,
+    attack_guard_mode: 'off',
+  });
+  const { base: offBase, session: sessOff } = await off.createSession();
+  assert.deepEqual(sessOff.stability_guards, healthOff.stability_guards);
+
+  // With ATTACK_GUARD_MODE=off, bot.attack is unwrapped so even self-attack is NOT blocked locally.
+  const unwrapped = await off.wait(offBase, (await off.submit(offBase, `
+    const res = bot.attack(bot.entity);
+    return { attackedSelfId: res?.id ?? null };
+  `)).execution_id);
+  assert.equal(unwrapped.status, 'succeeded', JSON.stringify(unwrapped.error));
+  assert.equal(unwrapped.result.attackedSelfId, 1);
+
+  // With SOFT_RESET_ENABLED=0 and PATHFINDER_REJECTION_GUARD=0, an unhandled PathStopped rejection
+  // is NOT ignored and triggers a hard worker restart (runtime_epoch -> 2) instead of soft reset!
+  const crash = await off.wait(offBase, (await off.submit(offBase, `
+    global.beforeCrash = 'gone-after-hard-reset';
+    Promise.reject(Object.assign(new Error('stopped'), { name: 'PathStopped' }));
+    await bot.fake.wait(2000);
+  `, { timeout_ms: 4000 })).execution_id);
+  assert.equal(crash.status, 'interrupted');
+  const afterCrash = await off.wait(offBase, (await off.submit(offBase, `return typeof global.beforeCrash`)).execution_id);
+  assert.equal(afterCrash.status, 'succeeded');
+  assert.equal(afterCrash.result, 'undefined');
+  assert.equal(afterCrash.runtime_epoch, 2);
+  const events = (await off.req('GET', `${offBase}/events?limit=1000`)).body.events;
+  assert.equal(events.some(e => e.kind === 'runtime_soft_reset'), false);
+  assert.equal(events.some(e => e.kind === 'runtime_reset'), true);
+
+  // Contrast: with PATHFINDER_REJECTION_GUARD=1 (default), unhandled PathStopped is safely ignored.
+  const { base: defBase } = await def.createSession('bob');
+  const ignored = await def.wait(defBase, (await def.submit(defBase, `
+    global.stillAlive = 'yes';
+    Promise.reject(Object.assign(new Error('stopped'), { name: 'PathStopped' }));
+    await bot.fake.wait(30);
+    return global.stillAlive;
+  `)).execution_id);
+  assert.equal(ignored.status, 'succeeded', JSON.stringify(ignored.error));
+  assert.equal(ignored.result, 'yes');
+  assert.equal(ignored.runtime_epoch, 1);
+
+  // 3. Env var parsing directly through process.env when camelCase options are omitted.
+  const prevEnv = {
+    PHYSICS_GUARD: process.env.PHYSICS_GUARD,
+    PATHFINDER_REJECTION_GUARD: process.env.PATHFINDER_REJECTION_GUARD,
+    SOFT_RESET_ENABLED: process.env.SOFT_RESET_ENABLED,
+    ATTACK_GUARD_MODE: process.env.ATTACK_GUARD_MODE,
+  };
+  process.env.PHYSICS_GUARD = '0';
+  process.env.PATHFINDER_REJECTION_GUARD = 'false';
+  process.env.SOFT_RESET_ENABLED = '0';
+  process.env.ATTACK_GUARD_MODE = 'off';
+  try {
+    const fromEnv = await fixture(t);
+    const envHealth = (await fromEnv.req('GET', '/health')).body;
+    assert.deepEqual(envHealth.stability_guards, {
+      physics_guard: false,
+      pathfinder_rejection_guard: false,
+      soft_reset_enabled: false,
+      attack_guard_mode: 'off',
+    });
+    const { session: envSess } = await fromEnv.createSession('carol');
+    assert.deepEqual(envSess.stability_guards, envHealth.stability_guards);
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

@@ -1,6 +1,7 @@
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { MAX_IPC_FRAME_BYTES } from './limits.js';
 
 export function parseEndpoint(value) {
   if (typeof value !== 'string' || !value) throw new Error('Remote worker endpoint must be tcp://host:port or unix:///path');
@@ -35,9 +36,9 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
   const pending = [];
   const write = message => {
     const line = JSON.stringify(message);
-    if (Buffer.byteLength(line) > 1048576) throw new Error('Remote worker frame too large');
+    if (Buffer.byteLength(line) > MAX_IPC_FRAME_BYTES + 4096) throw new Error('Remote worker frame too large');
     if (!socket || socket.destroyed) throw new Error('Remote worker disconnected');
-    if (socket.writableLength > 4194304) throw new Error('Remote worker backpressure exceeded');
+    if (socket.writableLength > MAX_IPC_FRAME_BYTES * 2) throw new Error('Remote worker backpressure exceeded');
     return socket.write(line + '\n');
   };
   function exited(code = 0, signal = null) {
@@ -53,7 +54,7 @@ export function createRemoteWorker({ endpoint, token, workerConfig, instanceId, 
     connection.once('connect', () => connection.write(JSON.stringify(message) + '\n'));
     connection.on('data', chunk => {
       buffer += chunk.toString('utf8');
-      if (Buffer.byteLength(buffer) > 2097152) { connection.destroy(new Error('Remote worker frame limit')); return; }
+      if (Buffer.byteLength(buffer) > MAX_IPC_FRAME_BYTES * 2) { connection.destroy(new Error('Remote worker frame limit')); return; }
       let newline;
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);

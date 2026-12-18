@@ -6,6 +6,8 @@ import { spawn, fork } from 'node:child_process';
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
+import { MAX_IPC_FRAME_BYTES } from './limits.js';
+import { ATTACK_GUARD_MODES } from './client-movement-guard.js';
 
 export const SUPPORTED_CONTAINER_ENGINES = Object.freeze(['docker', 'podman']);
 export const PODMAN_PRESERVED_ENV_KEYS = Object.freeze([
@@ -149,7 +151,7 @@ const equalToken = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === B
 // Fields the launcher is allowed to forward from the supervisor-supplied
 // worker_config. Everything else is dropped; the game identity/network target
 // always comes from this launcher's fixed configuration.
-export const SAFE_WORKER_FIELDS = Object.freeze(['mode', 'username', 'version', 'lifecycle', 'maxBackgroundJobs', 'remainingRunMs', 'runDeadlineAt', 'maxLogs', 'maxLogBytes', 'maxResultBytes', 'leftoverPolicy', 'chatDelivery', 'maxLeftoverScopes', 'paperSingleProgram']);
+export const SAFE_WORKER_FIELDS = Object.freeze(['mode', 'username', 'version', 'lifecycle', 'maxBackgroundJobs', 'remainingRunMs', 'runDeadlineAt', 'maxLogs', 'maxLogBytes', 'maxResultBytes', 'leftoverPolicy', 'chatDelivery', 'maxLeftoverScopes', 'paperSingleProgram', 'physicsGuard', 'pathfinderRejectionGuard', 'softResetEnabled', 'attackGuardMode']);
 export const PHYSICS_STALL_MS_MIN = 3000;
 export const PHYSICS_STALL_MS_MAX = 60000;
 export const PHYSICS_STALL_MS_DEFAULT = 15000;
@@ -161,8 +163,21 @@ export function copySafeWorkerConfig(worker, fixed = {}) {
   if (!worker || typeof worker !== 'object' || Array.isArray(worker)) throw new Error('Worker configuration must be an object');
   const physicsStallMs = worker.physicsStallMs === undefined ? PHYSICS_STALL_MS_DEFAULT : worker.physicsStallMs;
   if (!Number.isSafeInteger(physicsStallMs) || physicsStallMs < PHYSICS_STALL_MS_MIN || physicsStallMs > PHYSICS_STALL_MS_MAX) throw new Error(`physicsStallMs must be a safe integer between ${PHYSICS_STALL_MS_MIN} and ${PHYSICS_STALL_MS_MAX}`);
+  for (const boolKey of ['physicsGuard', 'pathfinderRejectionGuard', 'softResetEnabled']) {
+    if (worker[boolKey] !== undefined && typeof worker[boolKey] !== 'boolean') {
+      throw new Error(`${boolKey} must be a boolean`);
+    }
+  }
+  const attackGuardMode = worker.attackGuardMode === undefined ? 'anti_kick' : worker.attackGuardMode;
+  if (typeof attackGuardMode !== 'string' || !ATTACK_GUARD_MODES.includes(attackGuardMode)) {
+    throw new Error(`attackGuardMode must be one of ${ATTACK_GUARD_MODES.join(', ')}`);
+  }
   const safeWorker = Object.fromEntries(SAFE_WORKER_FIELDS.map(key => [key, worker[key]]));
   safeWorker.physicsStallMs = physicsStallMs;
+  safeWorker.physicsGuard = worker.physicsGuard ?? true;
+  safeWorker.pathfinderRejectionGuard = worker.pathfinderRejectionGuard ?? true;
+  safeWorker.softResetEnabled = worker.softResetEnabled ?? true;
+  safeWorker.attackGuardMode = attackGuardMode;
   if (fixed.host !== undefined) safeWorker.host = fixed.host;
   if (fixed.port !== undefined) safeWorker.port = fixed.port;
   return safeWorker;
@@ -232,7 +247,7 @@ export async function startWorkerHost(options = {}) {
   function send(socket, value) {
     if (!socket || socket.destroyed) return;
     const line = JSON.stringify(value);
-    if (Buffer.byteLength(line) > 1048576 + 1024 || socket.writableLength > 4194304) { socket.destroy(); return; }
+    if (Buffer.byteLength(line) > MAX_IPC_FRAME_BYTES + 4096 || socket.writableLength > MAX_IPC_FRAME_BYTES * 2) { socket.destroy(); return; }
     socket.write(line + '\n');
   }
   function unlinkSocketFile() {
@@ -339,7 +354,7 @@ export async function startWorkerHost(options = {}) {
         proc.stdout.setEncoding('utf8');
         proc.stdout.on('data', chunk => {
           output += chunk.toString('utf8');
-          if (Buffer.byteLength(output) > 2097152) { stop(record, 'worker_output_limit').catch(fail); return; }
+          if (Buffer.byteLength(output) > MAX_IPC_FRAME_BYTES * 2) { stop(record, 'worker_output_limit').catch(fail); return; }
           let newline;
           while ((newline = output.indexOf('\n')) >= 0) {
             const line = output.slice(0, newline); output = output.slice(newline + 1);
@@ -357,14 +372,14 @@ export async function startWorkerHost(options = {}) {
         else if (message.type === 'stop') await stop(attached);
         else if (message.type === 'worker') {
           const encoded = JSON.stringify(message.message);
-          if (Buffer.byteLength(encoded) > 1048576 || attached.proc.stdin.writableLength > 4194304) throw new Error('Worker input limit');
+          if (Buffer.byteLength(encoded) > MAX_IPC_FRAME_BYTES || attached.proc.stdin.writableLength > MAX_IPC_FRAME_BYTES * 2) throw new Error('Worker input limit');
           attached.proc.stdin.write(encoded + '\n');
         } else throw new Error('Unknown control message');
       }
     }
     socket.on('data', chunk => {
       buffer += chunk.toString('utf8');
-      if (Buffer.byteLength(buffer) > 2097152) { socket.destroy(); return; }
+      if (Buffer.byteLength(buffer) > MAX_IPC_FRAME_BYTES * 2) { socket.destroy(); return; }
       let newline;
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
