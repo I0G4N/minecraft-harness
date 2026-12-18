@@ -53,6 +53,7 @@
     view: 'overview', programTab: 'programs', measurementWindow: 'full_session', generation: 0,
     poll: true, coreBusy: null, resourcesBusy: null, resourceItems: [], resourceCursor: null,
     resourceMore: false, resourceScope: {}, resourceCompleteness: {}, resourceLoaded: false, resourceHistory: false,
+    liveReportAt: 0, reportSource: 'none',
     pages: Object.fromEntries(['events', 'programs', 'jobs', 'chat', 'observer'].map(key => [key, pageState()])),
     drawerGeneration: 0, drawerFocus: null, pendingControl: null, controlCommand: null, lastError: '', stageLimit: 20, figuresAt: 0
   };
@@ -67,6 +68,23 @@
   const num = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
   const label = value => LABELS[value] || (value == null || value === '' ? '未知' : String(value));
   const number = (value, digits = 0) => num(value) === null ? '未知' : value.toLocaleString('zh-CN', {maximumFractionDigits: digits});
+  const compactTokens = value => {
+    const n = num(value);
+    if (n === null) return '未知';
+    if (n >= 1e6) return (n / 1e6).toLocaleString('en-US', {maximumFractionDigits: 1}) + 'M';
+    if (n >= 1e3) return (n / 1e3).toLocaleString('en-US', {maximumFractionDigits: 1}) + 'K';
+    return number(n);
+  };
+  const partialNumber = (exact, partialSum, unknownCount) => {
+    if (num(exact) !== null) return number(exact);
+    if (num(partialSum) !== null) {
+      const unk = num(unknownCount);
+      return number(partialSum) + (unk ? '（' + number(unk) + ' 次未知）' : '（含未知）');
+    }
+    return '未知';
+  };
+  const pricingMissing = () => state.overview.completeness?.pricing_configured === false;
+  const costDisplay = (value, {fallback = '未知'} = {}) => num(value) !== null ? money(value) : (pricingMissing() ? '未配价格表' : fallback);
   const money = value => num(value) === null ? '未知' : '$' + value.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 4});
   const short = (value, length = 120) => value == null ? '未知' : String(value).slice(0, length) + (String(value).length > length ? '…' : '');
   const jsonText = value => { try { return JSON.stringify(value, null, 2); } catch { return '无法显示该记录'; } };
@@ -219,8 +237,9 @@
     set('hud-status', label(status), tone(status));
     set('hud-time', duration(overview.active_wall_seconds ?? state.status.active_wall_seconds ?? state.report?.metrics?.wall_time_s));
     set('hud-programs', number(counts.programs) + ' 次提交');
-    const calls = num(budget.calls), cost = num(costs.cost_usd) ?? num(budget.cost_usd);
-    set('hud-model', number(calls) + ' 次 · ' + money(cost));
+    const calls = num(budget.calls), cost = num(costs.cost_usd) ?? (pricingMissing() ? null : num(budget.cost_usd));
+    const modelTail = cost !== null ? money(cost) : (pricingMissing() && (num(budget.input_tokens) !== null || num(budget.output_tokens) !== null) ? compactTokens(budget.input_tokens) + '/' + compactTokens(budget.output_tokens) + ' tok' : costDisplay(cost));
+    set('hud-model', number(calls) + ' 次 · ' + modelTail);
     const observerText = observer.degraded ? '已降级' : counts.observer_reports ? number(counts.observer_reports) + ' 份报告' : (observer.outcome?.status ? label(observer.outcome.status) : '等待审阅');
     set('hud-observer', observerText, observer.degraded ? 'bad' : counts.observer_reports ? 'good' : null);
   }
@@ -258,7 +277,9 @@
     const elapsed = o.active_wall_seconds ?? state.status.active_wall_seconds ?? state.report?.metrics?.wall_time_s;
     metric(metrics, '实验运行时长', duration(elapsed), '', '实际运行时间 · 停服时间单独记录', true);
     metric(metrics, '程序提交', number(counts.programs), '次', '以持久提交账本为准');
-    metric(metrics, '已结算模型费用', money(costs.cost_usd), '', num(costs.cost_usd) === null ? '已知部分 ' + money(costs.known_cost_usd) + ' · 总额仍未知' : '玩家、Observer 与交接调用合计');
+    const budget = obj(o.budget || state.status.budget);
+    const costFoot = num(costs.cost_usd) !== null ? '玩家、Observer 与交接调用合计' : pricingMissing() ? '未配置价格表 · 累计 ' + compactTokens(budget.input_tokens) + ' 输入 / ' + compactTokens(budget.output_tokens) + ' 输出 tok' : '已知部分 ' + money(costs.known_cost_usd) + ' · 总额仍未知';
+    metric(metrics, '已结算模型费用', costDisplay(costs.cost_usd), '', costFoot);
     metric(metrics, '已记录事件', number(counts.events ?? state.status.event_count), '条', '全账本统计 · 列表按需分页');
     const health = $('health-items'); health.replaceChildren();
     const observer = obj(o.observer), active = state.status.supervisor_active;
@@ -277,7 +298,8 @@
       clickable(item, () => showEvent(event)); recent.append(item);
     }
     if (!recent.children.length) empty(recent, '暂无动态', '产生事件后，最近动态会显示在这里。');
-    facts($('run-metadata'), [['运行名称', info.name || state.run], ['运行 ID', info.run_id], ['实验模式', label(info.profile)], ['开始记录', time(info.created_at, true)], ['世界 epoch', info.world_epoch ?? state.status.world_epoch], ['运行时 epoch', info.runtime_epoch ?? state.status.runtime_epoch], ['数据性质', info.diagnostic_only ? '合成／诊断数据' : info.diagnostic_only === false ? '真实环境运行' : '未知'], ['目标', info.goal || state.report?.task || '未提供目标']]);
+    const rtEpoch = info.runtime_epoch ?? state.status.runtime_epoch;
+    facts($('run-metadata'), [['运行名称', info.name || state.run], ['运行 ID', info.run_id], ['实验模式', label(info.profile)], ['开始记录', time(info.created_at, true)], ['世界 epoch', info.world_epoch ?? state.status.world_epoch], ['运行时 epoch', rtEpoch != null ? rtEpoch : (arr(info.players).length ? '各玩家独立' : '未知')], ['数据性质', info.diagnostic_only ? '合成／诊断数据' : info.diagnostic_only === false ? '真实环境运行' : '未知'], ['目标', info.goal || state.report?.task || '未提供目标']]);
     drawResourceCharts();
   }
   function healthRow(container, title, value, description, style) {
@@ -294,7 +316,8 @@
       const programCount = player ? Object.values(obj(player.execution_status_counts)).reduce((sum, count) => sum + (num(count) || 0), 0) : null;
       const cell = node('td'); cell.append(actorCell(actor.actor_id));
       const statusCell = node('td'); statusCell.append(badge(actor.actor_id === 'observer' ? '审阅角色' : '已记录活动', 'neutral'));
-      row.append(cell, node('td', number(programCount)), node('td', costGroups.length ? number(costGroups.reduce((sum, group) => sum + (num(group.calls) || 0), 0)) : '未知'), statusCell); table.append(row);
+      const programText = actor.actor_id === 'observer' ? '—' : number(programCount);
+      row.append(cell, node('td', programText), node('td', costGroups.length ? number(costGroups.reduce((sum, group) => sum + (num(group.calls) || 0), 0)) : '未知'), statusCell); table.append(row);
     }
     if (!table.children.length) empty(table, '尚无参与者活动', '参与者首次产生事件后会出现在这里。', 4);
   }
@@ -439,32 +462,45 @@
     if (evaluation.capability_success === true) return '任务成功已核验';
     return label(evaluation.status || 'unknown');
   }
-  async function loadReport() {
-    if (['loading', 'loaded', 'too_large'].includes(state.reportState)) return;
+  function runIsActive() {
+    return state.overview.status === 'running' || state.status.supervisor_active === true || state.overview.completeness?.report_stale === true;
+  }
+  async function loadReport({refreshLive = false} = {}) {
+    if (state.reportState === 'loading') return;
+    if (!refreshLive && ['loaded', 'too_large'].includes(state.reportState)) return;
     state.reportState = 'loading'; const generation = state.generation;
+    const preferLive = runIsActive();
     try {
+      if (preferLive) {
+        state.liveReportAt = Date.now();
+        const live = await api('/api/live-report', { run: state.run });
+        if (generation !== state.generation) return;
+        if (live && live.available && live.report) {
+          state.report = obj(live.report); state.reportState = 'loaded'; state.reportSource = 'live';
+          renderEvaluation(); renderActors(); renderResources(); return;
+        }
+      }
       let offset = 0, text = '', result;
       do {
         result = await api('/api/report', {format: 'json', offset, limit: 64000});
         if (generation !== state.generation) return;
         if (result.available === false) {
-          // Active runs have no finalized report yet. Build a read-only live
-          // snapshot for the evidence page instead of leaving every metric unknown.
+          state.liveReportAt = Date.now();
           const live = await api('/api/live-report', { run: state.run });
           if (generation !== state.generation) return;
           if (live && live.available && live.report) {
-            state.report = obj(live.report); state.reportState = 'loaded';
+            state.report = obj(live.report); state.reportState = 'loaded'; state.reportSource = 'live';
             renderEvaluation(); renderActors(); renderResources(); return;
           }
-          state.reportState = 'unavailable'; renderEvaluation(); return;
+          state.reportState = 'unavailable'; state.reportSource = 'none'; renderEvaluation(); return;
         }
         text += result.content || '';
         if (text.length > 512000) { state.reportState = 'too_large'; renderEvaluation(); return; }
         offset = result.next_offset;
       } while (offset !== null && offset !== undefined);
-      state.report = obj(JSON.parse(text)); state.reportState = 'loaded';
+      state.report = obj(JSON.parse(text)); state.reportState = 'loaded'; state.reportSource = 'saved';
       renderEvaluation(); renderActors(); renderResources();
-    } catch (error) { if (generation === state.generation) { state.reportState = 'unavailable'; renderEvaluation(); reportError(error); } }
+    } catch (error) { if (generation === state.generation) { if (state.reportState === 'loading') state.reportState = state.report ? 'loaded' : 'unavailable'; renderEvaluation(); reportError(error); } }
   }
   function measurement() { return state.report?.paper_metrics?.[state.measurementWindow] || null; }
   function renderEvaluation() {
@@ -486,14 +522,15 @@
     if (arr(evaluation?.evidence_refs).length) { const refs = node('div', null, 'criterion-references'); arr(evaluation.evidence_refs).slice(0, 20).forEach(ref => refs.append(referenceButton(ref))); criteria.append(refs); }
     if (!criteria.children.length) empty(criteria, '尚无可显示的规则或证据', '诊断任务与未完成评估不会生成虚构的游戏进度。');
     const window = measurement(), full = state.report?.paper_metrics?.full_session;
-    $('window-note').textContent = state.reportState === 'loaded' ? '统计来自已保存报告，非每次页面刷新重新评估。' : state.reportState === 'loading' ? '正在分页读取已保存报告…' : state.reportState === 'too_large' ? '报告超过页面解析上限，可打开原始报告分页查看。' : '尚无可用的已保存报告；不会自动生成或补齐统计。';
+    $('window-note').textContent = state.reportState === 'loaded' ? (state.reportSource === 'live' ? '统计来自当前运行账本的实时只读快照（未修改原始记录）。' : '统计来自已保存报告，非每次页面刷新重新评估。') : state.reportState === 'loading' ? '正在读取统计报告…' : state.reportState === 'too_large' ? '报告超过页面解析上限，可打开原始报告分页查看。' : '尚无可用的已保存报告；不会自动生成或补齐统计。';
     const metrics = $('evidence-metrics'); metrics.replaceChildren();
     let stages = arr(state.report?.paper_metrics?.stage_timeline);
     if (state.measurementWindow === 'pre_first_success') stages = window ? stages.filter(stage => num(stage.source_time) === null || window.end_time != null && stage.source_time <= window.end_time) : [];
     const stageOmitted = state.report?.paper_metrics?.stage_timeline_omitted;
     const serverComplete = window?.server_evidence_complete ?? window?.complete;
+    const observedDeaths = num(window?.authoritative_server_counts?.death);
     metric(metrics, '统计窗口时长', duration(window?.duration_s), '', '从首个可信程序开始计时');
-    metric(metrics, '服务端死亡记录', number(serverComplete === true && window?.authoritative_server_counts ? window.authoritative_server_counts.death ?? 0 : null), '次', '证据缺失时不按零计算');
+    metric(metrics, '服务端死亡记录', serverComplete === true && window?.authoritative_server_counts ? number(window.authoritative_server_counts.death ?? 0) : (observedDeaths !== null ? number(observedDeaths) : '未知'), serverComplete === true ? '次' : (observedDeaths !== null ? '次*' : ''), serverComplete === true ? '证据缺失时不按零计算' : (observedDeaths !== null ? '* 已从服务端日志观测到；因存在日志缺口不宣称完整' : '证据缺失时不按零计算'));
     metric(metrics, '报告中可见阶段', state.report && window ? number(stages.length) : '未知', '项', stageOmitted ? '报告另有 ' + number(stageOmitted) + ' 项省略，当前计数不是全量' : '只显示有直接证据的阶段');
     const timeline = $('stage-timeline'); timeline.replaceChildren();
     const visibleStages = Math.min(stages.length, Math.max(20, state.stageLimit));
@@ -519,7 +556,8 @@
     const table = $('evidence-players'); table.replaceChildren();
     for (const player of arr(window?.players)) {
       const row = node('tr'), actor = node('td'); actor.append(actorCell(player.actor_id));
-      row.append(actor, node('td', duration(player.program_duration_s?.p50) + ' / ' + duration(player.program_duration_s?.p95)), node('td', percent(player.active_fraction) + ' / ' + percent(player.combined_active_fraction)), node('td', number(player.error_count) + ' / ' + number(player.timeout_count)), node('td', number(player.death_count_complete ? player.death_count : null))); table.append(row);
+      const deathText = player.death_count_complete ? number(player.death_count) : (num(player.death_count) !== null ? number(player.death_count) + '*' : '未知');
+      row.append(actor, node('td', duration(player.program_duration_s?.p50) + ' / ' + duration(player.program_duration_s?.p95)), node('td', percent(player.active_fraction) + ' / ' + percent(player.combined_active_fraction)), node('td', number(player.error_count) + ' / ' + number(player.timeout_count)), node('td', deathText)); table.append(row);
     }
     if (!table.children.length) empty(table, '当前统计窗口暂无报告数据', '打开原始报告可查看完整口径与限制。', 5);
   }
@@ -600,34 +638,40 @@
     const metrics = $('resource-metrics'); metrics.replaceChildren();
     metric(metrics, 'Python 内存', bytes(resources.python_rss_bytes), '', resources.sampled_at ? '最近采样 ' + time(resources.sampled_at) : '尚无当前采样', true);
     metric(metrics, '模型调用', number(budget.calls), '次', '包括玩家、Observer 与上下文交接');
-    metric(metrics, '已结算费用', money(costs.cost_usd), '', costs.unknown_cost_calls ? number(costs.unknown_cost_calls) + ' 次调用费用未知' : '按冻结价格表与实际 usage 结算');
+    metric(metrics, '已结算费用', costDisplay(costs.cost_usd), '', pricingMissing() ? '当前模型未配置价格表，仅统计 token 用量' : (costs.unknown_cost_calls ? number(costs.unknown_cost_calls) + ' 次调用费用未知' : '按冻结价格表与实际 usage 结算'));
     const pending = budget.pending && typeof budget.pending === 'object' ? Object.values(budget.pending) : null;
     const reserved = pending && pending.every(item => num(item.reserved_cost) !== null) ? pending.reduce((total, item) => total + item.reserved_cost, 0) : null;
-    metric(metrics, '并发预留', number(pending ? pending.length : null), '次', '预留金额 ' + money(reserved));
+    metric(metrics, '并发预留', number(pending ? pending.length : null), '次', pricingMissing() ? '未配置价格表' : '预留金额 ' + money(reserved));
     const bars = $('budget-bars'); bars.replaceChildren();
     const limits = obj(o.budget_limits || budget.limits || state.status.budget_limits);
-    budgetBar(bars, '模型调用', budget.calls, limits.total_model_calls, '次');
-    budgetBar(bars, '已知费用', costs.known_cost_usd, limits.max_cost_usd, 'USD', '未知费用不视为零；预留与已结算分开。');
-    budgetBar(bars, '有效运行时长', o.active_wall_seconds, num(limits.wall_time_minutes) === null ? null : limits.wall_time_minutes * 60, '秒');
+    budgetBar(bars, '模型调用', budget.calls, limits.total_model_calls, '次', undefined, Object.prototype.hasOwnProperty.call(limits, 'total_model_calls') && limits.total_model_calls === null);
+    budgetBar(bars, '已知费用', pricingMissing() ? null : costs.known_cost_usd, limits.max_cost_usd, 'USD', pricingMissing() ? '未配置价格表；仅统计 token 用量。' : '未知费用不视为零；预留与已结算分开。', Object.prototype.hasOwnProperty.call(limits, 'max_cost_usd') && limits.max_cost_usd === null);
+    budgetBar(bars, '有效运行时长', o.active_wall_seconds, num(limits.wall_time_minutes) === null ? null : limits.wall_time_minutes * 60, '秒', undefined, Object.prototype.hasOwnProperty.call(limits, 'wall_time_minutes') && limits.wall_time_minutes === null);
     const unknown = num(budget.unknown_usage_calls);
     bars.append(node('p', '用量未知的调用：' + number(unknown) + ' 次。' + (Object.keys(limits).length ? '' : '当前接口未提供预算上限，页面不会推断剩余额度。'), 'data-hint'));
     const table = $('cost-table'); table.replaceChildren();
     const groups = arr(costs.groups).length ? costs.groups : arr(state.report?.paper_metrics?.full_session?.costs?.groups);
     for (const group of groups) {
       const row = node('tr'), actor = node('td'); actor.append(node('strong', group.actor_id || '未知参与者', 'actor-label'), node('small', label(group.role) + ' · ' + label(group.purpose), 'event-subtitle'));
-      const cost = node('td', money(group.cost_usd ?? group.estimated_cost_usd));
-      if (group.unknown_cost_calls) cost.append(node('small', number(group.unknown_cost_calls) + ' 次未知', 'event-subtitle'));
-      row.append(actor, node('td', number(group.calls)), node('td', number(group.input_tokens) + ' / ' + number(group.cached_input_tokens)), node('td', number(group.output_tokens) + ' / ' + number(group.reasoning_tokens)), cost); table.append(row);
+      const cost = node('td', costDisplay(group.cost_usd ?? group.estimated_cost_usd));
+      if (group.unknown_cost_calls && !pricingMissing()) cost.append(node('small', number(group.unknown_cost_calls) + ' 次未知', 'event-subtitle'));
+      const inText = partialNumber(group.input_tokens, group.input_tokens_sum, group.input_tokens_unknown);
+      const cacheText = partialNumber(group.cached_input_tokens, group.cached_input_tokens_sum, group.cached_input_tokens_unknown);
+      const outText = partialNumber(group.output_tokens, group.output_tokens_sum, group.output_tokens_unknown);
+      const reasonText = partialNumber(group.reasoning_tokens, group.reasoning_tokens_sum, group.reasoning_tokens_unknown);
+      row.append(actor, node('td', number(group.calls)), node('td', inText + ' / ' + cacheText), node('td', outText + ' / ' + reasonText), cost); table.append(row);
     }
     if (!table.children.length) empty(table, '暂无已结算用量', '模型调用完成结算后，按角色和用途显示。未知费用不会显示为免费。', 5);
-    facts($('storage-metadata'), [['运行目录', state.status.run_dir || state.run], ['运行目录已测量', bytes(storage.measured_run_bytes ?? storage.total_bytes ?? storage.bytes ?? resources.run_bytes)], ['原始产物', bytes(storage.artifact_bytes)], ['工作区', bytes(storage.workspace_bytes ?? resources.workspace_bytes)], ['磁盘可用', bytes(storage.free_disk_bytes ?? storage.disk_free_bytes ?? resources.disk_free_bytes)], ['输入 token（累计）', number(budget.input_tokens)], ['输出 token（累计）', number(budget.output_tokens)], ['资源历史', state.resourceItems.length ? number(state.resourceItems.length) + ' 个持久采样' : '暂无持久时间序列']]);
+    const wsBytes = storage.workspace_bytes ?? resources.workspace_bytes;
+    facts($('storage-metadata'), [['运行目录', state.status.run_dir || state.run], ['运行目录已测量', bytes(storage.measured_run_bytes ?? storage.total_bytes ?? storage.bytes ?? resources.run_bytes)], ['原始产物', bytes(storage.artifact_bytes)], ['工作区', wsBytes != null ? bytes(wsBytes) : '未单独统计'], ['磁盘可用', bytes(storage.free_disk_bytes ?? storage.disk_free_bytes ?? resources.disk_free_bytes)], ['输入 token（累计）', number(budget.input_tokens)], ['输出 token（累计）', number(budget.output_tokens)], ['资源历史', state.resourceItems.length ? number(state.resourceItems.length) + ' 个持久采样' : '暂无持久时间序列']]);
     drawResourceCharts();
     updateResourcePager();
   }
-  function budgetBar(container, title, value, maximum, unit, foot) {
+  function budgetBar(container, title, value, maximum, unit, foot, unlimited = false) {
     const group = node('div', null, 'budget-item'), heading = node('div', null, 'budget-label');
-    const display = unit === 'USD' ? money(value) : number(value);
-    heading.append(node('span', title), node('span', display + (num(maximum) !== null ? ' / ' + (unit === 'USD' ? money(maximum) : number(maximum)) : ' / 未知上限')));
+    const display = unit === 'USD' ? costDisplay(value) : number(value);
+    const limitText = num(maximum) !== null ? (unit === 'USD' ? money(maximum) : number(maximum)) : (unlimited ? '无上限' : '未知上限');
+    heading.append(node('span', title), node('span', display + ' / ' + limitText));
     group.append(heading);
     if (num(value) !== null && num(maximum) !== null && maximum > 0) {
       const track = node('div', null, 'progress-track'), fraction = value / maximum, fill = node('div', null, 'progress-fill' + (fraction >= 1 ? ' bad' : fraction > .8 ? ' warning' : ''));
@@ -1755,7 +1799,7 @@
   }
   function closeNavigation() { $('sidebar').classList.remove('open'); $('nav-backdrop').hidden = true; $('nav-toggle').setAttribute('aria-expanded', 'false'); }
   async function changeRun(value) {
-    state.generation++; state.run = value; state.overview = {}; state.status = {}; state.report = null; state.reportState = 'not_loaded'; state.pendingControl = null;
+    state.generation++; state.run = value; state.overview = {}; state.status = {}; state.report = null; state.reportState = 'not_loaded'; state.reportSource = 'none'; state.liveReportAt = 0; state.pendingControl = null;
     const url = new URL(location.href); url.searchParams.set('run', value); history.replaceState(null, '', url);
     state.pages = Object.fromEntries(['events', 'programs', 'jobs', 'chat', 'observer'].map(key => [key, pageState()]));
     state.resourceItems = []; state.resourceCursor = null; state.resourceMore = false; state.resourceLoaded = false; state.resourceHistory = false; state.resourceScope = {}; state.resourceCompleteness = {};
@@ -1771,7 +1815,8 @@
     else if (state.view === 'programs') await loadPage(state.programTab, {refresh: true});
     else if (state.view === 'chat' || state.view === 'observer') await loadPage(state.view, {refresh: true});
     else if (state.view === 'overview' || state.view === 'resources') await loadResources();
-    else if (state.view === 'evidence' && state.reportState === 'unavailable') { state.reportState = 'not_loaded'; await loadReport(); }
+    else if (state.view === 'evidence' && (state.reportState === 'unavailable' || (runIsActive() && Date.now() - state.liveReportAt > 30000))) { await loadReport({refreshLive: true}); }
+    else if ((state.view === 'overview' || state.view === 'resources') && runIsActive() && Date.now() - state.liveReportAt > 30000) { await loadReport({refreshLive: true}); }
     else if (state.view === 'figures' && !fig.playing && Date.now() - state.figuresAt > 15000) { state.figuresAt = Date.now(); figStop(); await loadFigures(); }
   }
   const COMMANDS = {pause: ['暂停推理', '提交暂停请求。页面刷新暂停与这个实验控制操作相互独立。'], freeze: ['冻结世界', '通过 Supervisor 的既有流程暂停实验并冻结服务器。'], resume: ['恢复运行', '请求恢复实验；不会由页面重新提交或重放程序。'], checkpoint: ['保存检查点', '请求保存检查点和世界存档。'], stop: ['停止实验', '请求有序停止整个实验。再次运行需要遵循显式恢复流程。']};

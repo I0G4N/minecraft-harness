@@ -105,9 +105,43 @@ class DashboardDataTests(unittest.TestCase):
     def test_boolean_usage_is_unknown_and_zero_cost_is_known(self):
         self.append('model_usage', {'normalized_usage': {'input_tokens': True, 'output_tokens': 0}, 'cost': {'cost_usd': 0}})
         value = data.overview(self.path)
-        self.assertIsNone(value['costs']['groups'][0]['input_tokens'])
+        group = value['costs']['groups'][0]
+        self.assertIsNone(group['input_tokens'])
+        self.assertEqual(group['input_tokens_sum'], 0)
+        self.assertEqual(group['input_tokens_unknown'], 1)
         self.assertEqual(value['costs']['cost_usd'], 0)
-        self.assertEqual(value['costs']['groups'][0]['output_tokens'], 0)
+        self.assertEqual(group['output_tokens'], 0)
+        self.assertEqual(group['output_tokens_unknown'], 0)
+        self.assertFalse(value['completeness']['pricing_configured'])
+        self.assertFalse(value['completeness']['report_stale'])
+
+    def test_resumed_run_unfreezes_live_duration_and_flags_stale_saved_report(self):
+        from minecraft_harness.observer.report import build_report
+        rows = [
+            ('run_started', {'agents': ['player1'], 'mode': 'minecraft'}, 'supervisor', '2026-12-18T18:00:00+00:00'),
+            ('execution_running', {'execution_id': 'e1', 'record': {'execution_id': 'e1', 'started_at': '2026-12-18T18:00:10+00:00'}}, 'player1', '2026-12-18T18:00:10+00:00'),
+            ('run_finished', {'status': 'stopped'}, 'supervisor', '2026-12-18T18:10:00+00:00'),
+            ('run_resumed', {'agents': ['player1'], 'mode': 'minecraft'}, 'supervisor', '2026-12-18T18:11:00+00:00'),
+            ('execution_succeeded', {'execution_id': 'e1', 'record': {'execution_id': 'e1', 'started_at': '2026-12-18T18:00:10+00:00', 'finished_at': '2026-12-18T18:20:00+00:00', 'status': 'succeeded'}}, 'player1', '2026-12-18T18:20:00+00:00'),
+        ]
+        for kind, payload, actor, ts in rows:
+            ev = self.append(kind, payload, actor=actor)
+            with sqlite3.connect(self.path / 'events.sqlite3') as db:
+                db.execute('UPDATE events SET received_at=? WHERE event_seq=?', (ts, ev['event_seq']))
+        reports_dir = self.path / 'reports'
+        reports_dir.mkdir(exist_ok=True)
+        (reports_dir / 'report.json').write_text(json.dumps({'event_count': 3, 'metrics': {}}))
+        rec = Recorder(self.path)
+        rec.set_state('status', 'running')
+        rec.close()
+        ov = data.overview(self.path)
+        self.assertTrue(ov['completeness']['report_stale'])
+        report = build_report(self.path)
+        full = report['paper_metrics']['full_session']
+        self.assertGreater(full['duration_s'], 1100)
+        p1 = next(p for p in full['players'] if p['actor_id'] == 'player1')
+        self.assertEqual(p1['program_duration_s']['known_count'], 1)
+        self.assertEqual(p1['program_duration_s']['censored_count'], 0)
 
     def test_fake_model_with_real_runtime_is_diagnostic(self):
         manifest = json.loads((self.path / 'manifest.json').read_text())

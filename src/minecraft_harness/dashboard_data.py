@@ -317,7 +317,10 @@ def _usage_groups(connection):
     for row in connection.execute(query):
         item = dict(row)
         for field in fields:
-            item[field] = item.pop(field + '_sum') if item.pop(field + '_unknown') == 0 else None
+            unknown_count = item.pop(field + '_unknown')
+            partial_sum = item[field + '_sum']
+            item[field + '_unknown'] = unknown_count
+            item[field] = partial_sum if unknown_count == 0 else None
         item['cost_usd'] = item['known_cost_usd'] if not item['unknown_cost_calls'] else None
         groups.append(item)
     unknown = sum(item['unknown_cost_calls'] for item in groups)
@@ -370,7 +373,7 @@ def overview(run_dir):
                 'status': state.get('status', 'unknown'), 'evaluation': evaluation,
                 'first_success': state.get('first_verified_success', state.get('first_success')),
                 'budget': state.get('budget'), 'costs': costs, 'resources': state.get('resources'),
-                'budget_limits': {key: config.get('budgets', {}).get(key) for key in ('total_model_calls', 'max_cost_usd', 'wall_time_minutes')},
+                'budget_limits': {key: config.get('budgets', {}).get(key) for key in ('total_model_calls', 'max_cost_usd', 'wall_time_minutes', 'max_web_calls')},
                 'storage': state.get('storage'), 'active_wall_seconds': state.get('active_wall_seconds'),
                 'counts': {'events': sum(counts.values()), 'by_kind': counts, 'program_statuses': program_counts,
                            'programs': program_total,
@@ -390,6 +393,8 @@ def overview(run_dir):
                              'report_through_event_count': report.get('event_count'),
                              'claim': 'No gaps in event names is not proof that evidence is complete.'},
                 'scope': scope, 'completeness': {'aggregate_scope': 'all_ledger', 'cost_complete': costs['cost_usd'] is not None,
+                                                'pricing_configured': bool(config.get('pricing') or manifest.get('pricing')),
+                                                'report_stale': bool(state.get('status') == 'running' and report),
                                                 'success_source': 'persisted_deterministic_evaluation_only'}}
     return _cached(run_dir, 'overview', compute)
 

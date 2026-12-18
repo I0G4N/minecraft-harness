@@ -179,6 +179,11 @@ class Analysis:
         if now is not None: self.last_time=max(self.last_time or now,now)
         if event.get('kind') in {'run_finished','run_stopped'} and now is not None:
             self.finished_at=max(self.finished_at or now,now)
+        elif event.get('kind')=='run_resumed' and now is not None:
+            # Clear a prior stop timestamp when the run resumes so live reports
+            # do not freeze duration_s and censor every resumed-session program.
+            if self.finished_at is None or now>=self.finished_at:
+                self.finished_at=None
         if event.get('event_seq')==self.success_seq: self.success_time=now
         if event.get('source')=='agent_claim': return
         kind=event['kind']; payload=event.get('payload',{}); record=payload_record(event)

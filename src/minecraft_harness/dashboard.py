@@ -34,6 +34,7 @@ _WORLD_DIM_MAX = 256
 _WORLD_COORD_LIMIT = 30_000_000
 _WORLD_CACHE_DEFAULT_TTL_S = 15.0
 _GZIP_MIN_BYTES = 1024
+_LIVE_REPORT_CACHE_TTL_S = 15.0
 _STATIC_IMMUTABLE_CACHE = 'private, max-age=604800, immutable'
 _STATIC_REVALIDATE_CACHE = 'private, no-cache'
 _FAVICON_SVG = (
@@ -484,6 +485,8 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
     token = secrets.token_urlsafe(32)
     static_cache_lock = threading.Lock()
     static_cache: dict[str, tuple[float, int, bytes, bytes | None, str]] = {}
+    live_report_lock = threading.Lock()
+    live_report_cache: dict[str, tuple[float, dict]] = {}
 
     def load_static_entry(cache_key: str, raw_loader, *, compress: bool) -> tuple[bytes, bytes | None, str]:
         if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg'}:
@@ -753,13 +756,25 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     return
                 if parsed.path == '/api/live-report':
                     run_path = catalog.resolve(value('run'))
+                    cache_key = str(run_path.resolve())
+                    now = time.monotonic()
+                    with live_report_lock:
+                        cached_live = live_report_cache.get(cache_key)
+                    if cached_live is not None and (now - cached_live[0]) < _LIVE_REPORT_CACHE_TTL_S:
+                        self.send_json(cached_live[1], compress=True)
+                        return
                     from .observer.report import build_report
                     try:
                         report = build_report(run_path)
                     except (OSError, ValueError, sqlite3.Error) as error:
                         self.send_json({'available': False, 'error': str(error)[:500]}, 200)
                         return
-                    self.send_json({'available': True, 'report': report}, compress=True)
+                    payload = {'available': True, 'report': report}
+                    with live_report_lock:
+                        if len(live_report_cache) > 16:
+                            live_report_cache.clear()
+                        live_report_cache[cache_key] = (time.monotonic(), payload)
+                    self.send_json(payload, compress=True)
                     return
                 path = catalog.resolve(value('run'))
                 if parsed.path == '/api/status':
