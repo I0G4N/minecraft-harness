@@ -81,6 +81,21 @@ class ExecutionGateway:
         self.cli_broker = None
         self.completion_lock = asyncio.Lock()
 
+    def sync_run_deadline(self, *, deadline=None, remaining_run_ms=None):
+        """Synchronize the run wall-clock deadline used for background job TTLs."""
+        now = time.monotonic()
+        if deadline is not None:
+            self.run_deadline = float(deadline)
+            self.config["remaining_run_ms"] = max(1, int((self.run_deadline - now) * 1000))
+        elif remaining_run_ms is not None:
+            ms = max(1, int(remaining_run_ms))
+            self.config["remaining_run_ms"] = ms
+            self.run_deadline = now + ms / 1000
+        elif "remaining_run_ms" in self.config:
+            ms = max(1, int(self.config["remaining_run_ms"]))
+            self.run_deadline = now + ms / 1000
+        return self.run_deadline
+
     async def _record(self, method, *args, **kwargs):
         # fsync and SQLite FULL commits must not block lease renewal.
         operation = asyncio.create_task(asyncio.to_thread(getattr(self.recorder, method), *args, **kwargs))
@@ -503,7 +518,9 @@ class ExecutionGateway:
     async def jobs(self, agent_id):
         if agent_id not in self.locks:
             raise PermissionError("unknown agent")
-        session = self.sessions[agent_id]
+        session = self.sessions.get(agent_id)
+        if not session:
+            raise RuntimeUnavailable("session unavailable")
         if session.get("protocol_version", 2) < 3:
             return {"jobs": [], "supported": False, **self._identity(session)}
         result = await self._request("GET", f"/v1/sessions/{agent_id}/jobs?" + urlencode({"session_id": session["session_id"]}), agent_id=agent_id)
@@ -514,7 +531,9 @@ class ExecutionGateway:
         if agent_id not in self.locks:
             raise PermissionError("unknown agent")
         uuid.UUID(job_id)
-        session = self.sessions[agent_id]
+        session = self.sessions.get(agent_id)
+        if not session:
+            raise RuntimeUnavailable("session unavailable")
         result = await self._request("POST", f"/v1/sessions/{agent_id}/jobs/{job_id}/cancel?" + urlencode({"session_id": session["session_id"]}), {}, agent_id)
         self._check(result, session)
         await self._record("append", "job_cancel_result", result, actor_id=agent_id, world_epoch=self.world_epoch)
@@ -587,8 +606,11 @@ class ExecutionGateway:
 
     async def pause_sessions(self):
         self.control_paused.update(self.agent_ids)
-        results = await asyncio.gather(*(self._request("POST", f"/v1/sessions/{agent}/pause?" + urlencode({"session_id": self.sessions[agent]["session_id"]}), {}, agent) for agent in self.agent_ids))
-        for agent, result in zip(self.agent_ids, results):
+        active = [agent for agent in self.agent_ids if agent in self.sessions]
+        if not active:
+            return
+        results = await asyncio.gather(*(self._request("POST", f"/v1/sessions/{agent}/pause?" + urlencode({"session_id": self.sessions[agent]["session_id"]}), {}, agent) for agent in active))
+        for agent, result in zip(active, results):
             self._check(result, self.sessions[agent])
             self.sessions[agent] = result
 

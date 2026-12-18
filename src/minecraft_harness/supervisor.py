@@ -107,6 +107,7 @@ class Supervisor:
         self.frozen = False
         self.runners = None
         self.sessions_fenced = False
+        self._sessions_need_start = False
         self._observer_outcome_recorded = False
         # Host-side model forwarder for restricted-egress Pi runner containers.
         self._model_forwarder = None
@@ -211,13 +212,20 @@ class Supervisor:
             self.status = 'infra_failed'
             self._record_error('observer_outcome_record_failed', exc)
             return True
-        if status == 'budget_exhausted':
-            self.status = 'budget_exhausted'
-            return True
-        if failure and expected_shutdown:
-            # A deliberate ending already ran the Observer down; keep the run's
-            # deliberate final status, only the degradation evidence is added.
+        if expected_shutdown:
+            # A deliberate ending already ran the Observer down (setting
+            # budget.stopped = True so in-flight loops unwind cleanly); keep
+            # the run's terminal status and only record degradation evidence.
             return False
+        if status == 'budget_exhausted':
+            if (self.budget is not None
+                    and getattr(self.budget, 'stopped', False)
+                    and hasattr(self.budget, 'is_exhausted')
+                    and not self.budget.is_exhausted()):
+                self.status = 'stopped'
+            else:
+                self.status = 'budget_exhausted'
+            return True
         if degraded:
             if self.observer_failure_policy == 'fail_run' and required:
                 self.status = 'model_failed' if status == 'model_failed' else 'infra_failed'
@@ -248,6 +256,16 @@ class Supervisor:
             except Exception as exc:
                 self._record_error('budget_pause_failed', exc)
 
+    def _sync_gateway_deadline(self):
+        if self.gateway is not None and self.budget is not None and hasattr(self.gateway, 'sync_run_deadline'):
+            deadline = (
+                self.budget.effective_deadline()
+                if hasattr(self.budget, 'effective_deadline')
+                else getattr(self.budget, 'deadline', None)
+            )
+            if deadline is not None:
+                self.gateway.sync_run_deadline(deadline=deadline)
+
     def _resume_clock(self):
         if self._paused_started is None:
             return
@@ -259,6 +277,7 @@ class Supervisor:
                 self.budget.resume()
             except Exception as exc:
                 self._record_error('budget_resume_failed', exc)
+        self._sync_gateway_deadline()
 
     @staticmethod
     def _task_agent(task):
@@ -360,28 +379,43 @@ class Supervisor:
         failure kind: all-model failures => model_failed, any infra/reliability
         failure => infra_failed, only bounded endings => completed.
         """
-        statuses = {str(x.get("status") or "unknown")
-                    for x in outcomes if isinstance(x, dict)}
+        statuses = set()
+        for item in outcomes:
+            if isinstance(item, dict):
+                statuses.add(str(item.get("status") or "unknown"))
+            elif isinstance(item, BaseException):
+                statuses.add("infra_failed")
         if not statuses:
             return None
-        # The team budget is shared: one agent hitting it means the run ended
-        # for budget reasons, not that the remaining team failed on its own.
-        if "budget_exhausted" in statuses:
+        # Preserve a verified deterministic success/diagnostic evaluation before
+        # collapsing to budget_exhausted or degraded endings — deliberate
+        # shutdown sets budget.stopped=True so in-flight agents may exit with
+        # budget_exhausted while unwinding after a verified win.
+        if result["status"] in {"succeeded", "diagnostic_pass"}:
+            return result["status"]
+        budget_deliberately_stopped = (
+            self.budget is not None
+            and getattr(self.budget, "stopped", False)
+            and hasattr(self.budget, "is_exhausted")
+            and not self.budget.is_exhausted()
+        )
+        # The team budget is shared: one agent hitting genuine budget exhaustion
+        # means the run ended for budget reasons, not that the remaining team
+        # failed on its own.
+        if "budget_exhausted" in statuses and not budget_deliberately_stopped:
             return "budget_exhausted"
-        failures = statuses - {"turns_exhausted", "stalled"}
+        failures = statuses - {"turns_exhausted", "stalled", "stopped", "budget_exhausted"}
         if all(status in DEGRADED_AGENT_STATUSES for status in statuses):
-            # A bounded end is not a failed experiment. Preserve a deterministic
-            # success/diagnostic evaluation before collapsing to "completed".
-            if result["status"] in {"succeeded", "diagnostic_pass"}:
-                return result["status"]
             if not failures:
                 return "completed"
             if failures <= {"model_failed"}:
                 return "model_failed"
             return "infra_failed"
-        if result["status"] in {"succeeded", "diagnostic_pass"}:
-            return result["status"]
-        if time.monotonic() >= self.budget.deadline:
+        if self.budget is not None and (
+            self.budget.is_exhausted()
+            if hasattr(self.budget, "is_exhausted")
+            else time.monotonic() >= self.budget.deadline
+        ):
             return "budget_exhausted"
         if not failures:
             return "completed"
@@ -493,6 +527,50 @@ class Supervisor:
                 next_sample = now + self.config.get('supervision', {}).get('resource_sample_interval_s', 10)
             await asyncio.sleep(self.config.get("supervision", {}).get("resource_check_interval_s", 5))
 
+    async def _stop_wedged_server(self, server):
+        """Stop a running managed server container whose readiness probe fails."""
+        ready = False
+        if hasattr(server, "ready"):
+            try:
+                await server.ready()
+                ready = True
+            except Exception:
+                ready = False
+        if ready:
+            return
+        running = True
+        if hasattr(server, "_docker"):
+            try:
+                state = await server._docker("inspect", "--format", "{{.State.Running}}", server.container)
+                running = state.strip() == "true"
+            except Exception:
+                running = True
+        if not running:
+            return
+        stopped = False
+        if hasattr(server, "stop"):
+            try:
+                await server.stop(timeout_s=min(float(getattr(server, "timeout_s", 90)), 30.0))
+                stopped = True
+            except TypeError:
+                try:
+                    await server.stop()
+                    stopped = True
+                except Exception as exc:
+                    self._record_error("wedged_server_graceful_stop_failed", exc)
+            except Exception as exc:
+                self._record_error("wedged_server_graceful_stop_failed", exc)
+        if not stopped and hasattr(server, "_docker"):
+            timeout = min(float(getattr(server, "timeout_s", 90)), 45.0)
+            await server._docker(
+                "stop", "--time", str(max(1, min(30, int(timeout - 2)))),
+                server.container, timeout_s=timeout,
+            )
+            state = await server._docker("inspect", "--format", "{{.State.Running}}", server.container, timeout_s=10)
+            if state.strip() != "false":
+                raise RuntimeError("Wedged Minecraft container is still running after stop")
+            self.recorder.append("world_stopped", {"container": server.container, "reason": "wedged_server_recovery"})
+
     async def _recover_runtime(self, server, collector):
         settings = self.config.get("supervision", {})
         recoveries = self.recorder.get_state("runtime_recoveries", 0)
@@ -514,13 +592,19 @@ class Supervisor:
                     await self._collect_logs(collector)
                 except Exception as exc:
                     self._record_error("pre_recovery_log_collection_failed", exc)
+                self._sync_gateway_deadline()
                 if server.container:
+                    self.sessions_fenced = True
                     await self.gateway.fence_with_cleanup()
+                    await self._stop_wedged_server(server)
                     await self._reconcile_world(server)
                     await server.start()
                     await self.gateway.reset_world(already_fenced=True, paused=True)
+                    self.sessions_fenced = False
                 else:
+                    self.sessions_fenced = True
                     await self.gateway.recover(paused=True)
+                    self.sessions_fenced = False
                 await self._collect(collector, server)
                 await self.gateway.resume_sessions()
                 self.gateway.admission.set()
@@ -601,7 +685,7 @@ class Supervisor:
             atomic_json(manifest_path, manifest)
             if self.config["runtime"].get("url") or self.config["runtime"].get("urls"):
                 await self.gateway.fence_with_cleanup()
-            self.gateway.config['remaining_run_ms'] = max(1, int((self.budget.deadline - time.monotonic()) * 1000))
+            self._sync_gateway_deadline()
             workspaces = WorkspaceProvisioner(self.config['workspace'], self.run_dir, run_id=self.recorder.run_id)
             coding_containers = await workspaces.provision(agents + (['observer'] if self.config['observer']['mode'] == 'llm' else []))
             if coding_containers:
@@ -751,7 +835,11 @@ class Supervisor:
                             self._apply_control(control, server, collector),
                             name="operator-maintenance")
                 if self.budget.stop_requested():
-                    self.status = "stopped" if self.budget.stopped else "budget_exhausted"
+                    self.status = (
+                        "budget_exhausted"
+                        if (hasattr(self.budget, "is_exhausted") and self.budget.is_exhausted())
+                        else ("stopped" if self.budget.stopped else "budget_exhausted")
+                    )
                     break
                 if (not operation and not self.frozen and not self.paused
                         and not self._runtime_recovery_exhausted
@@ -841,7 +929,11 @@ class Supervisor:
                         expected_observer_shutdown = (
                             observer_task.cancelled()
                             or self.budget.stop_requested()
-                            or self.status in {'succeeded', 'stopped', 'budget_exhausted', 'completed'})
+                            or self.status in {
+                                'succeeded', 'diagnostic_pass', 'stopped', 'budget_exhausted',
+                                'completed', 'infra_failed', 'model_failed',
+                                'reliability_failed', 'resource_exhausted',
+                            })
                         if observer_task.cancelled():
                             observer_outcome = {'status': 'stopped', 'reason': 'Supervisor shutdown',
                                                 'turns': observer.turns if observer is not None else None}
@@ -937,7 +1029,7 @@ class Supervisor:
                 if self.recorder:
                     try:
                         result = await asyncio.to_thread(self._evaluation, True) if hasattr(self, "evaluator") else result
-                        if self.status not in {"infra_failed", "model_failed", "reliability_failed", "resource_exhausted", "stopped", "budget_exhausted"}:
+                        if self.status not in {"infra_failed", "model_failed", "reliability_failed", "resource_exhausted", "stopped", "budget_exhausted", "succeeded", "diagnostic_pass"}:
                             if self.agent_failure_policy == "isolate":
                                 computed = self._isolated_final_status(outcomes, result)
                                 if computed is None:
@@ -1067,20 +1159,7 @@ class Supervisor:
             from .pi_model_proxy import (MODEL_FORWARDER_SOCKET_NAME,
                                          PiModelForwarder)
             forwarder_token = secrets.token_urlsafe(32)
-            runtime_settings = self.config.get("runtime") or {}
-            shared_dir = runtime_settings.get("runner_container_shared_dir")
-            if isinstance(shared_dir, str) and shared_dir.strip():
-                forwarder_dir = (Path(shared_dir).expanduser().resolve() /
-                                 (".mc-model-forwarder-" +
-                                  hashlib.sha256((self.run_dir.name + ":model").encode()).hexdigest()[:12]))
-                forwarder_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            else:
-                forwarder_dir = self.run_dir / "model-forwarder"
-            forwarder_socket = forwarder_dir / MODEL_FORWARDER_SOCKET_NAME
-            if len(str(forwarder_socket).encode()) >= 108:
-                raise RuntimeError(
-                    "model forwarder socket path is too long; set "
-                    "runtime.runner_container_shared_dir to a short path")
+            forwarder_socket = self._model_forwarder_socket_path(MODEL_FORWARDER_SOCKET_NAME)
             try:
                 run_stat = self.run_dir.stat()
                 owner_uid, owner_gid = run_stat.st_uid, run_stat.st_gid
@@ -1160,6 +1239,46 @@ class Supervisor:
                                if self.config['runtime'].get('runner_runtime') == 'pi'
                                else 'runner_process')})
         return tasks, observer_task, None
+
+    def _model_forwarder_socket_path(self, socket_name):
+        """Return a collision-free AF_UNIX socket path (<= 107 bytes) for PiModelForwarder."""
+        run_id = getattr(self.recorder, "run_id", None) or self.run_dir.name
+        identity = f"{self.run_dir.resolve()}:{run_id}:model"
+        digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        runtime_settings = self.config.get("runtime") or {}
+        shared_dir = runtime_settings.get("runner_container_shared_dir")
+        if isinstance(shared_dir, str) and shared_dir.strip():
+            forwarder_dir = Path(shared_dir).expanduser().resolve() / (".mc-model-forwarder-" + digest)
+            forwarder_socket = forwarder_dir / socket_name
+            if len(os.fsencode(str(forwarder_socket))) > 107:
+                raise RuntimeError(
+                    "model forwarder socket path is too long; set "
+                    "runtime.runner_container_shared_dir to a short path")
+            forwarder_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return forwarder_socket
+        default_socket = self.run_dir / "model-forwarder" / socket_name
+        if len(os.fsencode(str(default_socket))) <= 107:
+            return default_socket
+        candidates = []
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
+        if isinstance(xdg, str) and xdg.strip():
+            candidates.append(Path(xdg).expanduser())
+        candidates.append(Path("/tmp"))
+        for base in candidates:
+            try:
+                resolved = base.resolve()
+            except OSError:
+                continue
+            if not resolved.is_dir() or not os.access(resolved, os.W_OK | os.X_OK):
+                continue
+            forwarder_dir = resolved / (".mc-model-forwarder-" + digest)
+            forwarder_socket = forwarder_dir / socket_name
+            if len(os.fsencode(str(forwarder_socket))) <= 107:
+                forwarder_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                return forwarder_socket
+        raise RuntimeError(
+            "model forwarder socket path is too long; set "
+            "runtime.runner_container_shared_dir to a short path")
 
     def _runner_environment(self):
         """Give runners only model/web credentials and a usable Python path."""
@@ -1263,6 +1382,8 @@ class Supervisor:
             checkpoint_id = arguments.get("checkpoint_id")
             if command == "restore" and (not isinstance(checkpoint_id, str) or not checkpoint_id or Path(checkpoint_id).name != checkpoint_id or checkpoint_id in {".", ".."}):
                 raise ValueError("restore requires a checkpoint ID inside this run")
+            was_paused = self.paused
+            was_frozen = self.frozen
             self.budget.admission.clear()
             self.gateway.admission.clear()
             self._pause_clock()
@@ -1290,20 +1411,40 @@ class Supervisor:
                 self.recorder.append("world_checkpoint_restored", checkpoint, world_epoch=self.gateway.world_epoch)
             if command == "restore":
                 await self._commit_restore_receipt(checkpoint)
-            await server.start()
-            self.frozen = False
-            self.recorder.set_state("world_frozen", False)
-            if command == "restore":
-                await self.gateway.start(paused=True)
+            if was_paused and was_frozen:
+                # Preserve the operator's frozen state: keep the server stopped,
+                # sessions fenced, admissions closed, and wall clock paused.
+                if command == "restore":
+                    self._sessions_need_start = True
+                self.paused = True
+                self.frozen = True
+                self.sessions_fenced = True
+                self.recorder.set_state("world_frozen", True)
+                self.status = "world_frozen"
             else:
-                await self.gateway.reset_world(already_fenced=True, paused=True)
-            self.sessions_fenced = False
-            await self._collect(collector, server)
-            await self.gateway.resume_sessions()
-            self.budget.admission.set()
-            self.gateway.admission.set()
-            self._resume_clock()
-            self.status = "running"
+                await server.start()
+                self.frozen = False
+                self.recorder.set_state("world_frozen", False)
+                self._sync_gateway_deadline()
+                if command == "restore":
+                    await self.gateway.start(paused=True)
+                else:
+                    await self.gateway.reset_world(already_fenced=True, paused=True)
+                self.sessions_fenced = False
+                self._sessions_need_start = False
+                await self._collect(collector, server)
+                if was_paused:
+                    # Preserve the operator's paused state consistently: keep
+                    # sessions paused, admissions closed, and wall clock paused.
+                    self.paused = True
+                    self.status = "reasoning_paused_world_running"
+                else:
+                    await self.gateway.resume_sessions()
+                    self.budget.admission.set()
+                    self.gateway.admission.set()
+                    self._resume_clock()
+                    self.paused = False
+                    self.status = "running"
         elif command in {"pause", "freeze"}:
             if command == "freeze" and not server.container:
                 raise RuntimeError("world freeze requires server.managed_container")
@@ -1311,26 +1452,40 @@ class Supervisor:
             self.budget.admission.clear()
             self.gateway.admission.clear()
             self._pause_clock()
-            await self.gateway.pause_sessions()
+            if not self.sessions_fenced:
+                await self.gateway.pause_sessions()
             if command == "freeze":
                 await self.gateway.fence_with_cleanup()
                 self.sessions_fenced = True
                 await server.stop()
                 self.frozen = True
                 self.recorder.set_state("world_frozen", True)
+            elif self.sessions_fenced:
+                # Recovery already began fencing sessions before pause preempted
+                # it; finish fencing cleanly instead of failing with KeyError.
+                await self.gateway.fence_with_cleanup()
+                self.sessions_fenced = True
             self.status = "world_frozen" if self.frozen else "reasoning_paused_world_running"
         elif command == "resume":
             self.paused = False
             self._runtime_recovery_exhausted = False
             self._next_recovery_at = 0.0
             if self.frozen or self.sessions_fenced:
-                await self._reconcile_world(server)
-                await server.start()
-                await self.gateway.reset_world(already_fenced=True, paused=True)
+                if server is not None:
+                    await self._reconcile_world(server)
+                if server is not None and server.container:
+                    await server.start()
+                self._sync_gateway_deadline()
+                if self._sessions_need_start:
+                    await self.gateway.start(paused=True)
+                    self._sessions_need_start = False
+                else:
+                    await self.gateway.reset_world(already_fenced=True, paused=True)
                 self.sessions_fenced = False
                 self.frozen = False
                 self.recorder.set_state("world_frozen", False)
-                await self._collect(collector, server)
+                if collector is not None and server is not None:
+                    await self._collect(collector, server)
             await self.gateway.resume_sessions()
             self.budget.admission.set()
             self.gateway.admission.set()

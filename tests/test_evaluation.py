@@ -32,14 +32,78 @@ class EvaluationTests(unittest.TestCase):
         return evaluate(self.run, task, list(self.recorder.all_events()))
 
     def test_unregistered_server_source_and_chat_cannot_claim_success(self):
+        from minecraft_harness.observer import build_report
         self.recorder.append("server_advancement", {"name": "minecraft:end/kill_dragon", "done": True}, source="server")
         self.recorder.append("program_succeeded", {"inventory": {"oak_log": 64}}, source="agent_claim")
         log = self.root / "latest.log"
-        log.write_text("[12:00:00] [Server thread/INFO]: <player1> player1 has made the advancement [Free the End]\n")
+        log.write_text(
+            "[12:00:00] [Server thread/INFO]: <player1> player1 has made the advancement [Free the End]\n"
+            "[12:00:01] [Server thread/INFO]: <player1> Let's go get Free the End!\n"
+            "[12:00:02] [Server thread/INFO]: [Not Secure] <player1> [Free the End]\n"
+            "[12:00:03] [Server thread/INFO]: Preparing Free the End arena\n"
+        )
         self.collector.collect_log(log)
         self.assertEqual(self.score("kill_dragon")["status"], "insufficient_evidence")
         self.assertIsNone(self.score("observe_only")["capability_success"])
         self.assertNotEqual(self.score("observe_only")["status"], "diagnostic_pass")
+        # Even with real baseline + post-baseline world snapshots present,
+        # chat/non-advancement mentions of "Free the End" must NEVER succeed.
+        self.collector.collect_world(self.world, baseline=True)
+        self.save("stats", {"stats": {"minecraft:picked_up": {"minecraft:oak_log": 1}}})
+        self.collector.collect_world(self.world)
+        result = self.score("kill_dragon")
+        self.assertEqual(result["status"], "not_succeeded")
+        self.assertFalse(result["capability_success"])
+        self.assertEqual(evaluate(self.run, "kill_dragon")["status"], "not_succeeded")
+        report = build_report(self.run)
+        self.assertFalse(report["success_log"]["available"])
+        # A genuine server advancement line DOES succeed.
+        with log.open("a") as stream:
+            stream.write("[12:05:00] [Server thread/INFO]: player1 has made the advancement [Free the End]\n")
+        self.collector.collect_log(log)
+        verified = self.score("kill_dragon")
+        self.assertEqual(verified["status"], "succeeded")
+        self.assertTrue(verified["capability_success"])
+        self.assertEqual(evaluate(self.run, "kill_dragon")["status"], "succeeded")
+        self.assertTrue(build_report(self.run)["success_log"]["available"])
+
+    def test_kill_dragon_respects_player_allowlist_and_rollback_lineage(self):
+        import hashlib
+        import uuid
+        from minecraft_harness.evaluation import IncrementalEvaluator
+        from minecraft_harness.observer import build_report
+        p1_uuid = str(uuid.UUID(bytes=hashlib.md5(b"OfflinePlayer:player1").digest(), version=3))
+        self.collector.collect_world(self.world, baseline=True, player_ids=[p1_uuid])
+        self.save("stats", {"stats": {"minecraft:picked_up": {"minecraft:oak_log": 1}}}, p1_uuid)
+        checkpoint = self.collector.collect_world(self.world, player_ids=[p1_uuid])
+        log = self.root / "latest.log"
+        # An advancement from a player outside explicit_players must not count.
+        log.write_text("[12:00:00] [Server thread/INFO]: stranger has made the advancement [Free the End]\n")
+        self.collector.collect_log(log)
+        self.assertEqual(self.score("kill_dragon")["status"], "not_succeeded")
+        # Real advancement from allowed player1 succeeds.
+        scorer = IncrementalEvaluator(self.run, "kill_dragon")
+        with log.open("a") as stream:
+            stream.write("[12:01:00] [Server thread/INFO]: player1 has made the advancement [Free the End]\n")
+        self.collector.collect_log(log)
+        self.assertEqual(self.score("kill_dragon")["status"], "succeeded")
+        self.assertEqual(evaluate(self.run, "kill_dragon")["status"], "succeeded")
+        self.assertEqual(scorer.evaluate()["status"], "succeeded")
+        # Rolling back to before the log advancement invalidates it across all scorers and report.
+        self.recorder.append(
+            "world_restored",
+            {"rollback": True, "source_world_epoch": 0, "restore_point_event_seq": checkpoint["event_seq"]},
+            world_epoch=1,
+        )
+        self.collector.collect_world(self.world, world_epoch=1, baseline=True, player_ids=[p1_uuid])
+        self.assertEqual(self.score("kill_dragon")["status"], "not_succeeded")
+        self.assertEqual(evaluate(self.run, "kill_dragon")["status"], "not_succeeded")
+        self.assertEqual(scorer.evaluate()["status"], "not_succeeded")
+        self.assertFalse(build_report(self.run)["success_log"]["available"])
+        # An untrusted agent_claim cannot corrupt IncrementalEvaluator.epoch.
+        self.recorder.append("fake_progress", {"msg": "spoof"}, source="agent_claim", world_epoch=99)
+        scorer.evaluate()
+        self.assertEqual(scorer.epoch, 1)
 
     def test_log_pickup_delta_is_success_and_reproducible(self):
         self.save("stats", {"stats": {"minecraft:picked_up": {"minecraft:oak_log": 3}}})

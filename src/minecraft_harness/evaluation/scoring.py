@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import copy
+import hashlib
+import json
 from collections import OrderedDict
 from contextlib import closing
 from pathlib import Path
 import sqlite3
 from typing import Any, Iterable
+import uuid
 
 from .collector import artifact_bytes, registered_evidence, iter_registered_evidence
 
@@ -74,22 +76,122 @@ def _advancement(files: dict, name: str, players: set[str] | None) -> set[str]:
     return result
 
 
-def _server_log_success(run_dir: Path) -> dict | None:
+def _offline_player_uuid(name: str) -> str:
+    return str(uuid.UUID(bytes=hashlib.md5(("OfflinePlayer:" + name).encode()).digest(), version=3))
+
+
+def _actor_allowed(actor_id: Any, players: set[str] | None) -> bool:
+    if not isinstance(actor_id, str) or not actor_id:
+        return False
+    if players is None:
+        return True
+    return actor_id.lower() in players or _offline_player_uuid(actor_id) in players
+
+
+def _load_lineage_windows_from_db(run_dir: Path) -> dict[int, int | None] | None:
+    database = run_dir / "events.sqlite3"
+    if not database.is_file():
+        return None
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        events = []
+        for row in connection.execute(
+            "SELECT * FROM events WHERE kind='world_restored' AND source='harness' ORDER BY event_seq"
+        ):
+            event = dict(row)
+            event["payload"] = json.loads(event.pop("payload_json"))
+            events.append(event)
+        latest_epoch = connection.execute(
+            "SELECT MAX(world_epoch) FROM events WHERE source!='agent_claim'"
+        ).fetchone()[0]
+    epoch = int(latest_epoch) if latest_epoch is not None else 0
+    return _lineage_windows(events, epoch)
+
+
+def _ledger_verifies_row(run_dir: Path, row: dict) -> bool:
+    database = run_dir / "events.sqlite3"
+    if not database.is_file():
+        return False
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        event = connection.execute(
+            "SELECT kind, actor_id, source, world_epoch, payload_json FROM events WHERE event_seq=?",
+            (row.get("event_seq"),),
+        ).fetchone()
+    if event is None:
+        return False
+    try:
+        payload = json.loads(event["payload_json"])
+    except ValueError:
+        return False
+    return (
+        event["kind"] == row.get("kind")
+        and event["actor_id"] == "server_collector"
+        and event["source"] == "server"
+        and int(event["world_epoch"]) == int(row.get("world_epoch", -1))
+        and isinstance(payload, dict)
+        and payload.get("evidence_id") == row.get("evidence_id")
+        and payload.get("artifact_sha256") == row.get("artifact_sha256")
+    )
+
+
+def _server_log_success(
+    run_dir: Path,
+    *,
+    rows: Iterable[dict] | None = None,
+    windows: dict[int, int | None] | None = None,
+    players: set[str] | None = None,
+    verify_ledger: bool = False,
+) -> dict | None:
     """Paper §5 authority: the server log's [Free the End] advancement line."""
-    for row in iter_registered_evidence(run_dir):
+    run_dir = Path(run_dir).resolve()
+    if windows is None:
+        windows = _load_lineage_windows_from_db(run_dir)
+    source_rows = iter_registered_evidence(run_dir) if rows is None else rows
+    for row in source_rows:
         if row.get("kind") != "server_log_segment":
             continue
+        epoch = row.get("world_epoch")
+        seq = row.get("event_seq")
+        if windows is not None:
+            if epoch not in windows:
+                continue
+            cutoff = windows[epoch]
+            if cutoff is not None and (seq is None or seq > cutoff):
+                continue
         try:
             document = json.loads(artifact_bytes(run_dir, row["artifact_sha256"]))
         except (OSError, ValueError, UnicodeError):
             continue
-        for item in document.get("events", []) if isinstance(document, dict) else []:
-            message = item.get("raw_message") if isinstance(item, dict) else None
-            if isinstance(message, str) and "free the end" in message.lower():
-                return {"event_seq": row.get("event_seq"), "evidence_id": row.get("evidence_id"),
-                        "artifact_sha256": row.get("artifact_sha256"), "source_time": item.get("source_time"),
-                        "raw_message": message[:1000], "actor_id": item.get("actor_id"),
-                        "method": "server log [Free the End] line"}
+        if not isinstance(document, dict):
+            continue
+        for item in document.get("events", []):
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") != "advancement":
+                continue
+            if item.get("title") != "Free the End":
+                continue
+            adv_kind = item.get("advancement_kind")
+            if adv_kind is not None and adv_kind != "made the advancement":
+                continue
+            actor_id = item.get("actor_id")
+            if not _actor_allowed(actor_id, players):
+                continue
+            if verify_ledger and not _ledger_verifies_row(run_dir, row):
+                continue
+            message = item.get("raw_message")
+            return {
+                "event_seq": seq,
+                "evidence_id": row.get("evidence_id"),
+                "artifact_sha256": row.get("artifact_sha256"),
+                "world_epoch": epoch,
+                "source_time": item.get("source_time"),
+                "raw_message": message[:1000] if isinstance(message, str) else "",
+                "actor_id": actor_id,
+                "title": item.get("title"),
+                "method": "server log [Free the End] advancement line",
+            }
     return None
 
 
@@ -178,6 +280,8 @@ def evaluate(
                 task_name = task_config if isinstance(task_config, str) else task_config.get("name", task_config.get("id", task_config.get("task"))) if isinstance(task_config, dict) else None
                 if task_name == "observe_only":
                     query = "SELECT * FROM events WHERE source IN ('harness','runtime','bot_runtime') AND (kind IN ('execution_completed','program_succeeded','execution_succeeded') OR (kind IN ('execution_finished','program_finished') AND json_extract(payload_json,'$.status')='succeeded')) ORDER BY event_seq LIMIT 1"
+                elif task_name == "kill_dragon":
+                    query = "SELECT * FROM events WHERE kind IN ('server_world_snapshot','server_log_segment','world_restored','world_recovered','world_checkpoint_restored') ORDER BY event_seq"
                 else:
                     query = "SELECT * FROM events WHERE kind IN ('server_world_snapshot','world_restored','world_recovered','world_checkpoint_restored') ORDER BY event_seq"
                 for row in connection.execute(query):
@@ -216,7 +320,7 @@ def evaluate(
                 and int(event.get("world_epoch", -1)) == row["world_epoch"]
                 and _event_payload(event).get("evidence_id") == row["evidence_id"]
                 and _event_payload(event).get("artifact_sha256") == row["artifact_sha256"]]
-    epoch = max([int(row["world_epoch"]) for row in rows] + [int(event.get("world_epoch", 0)) for event in (event_list or [])] + [0])
+    epoch = max([int(row["world_epoch"]) for row in rows] + [int(event.get("world_epoch", 0)) for event in (event_list or []) if event.get("source") != "agent_claim"] + [0])
     result["world_epoch"] = epoch
     windows = _windows or _lineage_windows(event_list, epoch)
     if name == "observe_only":
@@ -302,7 +406,17 @@ def evaluate(
     if latest_snapshot is None:
         result.update(status="insufficient_evidence", reason="No valid post-baseline server snapshot")
         return result
-    log_success = _server_log_success(run_dir) if name == "kill_dragon" else None
+    log_success = (
+        _server_log_success(
+            run_dir,
+            rows=rows if _rows is None else None,
+            windows=windows,
+            players=players,
+            verify_ledger=_rows is not None,
+        )
+        if name == "kill_dragon"
+        else None
+    )
     if name == "kill_dragon" and log_success:
         result.update(status="succeeded", capability_success=True,
                       first_success_event_seq=log_success["event_seq"],
@@ -310,7 +424,7 @@ def evaluate(
         result["criteria"] = [{"name": name, "method": "server_log_free_the_end",
                                "observed_delta": 1, "required_delta": 1, "passed": True}]
         result["evidence_refs"] = [{key: log_success.get(key) for key in
-                                    ("event_seq", "evidence_id", "artifact_sha256", "source_time", "raw_message")}]
+                                    ("event_seq", "evidence_id", "artifact_sha256", "world_epoch", "source_time", "raw_message")}]
         return result
     if name == "kill_dragon" and successful is not None:
         # A world-file advancement alone is no longer sufficient: the paper's
@@ -372,7 +486,8 @@ class IncrementalEvaluator:
                 for row in connection.execute(query, (self.cursor,)):
                     # Filter before parsing large program/tool payloads.
                     self.cursor = row["event_seq"]
-                    self.epoch = max(self.epoch, row["world_epoch"])
+                    if row["source"] != "agent_claim":
+                        self.epoch = max(self.epoch, row["world_epoch"])
                     if row["kind"] not in {"server_world_snapshot", "world_restored", "world_recovered", "world_checkpoint_restored", "server_log_segment", "execution_completed", "program_succeeded", "execution_succeeded", "execution_finished", "program_finished"}:
                         continue
                     if row["kind"] in {"execution_completed", "program_succeeded", "execution_succeeded", "execution_finished", "program_finished"} and (self.diagnostic_event is not None or diagnostic is not None):

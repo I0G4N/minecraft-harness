@@ -17,6 +17,7 @@ from typing import Iterable
 
 from ..evaluation import evaluate
 from ..evaluation.collector import SERVER_LINE, artifact_bytes, iter_registered_evidence
+from ..evaluation.scoring import _lineage_windows, _offline_player_uuid, _server_log_success as _scoring_log_success
 from .analysis import Analysis
 
 
@@ -223,24 +224,29 @@ def _in_game_days(run_dir):
             "source": "server save", "ticks": ticks, "snapshot_event_seq": latest.get("event_seq")}
 
 
-def _server_log_success(run_dir):
+def _server_log_success(run_dir, *, windows=None, players=None, rows=None):
     """Find the authoritative [Free the End] advancement line in archived server log segments."""
-    for row in iter_registered_evidence(run_dir):
-        if row["kind"] != "server_log_segment":
-            continue
-        try:
-            document = json.loads(artifact_bytes(run_dir, row["artifact_sha256"]))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        for event in document.get("events", []) if isinstance(document, dict) else []:
-            message = event.get("raw_message") if isinstance(event, dict) else None
-            if isinstance(message, str) and "free the end" in message.lower():
-                return {"available": True, "source_time": event.get("source_time"),
-                        "raw_message": message[:1000], "evidence_id": row.get("evidence_id"),
-                        "snapshot_event_seq": row.get("event_seq"),
-                        "method": "server log advancement line (not the evaluator's snapshot upper bound)"}
-    return {"available": False, "source_time": None, "raw_message": None,
-            "method": "no [Free the End] line found in registered server log segments"}
+    run_path = Path(run_dir).resolve()
+    verify = rows is None and (run_path / "events.sqlite3").is_file()
+    match = _scoring_log_success(run_path, rows=rows, windows=windows, players=players, verify_ledger=verify)
+    if match is not None:
+        return {
+            "available": True,
+            "source_time": match.get("source_time"),
+            "raw_message": match.get("raw_message"),
+            "actor_id": match.get("actor_id"),
+            "title": match.get("title"),
+            "evidence_id": match.get("evidence_id"),
+            "snapshot_event_seq": match.get("event_seq"),
+            "world_epoch": match.get("world_epoch"),
+            "method": "server log advancement line (not the evaluator's snapshot upper bound)",
+        }
+    return {
+        "available": False,
+        "source_time": None,
+        "raw_message": None,
+        "method": "no [Free the End] advancement line found in registered server log segments",
+    }
 
 
 def _server_command_audit(run_dir):
@@ -428,6 +434,32 @@ def _build_report(
         if not paper_metrics['full_session']['costs']['legacy_unlinked_usage']:
             waits=[group['model_wait_s'] for group in cost_groups]
             metrics['agent_model_wait_sum_s']=sum(waits) if all(value is not None for value in waits) else None
+    report_players = None
+    if isinstance(task, dict) and isinstance(task.get("player_ids"), list) and task["player_ids"]:
+        report_players = {str(p).lower() for p in task["player_ids"] if isinstance(p, str)}
+    else:
+        agent_ids = config.get("agents", {}).get("ids")
+        if isinstance(agent_ids, list) and agent_ids:
+            report_players = (
+                {agent.lower() for agent in agent_ids if isinstance(agent, str)}
+                | {_offline_player_uuid(agent) for agent in agent_ids if isinstance(agent, str)}
+            )
+    report_windows = None
+    report_log_rows = None
+    if provided:
+        report_windows = _lineage_windows(event_source, int(evaluation_result.get("world_epoch", 0)))
+        ev_index = {ev.get("event_seq"): ev for ev in event_source}
+        report_log_rows = [
+            row for row in iter_registered_evidence(run_dir)
+            if row.get("kind") == "server_log_segment"
+            and (ev := ev_index.get(row.get("event_seq"))) is not None
+            and ev.get("kind") == "server_log_segment"
+            and ev.get("actor_id") == "server_collector"
+            and ev.get("source") == "server"
+            and int(ev.get("world_epoch", -1)) == row.get("world_epoch")
+            and (ev.get("payload") or {}).get("evidence_id") == row.get("evidence_id")
+            and (ev.get("payload") or {}).get("artifact_sha256") == row.get("artifact_sha256")
+        ]
     return {
         "schema_version": 1, "observer": "read_only_rules_v1", "run_id": manifest.get("run_id", run_dir.name),
         "task": task, "run_status": run_status,
@@ -438,7 +470,7 @@ def _build_report(
         "observer_review": {"report_count": observer_report_count, "infra_issue_count": observer_issue_count,
                             "latest_reports": observer_reports},
         "in_game_days": _in_game_days(run_dir),
-        "success_log": _server_log_success(run_dir),
+        "success_log": _server_log_success(run_dir, windows=report_windows, players=report_players, rows=report_log_rows),
         "server_command_audit": _server_command_audit(run_dir),
         "limitations": ["Unknown usage, costs and lifecycle durations are null, never inferred as zero.",
                         "First success time is the first verified server snapshot, an upper bound on achievement time.",
@@ -468,7 +500,7 @@ def _markdown(report: dict) -> str:
         lines.append(f"| {name} | {rendered} |")
     lines.extend(["", "## Independently verified evidence", ""])
     for reference in evaluation.get("evidence_refs", []):
-        lines.append(f"- Event {reference['event_seq']}, epoch {reference['world_epoch']}, snapshot `artifacts/{reference['artifact_sha256']}`.")
+        lines.append(f"- Event {reference['event_seq']}, epoch {reference.get('world_epoch', 'unknown')}, snapshot `artifacts/{reference['artifact_sha256']}`.")
         for file in reference.get("files", []):
             lines.append(f"  - `{file['relative_path']}`: `artifacts/{file['artifact_sha256']}`.")
     if not evaluation.get("evidence_refs"):

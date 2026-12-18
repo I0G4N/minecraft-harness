@@ -39,16 +39,13 @@ class Budget:
             self.state["web_calls"] = 0
         # A crash during an operator pause must not charge the paused window to
         # the wall budget. The pause start is persisted before the gate closes so
-        # a resumed Supervisor can extend the durable deadline by that window.
+        # a resumed Supervisor can extend the durable deadline by that window in
+        # a single atomic transaction.
         paused_at = recorder.get_state("budget_paused_at_unix")
-        paused_elapsed = 0.0
-        if isinstance(paused_at, (int, float)) and not isinstance(paused_at, bool):
-            paused_elapsed = max(0.0, time.time() - float(paused_at))
-            recorder.set_state("budget_paused_at_unix", None)
-            if paused_elapsed > 0:
-                self.state["paused_seconds"] = float(self.state["paused_seconds"]) + paused_elapsed
-                recorder.set_state("budget", self.state)
+        has_paused_at = isinstance(paused_at, (int, float)) and not isinstance(paused_at, bool)
+        paused_elapsed = max(0.0, time.time() - float(paused_at)) if has_paused_at else 0.0
         saved_deadline = recorder.get_state("budget_deadline_unix")
+        deadline_created = False
         if saved_deadline is None:
             origin = time.time()
             manifest = recorder.run_dir / "manifest.json"
@@ -60,14 +57,24 @@ class Budget:
                         parsed = parsed.replace(tzinfo=timezone.utc)
                     origin = min(origin, parsed.timestamp())
             saved_deadline = origin + config["wall_time_minutes"] * 60
-            recorder.set_state("budget_deadline_unix", saved_deadline)
-        if paused_elapsed > 0:
-            saved_deadline = float(saved_deadline) + paused_elapsed
-            recorder.set_state("budget_deadline_unix", saved_deadline)
+            deadline_created = True
+        init_updates = {}
+        if has_paused_at:
+            init_updates["budget_paused_at_unix"] = None
+            if paused_elapsed > 0:
+                self.state["paused_seconds"] = float(self.state["paused_seconds"]) + paused_elapsed
+                init_updates["budget"] = self.state
+                saved_deadline = float(saved_deadline) + paused_elapsed
+                init_updates["budget_deadline_unix"] = saved_deadline
+        if deadline_created:
+            init_updates["budget_deadline_unix"] = saved_deadline
+        if init_updates:
+            self._persist_states(init_updates)
         self.deadline = time.monotonic() + max(0, min(config["wall_time_minutes"] * 60 - recorder.get_state("active_wall_seconds", 0), saved_deadline - time.time()))
         self.paused = False
         self._pause_started = None
         self._paused_seconds = float(self.state["paused_seconds"])
+        self.exhausted = bool(self.state.get("bound_exceeded"))
         self.stopped = bool(self.state.get("bound_exceeded"))
         self.admission = asyncio.Event()
         self.admission.set()
@@ -80,8 +87,7 @@ class Budget:
                 conservative = pending.get("reserved_cost", 0.0)
                 updated["unknown_usage_calls"] += 1
                 updated["pending"].pop(identity)
-                if updated.get("unknown_cost_calls") is None:
-                    updated["unknown_cost_calls"] = 0
+                updated["unknown_cost_calls"] = int(updated.get("unknown_cost_calls") or 0) + 1
                 updated["cost_usd"] += conservative
                 self.recorder.state_event("budget", updated, "model_usage", {"reservation_id": identity,
                     "usage": {}, "normalized_usage": normalize_usage({}), "cost": estimate_cost({}, self.config.get("prices_per_million")),
@@ -90,56 +96,102 @@ class Budget:
                     "recovered_pending": True, "budget": updated}, actor_id=pending["agent_id"])
                 self.state = updated
 
+    def _persist_states(self, states, *, kind=None, payload=None, **kwargs):
+        if hasattr(self.recorder, "set_states_and_event"):
+            return self.recorder.set_states_and_event(states, kind, payload, **kwargs)
+        items = list(states.items())
+        if kind is not None and items:
+            for key, value in items[:-1]:
+                self.recorder.set_state(key, value)
+            last_key, last_value = items[-1]
+            return self.recorder.state_event(last_key, last_value, kind, payload, **kwargs)
+        for key, value in items:
+            self.recorder.set_state(key, value)
+        return None
+
     def _save(self):
-        self.recorder.set_state("budget", self.state)
+        with self.state_lock:
+            self.recorder.set_state("budget", self.state)
 
     def paused_duration(self):
         """Seconds spent in operator pause in this process plus persisted windows."""
-        elapsed = self._paused_seconds
-        if self._pause_started is not None:
-            elapsed += max(0.0, time.monotonic() - self._pause_started)
-        return elapsed
+        with self.state_lock:
+            elapsed = self._paused_seconds
+            if self._pause_started is not None:
+                elapsed += max(0.0, time.monotonic() - self._pause_started)
+            return elapsed
+
+    def effective_deadline(self):
+        """Current monotonic wall deadline, accounting for any active pause."""
+        with self.state_lock:
+            extra = 0.0
+            if self.paused and self._pause_started is not None:
+                extra = max(0.0, time.monotonic() - self._pause_started)
+            return self.deadline + extra
 
     def pause(self):
         """Freeze the wall deadline; paused time is persisted for crash recovery."""
-        if self.paused:
-            return
-        self.paused = True
-        self._pause_started = time.monotonic()
-        self.state["paused_seconds"] = self._paused_seconds
-        paused_at = time.time()
-        try:
-            self.recorder.set_state("budget_paused_at_unix", paused_at)
-            self.recorder.state_event("budget", self.state, "budget_paused", {
-                "paused_seconds": self._paused_seconds, "paused_at_unix": paused_at,
-                "deadline_unix": self.recorder.get_state("budget_deadline_unix"),
-            }, actor_id="supervisor")
-        except Exception:
-            # Instrumentation failure must not leave the gate half-paused; the
-            # in-memory deadline freeze below is still authoritative.
-            pass
+        with self.state_lock:
+            if self.paused:
+                return
+            self.paused = True
+            self._pause_started = time.monotonic()
+            updated = copy.deepcopy(self.state)
+            updated["paused_seconds"] = self._paused_seconds
+            self.state = updated
+            paused_at = time.time()
+            try:
+                deadline_unix = self.recorder.get_state("budget_deadline_unix")
+                self._persist_states(
+                    {"budget_paused_at_unix": paused_at, "budget": updated},
+                    kind="budget_paused",
+                    payload={
+                        "paused_seconds": self._paused_seconds,
+                        "paused_at_unix": paused_at,
+                        "deadline_unix": deadline_unix,
+                    },
+                    actor_id="supervisor",
+                )
+            except Exception:
+                # Instrumentation failure must not leave the gate half-paused; the
+                # in-memory deadline freeze above is still authoritative.
+                pass
 
     def resume(self):
         """Release a pause and extend the wall deadline by the paused duration."""
-        if not self.paused:
-            return
-        duration = max(0.0, time.monotonic() - self._pause_started) if self._pause_started is not None else 0.0
-        self.paused = False
-        self._pause_started = None
-        self._paused_seconds += duration
-        self.deadline += duration
-        self.state["paused_seconds"] = self._paused_seconds
-        try:
-            self.recorder.set_state("budget_paused_at_unix", None)
-            saved = self.recorder.get_state("budget_deadline_unix")
-            if isinstance(saved, (int, float)) and not isinstance(saved, bool):
-                self.recorder.set_state("budget_deadline_unix", float(saved) + duration)
-            self.recorder.state_event("budget", self.state, "budget_resumed", {
-                "duration_s": duration, "paused_seconds": self._paused_seconds,
-                "deadline_unix": self.recorder.get_state("budget_deadline_unix"),
-            }, actor_id="supervisor")
-        except Exception:
-            pass
+        with self.state_lock:
+            if not self.paused:
+                return
+            duration = max(0.0, time.monotonic() - self._pause_started) if self._pause_started is not None else 0.0
+            self.paused = False
+            self._pause_started = None
+            self._paused_seconds += duration
+            self.deadline += duration
+            updated = copy.deepcopy(self.state)
+            updated["paused_seconds"] = self._paused_seconds
+            self.state = updated
+            try:
+                saved = self.recorder.get_state("budget_deadline_unix")
+                new_deadline = (
+                    float(saved) + duration
+                    if isinstance(saved, (int, float)) and not isinstance(saved, bool)
+                    else saved
+                )
+                updates = {"budget_paused_at_unix": None, "budget": updated}
+                if isinstance(new_deadline, (int, float)) and not isinstance(new_deadline, bool):
+                    updates["budget_deadline_unix"] = new_deadline
+                self._persist_states(
+                    updates,
+                    kind="budget_resumed",
+                    payload={
+                        "duration_s": duration,
+                        "paused_seconds": self._paused_seconds,
+                        "deadline_unix": new_deadline,
+                    },
+                    actor_id="supervisor",
+                )
+            except Exception:
+                pass
 
     def admit_web(self, agent_id, tool="web"):
         """Durably meter one external search/fetch call.
@@ -169,12 +221,28 @@ class Budget:
                 return False
             return True
 
+    def is_exhausted(self):
+        """True only when a genuine wall/call/cost/bound budget limit was hit.
+
+        Deliberate shutdown sets ``self.stopped = True`` to unwind in-flight
+        loops; that must never be mistaken for genuine budget exhaustion.
+        """
+        with self.state_lock:
+            if self.exhausted or self.state.get("bound_exceeded"):
+                return True
+            if not self.paused and time.monotonic() >= self.deadline:
+                return True
+            if self.state["calls"] >= self.config["total_model_calls"]:
+                return True
+            return False
+
     def stop_requested(self):
-        if self.paused:
-            # Paused time never counts against the wall budget; only an explicit
-            # stop (or a hard bound violation) ends the run while paused.
-            return self.stopped
-        return self.stopped or time.monotonic() >= self.deadline
+        with self.state_lock:
+            if self.paused:
+                # Paused time never counts against the wall budget; only an explicit
+                # stop (or a hard bound violation) ends the run while paused.
+                return self.stopped
+            return self.stopped or time.monotonic() >= self.deadline
 
     def validate_request(self, request_bytes):
         bound = self.config.get("max_input_tokens")
@@ -190,7 +258,10 @@ class Budget:
         await self.admission.wait()
         async with self.lock:
             with self.state_lock:
+                if self.stopped and not self.is_exhausted():
+                    raise BudgetExhausted("supervisor stop requested")
                 if self.stop_requested() or self.state["calls"] >= self.config["total_model_calls"]:
+                    self.exhausted = True
                     raise BudgetExhausted("team wall-time or model-call budget exhausted")
                 reservation = 0.0
                 maximum = self.config.get("max_cost_usd")
@@ -201,6 +272,7 @@ class Budget:
                     rates = self.config["prices_per_million"]
                     reservation = reservation_cost(self.config["max_input_tokens"], self.max_output_tokens, rates)
                     if self.state["cost_usd"] + sum(v["reserved_cost"] for v in self.state["pending"].values()) + reservation > maximum:
+                        self.exhausted = True
                         raise BudgetExhausted("cost reservation exceeds remaining team budget")
                 request_id = uuid.uuid4().hex
                 updated = copy.deepcopy(self.state)
@@ -243,6 +315,7 @@ class Budget:
                     updated["output_tokens"] += out
                     if self.config.get("max_input_tokens") and inp > self.config["max_input_tokens"]:
                         self.stopped = True
+                        self.exhausted = True
                         updated["bound_exceeded"] = {"input_tokens": inp, "output_tokens": out,
                             "max_input_tokens": self.config.get("max_input_tokens"), "max_output_tokens": self.max_output_tokens}
                     elif out > self.max_output_tokens:

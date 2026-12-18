@@ -15,15 +15,37 @@ import stat
 from pathlib import Path
 
 
+PUBLIC_SESSION_FIELDS = (
+    "agent_id",
+    "username",
+    "run_id",
+    "world_epoch",
+    "runtime_epoch",
+    "session_id",
+    "paused",
+    "closed",
+    "mode",
+    "lifecycle",
+    "protocol_version",
+    "background_jobs",
+    "remaining_run_ms",
+)
+
+
 class SubmissionBroker:
     def __init__(self, gateway):
         self.gateway = gateway
         self.tokens = {agent: secrets.token_urlsafe(32) for agent in gateway.agent_ids}
         self.server = None
         self.tasks = set()
+        self.agent_tasks = {}
         self.writers = set()
         self.socket_path = None
         self.socket_inode = None
+        config = getattr(gateway, "config", None) or {}
+        self.max_connections = max(1, int(config.get("cli_broker_max_connections", 32)))
+        self.max_per_agent = max(1, min(self.max_connections, int(config.get("cli_broker_max_per_agent", 6))))
+        self.reply_timeout_s = max(0.1, float(config.get("cli_broker_reply_timeout_s", 5.0)))
 
     async def start(self):
         configured_socket = self.gateway.config.get("cli_broker_socket")
@@ -88,8 +110,9 @@ class SubmissionBroker:
         task = asyncio.current_task()
         self.tasks.add(task)
         self.writers.add(writer)
+        claimed_agent = None
         try:
-            if len(self.tasks) > 32:
+            if len(self.tasks) > self.max_connections:
                 await self.reply(writer, 429, {"error": "broker connection limit"})
                 return
             async with asyncio.timeout(15):
@@ -122,10 +145,17 @@ class SubmissionBroker:
                     return
                 agent = path[3]
                 expected = self.tokens.get(agent)
-                supplied = headers.get("authorization", "").removeprefix("Bearer ")
-                if not expected or not secrets.compare_digest(supplied, expected):
+                auth = headers.get("authorization", "")
+                supplied = auth[7:] if auth.startswith("Bearer ") else ""
+                if not expected or not supplied or not secrets.compare_digest(supplied, expected):
                     await self.reply(writer, 403, {"error": "forbidden"})
                     return
+                bucket = self.agent_tasks.setdefault(agent, set())
+                if len(bucket) >= self.max_per_agent:
+                    await self.reply(writer, 429, {"error": "per-agent broker connection limit"})
+                    return
+                bucket.add(task)
+                claimed_agent = agent
                 raw = await reader.readexactly(length)
                 body = json.loads(raw) if raw else {}
                 if not isinstance(body, dict):
@@ -141,9 +171,13 @@ class SubmissionBroker:
                 route = path[4:]
                 code = 200
                 if method == "GET" and not route:
-                    result = {**session, "submission_authority": "durable_gateway"}
+                    result = {key: session[key] for key in PUBLIC_SESSION_FIELDS if key in session}
+                    result["submission_authority"] = "durable_gateway"
                 elif method == "POST" and route == ["programs"]:
-                    if any(body.get(key) != session[key] for key in ("run_id", "world_epoch", "session_id")):
+                    if any(
+                        body.get(key) != session[key] or type(body.get(key)) is not type(session[key])
+                        for key in ("run_id", "world_epoch", "session_id")
+                    ):
                         await self.reply(writer, 409, {"error": "stale identity"})
                         return
                     if not isinstance(body.get("request_id"), str) or not body["request_id"] or len(body["request_id"]) > 256:
@@ -176,20 +210,29 @@ class SubmissionBroker:
         finally:
             writer.close()
             try:
-                await writer.wait_closed()
-            except (ConnectionError, OSError):
+                async with asyncio.timeout(min(2.0, self.reply_timeout_s)):
+                    await writer.wait_closed()
+            except (ConnectionError, OSError, TimeoutError):
                 pass
+            if claimed_agent is not None:
+                bucket = self.agent_tasks.get(claimed_agent)
+                if bucket is not None:
+                    bucket.discard(task)
+                    if not bucket:
+                        self.agent_tasks.pop(claimed_agent, None)
             self.tasks.discard(task)
             self.writers.discard(writer)
 
-    async def reply(self, writer, code, value):
+    async def reply(self, writer, code, value, *, timeout_s=None):
         if writer.is_closing():
             return
         payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
         if len(payload) > self.gateway.config.get("response_max_bytes", 4194304):
             code, payload = 413, b'{"error":"broker response too large"}'
-        writer.write(f"HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
+        limit = self.reply_timeout_s if timeout_s is None else timeout_s
         try:
-            await writer.drain()
-        except (ConnectionError, OSError):
+            async with asyncio.timeout(limit):
+                writer.write(f"HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
+                await writer.drain()
+        except (ConnectionError, OSError, TimeoutError):
             pass

@@ -55,7 +55,7 @@ class Recorder:
         self.closed = False
         self.artifact_dir = self.run_dir / 'artifacts'
         self.artifact_dir.mkdir(exist_ok=True)
-        self.artifact_bytes = sum(self._file_sizes(self.artifact_dir))
+        self.artifact_bytes = sum(self._file_sizes(self.artifact_dir, max_depth=2, max_entries=None))
         self.db = sqlite3.connect(self.run_dir / 'events.sqlite3', check_same_thread=False, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
@@ -208,6 +208,14 @@ class Recorder:
             self._set_state(key,value)
             return self._insert(kind,payload,**kwargs)
 
+    def set_states_and_event(self, states, kind=None, payload=None, **kwargs):
+        with self.lock, self.db:
+            for key, value in states.items():
+                self._set_state(key, value)
+            if kind is not None:
+                return self._insert(kind, payload, **kwargs)
+            return None
+
     def submission(self,agent_id,request_id,digest=None,value=None):
         with self.lock,self.db:
             row=self.db.execute('SELECT * FROM submissions WHERE agent_id=? AND request_id=?',(agent_id,request_id)).fetchone()
@@ -355,33 +363,87 @@ class Recorder:
             self.db.execute("UPDATE controls SET state='interrupted',result_json=? WHERE state='processing'",(self._json({'reason':'supervisor restarted; side effects were not replayed'}),))
 
     @staticmethod
-    def _file_sizes(directory):
-        # scandir yields entries lazily; Path.rglob internally materializes each
-        # directory, causing increasingly large allocation spikes in artifact stores.
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        yield from Recorder._file_sizes(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        yield entry.stat(follow_symlinks=False).st_size
-                except FileNotFoundError:
-                    continue
-
-    def storage_status(self,full=False):
-        if full:
-            total = sum(self._file_sizes(self.run_dir))
-        else:
-            total = self.artifact_bytes
-            with os.scandir(self.run_dir) as entries:
-                for entry in entries:
+    def _file_sizes(directory, *, max_depth=64, max_entries=200000, stats=None):
+        # Explicit iterative stack with depth/entry caps avoids RecursionError
+        # on deeply nested untrusted workspace trees, and handles PermissionError
+        # / OSError gracefully so a hostile workspace cannot crash the Supervisor.
+        stack = [(os.fspath(directory), 0)]
+        scanned = 0
+        while stack:
+            current, depth = stack.pop()
+            try:
+                iterator = os.scandir(current)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if stats is not None:
+                    stats['unreadable_entries'] = stats.get('unreadable_entries', 0) + 1
+                continue
+            with iterator as entries:
+                while True:
                     try:
-                        if entry.name.startswith('events.sqlite3') and entry.is_file(follow_symlinks=False):
-                            total += entry.stat(follow_symlinks=False).st_size
+                        entry = next(entries)
+                    except StopIteration:
+                        break
                     except FileNotFoundError:
                         continue
+                    except OSError:
+                        if stats is not None:
+                            stats['unreadable_entries'] = stats.get('unreadable_entries', 0) + 1
+                        break
+                    scanned += 1
+                    if stats is not None:
+                        stats['scanned_entries'] = scanned
+                    if max_entries is not None and scanned > max_entries:
+                        if stats is not None:
+                            stats['truncated'] = True
+                        return
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if max_depth is not None and depth >= max_depth:
+                                if stats is not None:
+                                    stats['truncated'] = True
+                                continue
+                            stack.append((entry.path, depth + 1))
+                        elif entry.is_file(follow_symlinks=False):
+                            yield entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        if stats is not None:
+                            stats['unreadable_entries'] = stats.get('unreadable_entries', 0) + 1
+                        continue
+
+    def storage_status(self,full=False):
+        stats = {'unreadable_entries': 0, 'truncated': False, 'scanned_entries': 0}
+        if full:
+            max_depth = self.limits.get('max_scan_depth', 64)
+            max_entries = self.limits.get('max_scan_entries', 200000)
+            total = sum(self._file_sizes(self.run_dir, max_depth=max_depth, max_entries=max_entries, stats=stats))
+        else:
+            total = self.artifact_bytes
+            try:
+                with os.scandir(self.run_dir) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.name.startswith('events.sqlite3') and entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            stats['unreadable_entries'] += 1
+                            continue
+            except OSError:
+                stats['unreadable_entries'] += 1
         free=shutil.disk_usage(self.run_dir).free
-        return {'measured_run_bytes':total,'artifact_bytes':self.artifact_bytes,'free_disk_bytes':free,'limit_exceeded':total>self.limits.get('max_run_bytes',107374182400) or free<self.limits.get('min_free_disk_bytes',256*1024**2)}
+        return {
+            'measured_run_bytes':total,
+            'artifact_bytes':self.artifact_bytes,
+            'free_disk_bytes':free,
+            'unreadable_entries':stats['unreadable_entries'],
+            'truncated':stats['truncated'],
+            'limit_exceeded':total>self.limits.get('max_run_bytes',107374182400) or free<self.limits.get('min_free_disk_bytes',256*1024**2),
+        }
 
     def export_jsonl(self):
         target=self.run_dir/'events.jsonl'

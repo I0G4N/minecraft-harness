@@ -15,7 +15,7 @@ class DurableDashboardSampleTests(unittest.IsolatedAsyncioTestCase):
             supervisor = Supervisor({'supervision': {'resource_check_interval_s': .01, 'resource_sample_interval_s': .02}}, run)
             supervisor.recorder = Recorder(run)
             supervisor.budget = SimpleNamespace(state={'calls': 3, 'input_tokens': 10, 'output_tokens': 2, 'cost_usd': None})
-            supervisor.gateway = SimpleNamespace(world_epoch=7)
+            supervisor.gateway = SimpleNamespace(world_epoch=7, sessions={})
             task = asyncio.create_task(supervisor._resource_guard())
             try:
                 for _ in range(100):
