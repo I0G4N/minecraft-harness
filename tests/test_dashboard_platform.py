@@ -136,6 +136,7 @@ class DashboardPlatformHTTPTests(unittest.TestCase):
         self.assertNotIn("script-src 'self' 'unsafe-inline'", headers['Content-Security-Policy'])
         self.assertIn("frame-src 'self' http://127.0.0.1:* http://localhost:*;", headers['Content-Security-Policy'])
         self.assertNotIn("frame-src 'self' http:;", headers['Content-Security-Policy'])
+        self.assertNotIn('Cross-Origin-Embedder-Policy', headers)
         for route, content_type in [('/dashboard.css', 'text/css'), ('/dashboard.js', 'text/javascript'), ('/favicon.svg', 'image/svg+xml')]:
             code, headers, body = self.request(route)
             self.assertEqual(code, 200)

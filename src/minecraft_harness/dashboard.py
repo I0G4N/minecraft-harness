@@ -560,10 +560,9 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
             self.send_header('Cache-Control', cache_control)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            # prismarine-viewer uses SharedArrayBuffer when explicitly opted in;
-            # isolate top-level dashboard and restrict frame-src strictly to loopback.
+            # Isolate top-level dashboard and restrict frame-src strictly to loopback;
+            # omit COEP so older viewer images without COEP/CORP on '/' remain embeddable.
             self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
-            self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
             self.send_header(
                 'Content-Security-Policy',
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
