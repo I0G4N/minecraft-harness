@@ -30,7 +30,7 @@ model:
   max_output_tokens: 1536
   timeout_s: 45
   max_retries: 0
-  max_request_bytes: 64000
+  max_request_bytes: 262144
   extra_body:
     thinking:
       type: disabled

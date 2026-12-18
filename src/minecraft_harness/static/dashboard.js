@@ -828,23 +828,36 @@
     if (!grid) return;
     const ports = Object.entries(obj(state.status.viewers));
     const host = location.hostname || '127.0.0.1';
-    if (!ports.length) {
+    const validLoopbackHost = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+    const validPorts = ports.filter(([, port]) => {
+      const parsed = Number(port);
+      return Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65535;
+    });
+    if (!validPorts.length) {
       grid.replaceChildren();
       note.hidden = false;
-      note.textContent = '当前运行未配置 runtime.viewer_ports，因此没有可播放的第一视角。启用方式：给对应 bot 设置 VIEWER_PORT=<端口>，并在实验配置中写入 runtime.viewer_ports: {player1: <端口>}。';
+      note.textContent = '第一视角 Viewer 默认已关闭以保障安全（与论文 arXiv:2610.22319v1 “无像素输入”及服务端只读 3D 世界渲染一致，避免把不可信 worker 容器端口暴露到本地浏览器）。推荐使用服务端只读 3D 世界地形图查看世界与玩家位置。';
+      const jumpCard = node('div', null, 'live-card');
+      const jumpBtn = node('button', '前往 3D 世界地图（服务端只读渲染） →', 'button button-primary');
+      jumpBtn.type = 'button';
+      jumpBtn.addEventListener('click', () => {
+        fig.tab = 'world';
+        navigate('figures');
+        refreshFigures();
+      });
+      jumpCard.append(jumpBtn);
+      grid.append(jumpCard);
       state.liveSignature = '';
       return;
     }
-    const tunnels = ports.map(([, port]) => '-L ' + port + ':127.0.0.1:' + port).join(' ');
-    const viewerProxy = new URLSearchParams(location.search).get('viewer_proxy') === '1';
+    const safeHost = host === '::1' ? '[::1]' : (validLoopbackHost ? host : '127.0.0.1');
+    const tunnels = validPorts.map(([, port]) => '-L ' + Number(port) + ':127.0.0.1:' + Number(port)).join(' ');
     note.hidden = false;
-    note.textContent = viewerProxy
-      ? '第一视角通过同一观测台来源代理加载（/viewer/<player>/），不需要为每个 viewer 单独开放端口。'
-      : '浏览器会直接连接下列端口；非本机访问时请为工作台和每个 Viewer 端口建立 SSH 隧道（示例）：ssh -N -L 8896:127.0.0.1:8896 ' + tunnels + ' <user>@<server>。画面由 prismarine-viewer 在浏览器中实时渲染 bot 的真实游戏状态，不是视频录像。';
-    if (!['all', ...ports.map(([agent]) => agent)].includes(state.liveAgent)) state.liveAgent = 'all';
+    note.textContent = '警告：当前运行显式启用了实验性 Viewer 端口（默认关闭）。非本机访问时请为工作台和 Viewer 端口建立 SSH 隧道（示例）：ssh -N -L 8896:127.0.0.1:8896 ' + tunnels + ' <user>@<server>。';
+    if (!['all', ...validPorts.map(([agent]) => agent)].includes(state.liveAgent)) state.liveAgent = 'all';
     // The 5s core poll must not recreate iframes: rebuilding them reloads the
     // prismarine-viewer WebGL page and makes the world flash/repaint blue.
-    const liveSignature = state.run + '|' + JSON.stringify(ports) + '|' + state.liveAgent;
+    const liveSignature = state.run + '|' + JSON.stringify(validPorts) + '|' + state.liveAgent;
     if (state.liveSignature === liveSignature && grid.children.length) return;
     state.liveSignature = liveSignature;
     grid.replaceChildren();
@@ -857,12 +870,13 @@
       switcher.append(tab);
     };
     addTab('all', '全部玩家');
-    for (const [agent] of ports) addTab(agent, agent);
+    for (const [agent] of validPorts) addTab(agent, agent);
     grid.append(switcher);
     const selected = state.liveAgent;
-    for (const [agent, port] of ports) {
+    for (const [agent, rawPort] of validPorts) {
       if (selected !== 'all' && selected !== agent) continue;
-      const source = viewerProxy ? '/viewer/' + encodeURIComponent(agent) + '/' : location.protocol + '//' + host + ':' + port + '/';
+      const port = Number(rawPort);
+      const source = 'http://' + safeHost + ':' + port + '/';
       const card = node('div', undefined, 'live-card' + (selected !== 'all' ? ' live-card-single' : ''));
       const head = node('div', undefined, 'live-head');
       const title = node('strong', agent);
@@ -875,7 +889,8 @@
       const frame = document.createElement('iframe');
       frame.className = 'live-frame';
       frame.loading = 'lazy';
-      frame.allowFullscreen = true;
+      frame.referrerPolicy = 'no-referrer';
+      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
       frame.title = agent + ' 第一视角';
       frame.src = source;
       card.append(head, frame);
@@ -1130,7 +1145,7 @@
     else if (fig.tab === 'world') renderFigWorld();
     else renderFigBehavior();
     const omitted = obj(data.omitted);
-    const omittedText = Object.entries(omitted).filter(([, value]) => number(value) > 0).map(([key, value]) => key + ' 省略 ' + number(value)).join('，');
+    const omittedText = Object.entries(omitted).filter(([, value]) => (num(value) || 0) > 0).map(([key, value]) => key + ' 省略 ' + number(value)).join('，');
     if (notes) notes.textContent = omittedText ? ('数据边界：' + omittedText) : '';
     figUpdate();
   }
@@ -1333,6 +1348,7 @@
   function renderFigChat() {
     const body = $('fig-body'), data = fig.data;
     if (!body) return;
+    body.replaceChildren();
     const all = arr(data.chats).filter(item => fig.chatAgent === 'all' || item.agent === fig.chatAgent);
     const head = figHead('FIG. 5 / 6 / 8 / 14 · CHAT', '协作聊天回放', '论文用聊天片段展示分工、经验与救援；这里是本 run 的服务端聊天记录，可按玩家过滤并回放。');
     if (!all.length) {
@@ -1559,10 +1575,17 @@
       return params;
     }
     function imageUrl() {
-      if (view.cx == null && view.w == null) return world.url;
-      let url = withQuery(world.url, 'cx=' + view.cx + '&cz=' + view.cz + '&w=' + (view.w || 160) + '&d=' + (view.d || 160));
-      if (view.focus) url += '&focus=' + encodeURIComponent(view.focus);
-      return url;
+      const parts = [];
+      if (view.cx != null && view.cz != null) {
+        parts.push('cx=' + view.cx, 'cz=' + view.cz);
+      }
+      if (view.w != null || view.d != null) {
+        parts.push('w=' + (view.w || 160), 'd=' + (view.d || 160));
+      }
+      if (view.focus) {
+        parts.push('focus=' + encodeURIComponent(view.focus));
+      }
+      return parts.length ? withQuery(world.url, parts.join('&')) : world.url;
     }
     function drawAvatars(metadata, players, focus) {
       overlay.replaceChildren();
@@ -1612,32 +1635,49 @@
         overlay.append(avatar);
       });
     }
+    const renderGen = fig.generation;
+    let cachedPlayers = null;
+    const errorBox = node('div', null, 'fig-world-error');
+    errorBox.hidden = true;
     async function loadMarkers() {
+      if (renderGen !== fig.generation) return;
+      errorBox.hidden = true;
+      image.hidden = false;
       try {
         const [meta, players] = await Promise.all([
           api('/api/world-meta', viewParams()),
-          api('/api/players', { run: state.run })
+          cachedPlayers ? Promise.resolve(cachedPlayers) : api('/api/players', { run: state.run })
         ]);
+        if (renderGen !== fig.generation) return;
+        cachedPlayers = players;
         drawAvatars(meta.metadata || {}, players.players || [], view.focus);
       } catch (error) { overlay.replaceChildren(); }
     }
     function showView(next, text, note) {
       view = next;
+      errorBox.hidden = true;
+      image.hidden = false;
       image.src = imageUrl();
       if (text) caption.textContent = text;
       if (note) focusNote.textContent = note;
     }
     image.addEventListener('load', loadMarkers);
     image.addEventListener('error', () => {
-      stage.replaceChildren(figEmpty('地形图暂不可用', '世界存档读取失败或当前 run 没有可读存档。'));
+      if (renderGen !== fig.generation) return;
+      image.hidden = true;
+      overlay.replaceChildren();
+      errorBox.replaceChildren(figEmpty('地形图暂不可用', '世界存档读取失败或当前 run 没有可读存档。'));
+      errorBox.hidden = false;
     });
     image.alt = 'Minecraft 存档出生点、基地与玩家位置'; image.loading = 'lazy'; image.src = world.url;
-    stage.append(image, overlay);
+    stage.append(image, overlay, errorBox);
     const all = node('button', '全景 160×160', 'button button-secondary');
     all.type = 'button';
     all.addEventListener('click', () => showView({ cx: null, cz: null, w: null, d: null, focus: null }, world.caption || '只读存档地形图', '全景 160×160；头像为最新持久化位置，点击头像跳转。'));
     controls.append(all);
     api('/api/players', { run: state.run }).then(result => {
+      if (renderGen !== fig.generation) return;
+      cachedPlayers = result;
       for (const player of arr(result.players)) {
         const button = node('button', player.agent_id + ' · ' + Math.round(player.x) + ',' + Math.round(player.z), 'button button-secondary');
         button.type = 'button';

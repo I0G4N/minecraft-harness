@@ -1,6 +1,8 @@
 """Local operator timeline. Player code never receives this listener or its token."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import gzip
 import hashlib
 import html
 import codecs
@@ -9,6 +11,7 @@ from importlib.resources import files
 import json
 import os
 import stat
+import tempfile
 import threading
 from pathlib import Path
 import re
@@ -19,8 +22,90 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .dashboard_catalog import RunCatalog
 from .world_render import WorldRenderError, render_world, world_fingerprint
 
-_WORLD_IMAGE_LOCKS = {}
+_WORLD_IMAGE_LOCKS: OrderedDict[tuple[str, str, str], threading.Lock] = OrderedDict()
 _WORLD_IMAGE_LOCK = threading.Lock()
+_WORLD_IMAGE_MAX_LOCKS = 64
+_WORLD_CACHE_MAX_ENTRIES = 64
+_WORLD_RENDER_SEMAPHORE = threading.BoundedSemaphore(2)
+_WORLD_DIM_MIN = 16
+_WORLD_DIM_MAX = 256
+_WORLD_COORD_LIMIT = 30_000_000
+
+
+def _read_regular_nofollow(path: Path, *, max_bytes: int = 16 * 1024 ** 2) -> bytes:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Refusing symlink read")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Refusing non-regular file read")
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("File exceeds bounded read limit")
+    return data
+
+
+def _world_render_cache_root() -> Path:
+    """Return a UID-private render cache directory strictly outside run_dir."""
+    explicit = (os.environ.get("MC_DASHBOARD_RENDER_CACHE_DIR") or "").strip()
+    if explicit:
+        root = Path(explicit).expanduser().resolve()
+    else:
+        user = os.environ.get("USER") or ""
+        ssd_cache = Path(f"/ssd_data1/users/{user}/.cache") if user else None
+        if ssd_cache is not None and ssd_cache.is_dir() and os.access(ssd_cache, os.W_OK):
+            root = ssd_cache / "minecraft-harness-renders"
+        else:
+            root = Path(tempfile.gettempdir()) / f"minecraft-harness-renders-{os.getuid()}"
+    if root.is_symlink():
+        raise ValueError("render cache root must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root
+
+
+def _prune_render_cache(cache_dir: Path, *, max_entries: int = _WORLD_CACHE_MAX_ENTRIES) -> None:
+    try:
+        pngs = []
+        for entry in cache_dir.iterdir():
+            if entry.is_symlink() or not entry.name.endswith(".png"):
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            pngs.append((mtime, entry))
+        if len(pngs) <= max_entries:
+            return
+        pngs.sort(key=lambda item: item[0])
+        for _mtime, old_png in pngs[:-max_entries]:
+            old_meta = old_png.with_suffix(".json")
+            for target in (old_png, old_meta):
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _get_world_image_lock(key: tuple[str, str, str]) -> threading.Lock:
+    with _WORLD_IMAGE_LOCK:
+        existing = _WORLD_IMAGE_LOCKS.get(key)
+        if existing is not None:
+            _WORLD_IMAGE_LOCKS.move_to_end(key)
+            return existing
+        while len(_WORLD_IMAGE_LOCKS) >= _WORLD_IMAGE_MAX_LOCKS:
+            evicted = False
+            for oldest_key, oldest_lock in list(_WORLD_IMAGE_LOCKS.items()):
+                if not oldest_lock.locked():
+                    _WORLD_IMAGE_LOCKS.pop(oldest_key, None)
+                    evicted = True
+                    break
+            if not evicted:
+                break
+        lock = threading.Lock()
+        _WORLD_IMAGE_LOCKS[key] = lock
+        return lock
 
 
 def timeline(run_dir: Path, after=0, limit=50, actor=None):
@@ -93,13 +178,36 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
                 focus: str | None = None) -> tuple[bytes, dict]:
     """Render/cache a read-only block map from the run's configured server save.
 
-    Cache under ``run_dir/renders`` rather than ``run_dir/reports``: the
-    dashboard runs as a different UID than the Supervisor, so writing into the
-    report directory first can make the Supervisor's final report write fail
-    with EACCES (observed 2026-10-23 live test).
+    Caches rendered PNG/metadata pairs in a bounded LRU directory strictly
+    outside ``run_dir`` so the dashboard never mutates the run directory.
     """
-    manifest_path = Path(run_dir) / "manifest.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    if style not in {"top", "iso", "mesh"}:
+        raise ValueError("unsupported world style")
+    base = 160 if style == "mesh" else 64
+    if width is None:
+        view_w = base
+    else:
+        if type(width) is not int or not _WORLD_DIM_MIN <= width <= _WORLD_DIM_MAX:
+            raise ValueError(f"world image width must be an integer in [{_WORLD_DIM_MIN}, {_WORLD_DIM_MAX}]")
+        view_w = width
+    if depth is None:
+        view_d = base
+    else:
+        if type(depth) is not int or not _WORLD_DIM_MIN <= depth <= _WORLD_DIM_MAX:
+            raise ValueError(f"world image depth must be an integer in [{_WORLD_DIM_MIN}, {_WORLD_DIM_MAX}]")
+        view_d = depth
+    if center is not None:
+        if (not isinstance(center, (tuple, list)) or len(center) != 2
+                or type(center[0]) is not int or type(center[1]) is not int
+                or abs(center[0]) > _WORLD_COORD_LIMIT or abs(center[1]) > _WORLD_COORD_LIMIT):
+            raise ValueError("world image center must be a bounded (cx, cz) integer pair")
+        center = (center[0], center[1])
+
+    resolved_run = Path(run_dir).resolve()
+    manifest_path = resolved_run / "manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError("manifest.json must not be a symlink")
+    manifest = json.loads(_read_regular_nofollow(manifest_path, max_bytes=4 * 1024 ** 2).decode("utf-8")) if manifest_path.is_file() else {}
     config = manifest.get("config", {}) if isinstance(manifest, dict) else {}
     server = config.get("server", {}) if isinstance(config, dict) else {}
     raw = server.get("world_dir")
@@ -107,41 +215,59 @@ def world_image(run_dir: Path, style: str = "mesh", *, center=None, width=None, 
         raise ValueError("run has no server world_dir")
     path = Path(raw)
     if not path.is_absolute():
-        candidates = [Path(__file__).resolve().parents[2] / path, Path.cwd() / path, Path(run_dir) / path]
+        candidates = [Path(__file__).resolve().parents[2] / path, Path.cwd() / path, resolved_run / path]
         path = next((candidate for candidate in candidates if candidate.exists()), candidates[0])
-    renders = Path(run_dir) / "renders"
-    if renders.is_symlink():
-        raise ValueError("render cache must not be a symlink")
-    renders.mkdir(parents=True, exist_ok=True)
-    base = 160 if style == "mesh" else 64
-    view_w = int(width or base)
-    view_d = int(depth or base)
-    if center is not None:
-        center = (int(center[0]), int(center[1]))
+
+    cache_root = _world_render_cache_root()
+    run_key = hashlib.sha256(str(resolved_run).encode("utf-8")).hexdigest()[:16]
     if center is None and view_w == base and view_d == base:
         suffix = "_160" if style == "mesh" else ""
     else:
         digest = hashlib.sha256(json.dumps([style, center, view_w, view_d], sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{view_w}x{view_d}_{digest}"
-    png, meta_path = renders / f"world_render_{style}{suffix}.png", renders / f"world_render_{style}{suffix}.json"
-    with _WORLD_IMAGE_LOCK:
-        lock = _WORLD_IMAGE_LOCKS.setdefault((str(Path(run_dir).resolve()), style, suffix), threading.Lock())
+    png = cache_root / f"{run_key}_world_render_{style}{suffix}.png"
+    meta_path = cache_root / f"{run_key}_world_render_{style}{suffix}.json"
+
+    lock = _get_world_image_lock((run_key, style, suffix))
     with lock:
         fingerprint = world_fingerprint(path)
         cached = {}
-        if meta_path.is_file() and png.is_file():
+        if meta_path.is_file() and not meta_path.is_symlink() and png.is_file() and not png.is_symlink():
             try:
-                cached = json.loads(meta_path.read_text())
+                cached = json.loads(_read_regular_nofollow(meta_path, max_bytes=512 * 1024).decode("utf-8"))
             except (OSError, ValueError):
                 cached = {}
         if (cached.get("input_fingerprint", {}).get("sha256") != fingerprint.get("sha256")
-                or not png.is_file() or (style == "mesh" and not cached.get("projection"))):
-            metadata = render_world(path, png, style=style, center=center, width=view_w,
-                                    depth=view_d, full_world=False)
-            metadata["view"] = {"center": center, "width": view_w, "depth": view_d, "focus": focus}
-            meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
-            return png.read_bytes(), metadata
-        return png.read_bytes(), cached
+                or not png.is_file() or png.is_symlink()
+                or (style == "mesh" and not cached.get("projection"))):
+            with _WORLD_RENDER_SEMAPHORE:
+                tmp_png_fd, tmp_png_str = tempfile.mkstemp(prefix=".world-", suffix=".png", dir=str(cache_root))
+                os.close(tmp_png_fd)
+                tmp_png = Path(tmp_png_str)
+                tmp_meta_path: Path | None = None
+                try:
+                    metadata = render_world(path, tmp_png, style=style, center=center, width=view_w,
+                                            depth=view_d, full_world=False)
+                    metadata["view"] = {"center": center, "width": view_w, "depth": view_d, "focus": focus}
+                    os.chmod(tmp_png, 0o600)
+                    os.replace(tmp_png, png)
+                    meta_fd, tmp_meta_str = tempfile.mkstemp(prefix=".world-", suffix=".json", dir=str(cache_root))
+                    tmp_meta_path = Path(tmp_meta_str)
+                    with os.fdopen(meta_fd, "w", encoding="utf-8") as handle:
+                        json.dump(metadata, handle, ensure_ascii=False, indent=2)
+                    os.chmod(tmp_meta_path, 0o600)
+                    os.replace(tmp_meta_path, meta_path)
+                    _prune_render_cache(cache_root)
+                except BaseException:
+                    for stale in (tmp_png, tmp_meta_path):
+                        if stale is not None:
+                            try:
+                                stale.unlink()
+                            except OSError:
+                                pass
+                    raise
+            return _read_regular_nofollow(png), metadata
+        return _read_regular_nofollow(png), cached
 
 
 def player_positions(run_dir: Path, limit: int = 5000) -> dict:
@@ -235,32 +361,40 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
         def log_message(self, format, *args):
             pass
 
-        def _local_request(self):
+        def _validated_local_host(self):
             try:
                 values = self.headers.get_all('Host', [])
                 if len(values) != 1 or len(self.path) > 8192:
-                    return False
-                host = urlsplit('http://' + values[0])
-                # SSH local forwarding changes the browser's Host port (for example
-                # 127.0.0.1:18896 -> 127.0.0.1:8896) while the TCP peer remains
-                # loopback. Accept that port only for a loopback client; keep
-                # rejecting non-local Host names and malformed authorities.
+                    return None
+                raw_host = values[0].strip()
+                host = urlsplit('http://' + raw_host)
+                parsed_port = host.port
+                if parsed_port is not None and not 1 <= parsed_port <= 65535:
+                    return None
                 loopback_peer = self.client_address[0] in {'127.0.0.1', '::1'}
-                return (host.hostname in {'127.0.0.1', 'localhost'} and loopback_peer
-                        and not host.username and not host.password and not host.path and not host.query and not host.fragment)
+                if (host.hostname in {'127.0.0.1', 'localhost', '::1'} and loopback_peer
+                        and not host.username and not host.password and not host.path
+                        and not host.query and not host.fragment):
+                    return raw_host, host.hostname, parsed_port
+                return None
             except ValueError:
-                return False
+                return None
+
+        def _local_request(self):
+            return self._validated_local_host() is not None
 
         def send_json(self, value, code=200, compress=False):
             encoded = json.dumps(value, ensure_ascii=False).encode()
             headers = {}
+            accept_encoding = (self.headers.get('Accept-Encoding') or '').lower()
+            client_accepts_gzip = 'gzip' in accept_encoding
             if len(encoded) > 512000 and not compress:
                 encoded = b'{"error":"response exceeds page limit; request bounded evidence pages"}'
                 code = 413
-            elif compress and len(encoded) > 262144:
-                import gzip
+            elif compress and len(encoded) > 262144 and client_accepts_gzip:
                 encoded = gzip.compress(encoded, compresslevel=6)
                 headers['Content-Encoding'] = 'gzip'
+                headers['Vary'] = 'Accept-Encoding'
             self.send_bytes(encoded, 'application/json', code, extra_headers=headers)
 
         def send_bytes(self, raw, content_type, code=200, *, download=None, extra_headers=None):
@@ -270,15 +404,18 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            # prismarine-viewer uses SharedArrayBuffer; isolate the top-level
-            # dashboard so its same-origin viewer iframe can be crossOriginIsolated.
+            # prismarine-viewer uses SharedArrayBuffer when explicitly opted in;
+            # isolate top-level dashboard and restrict frame-src strictly to loopback.
             self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
             self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
             for header, value in (extra_headers or {}).items():
                 self.send_header(header, value)
-            # frame-src allows the optional live viewer iframes: same operator
-            # host and scheme but a different loopback port (http: covers it).
-            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self' http:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.send_header(
+                'Content-Security-Policy',
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "frame-src 'self' http://127.0.0.1:* http://localhost:*; "
+                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            )
             if download:
                 self.send_header('Content-Disposition', f'attachment; filename="{download}"')
             self.end_headers()
@@ -329,7 +466,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                         content_type = 'font/woff2'
                     else:
                         content_type = 'text/markdown; charset=utf-8'
-                    self.send_bytes(target.read_bytes(), content_type)
+                    self.send_bytes(_read_regular_nofollow(target, max_bytes=8 * 1024 ** 2), content_type)
                     return
                 if parsed.path.startswith('/figure-assets/'):
                     # Pixel Perfection Legacy item/player textures (CC BY-SA 4.0),
@@ -341,7 +478,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     target = directory / name
                     if directory.is_symlink() or target.is_symlink() or not target.is_file():
                         raise ValueError('Figure asset unavailable')
-                    self.send_bytes(target.read_bytes(), 'image/png' if name.endswith('.png') else 'text/markdown; charset=utf-8')
+                    self.send_bytes(_read_regular_nofollow(target, max_bytes=8 * 1024 ** 2), 'image/png' if name.endswith('.png') else 'text/markdown; charset=utf-8')
                     return
                 if parsed.path in {'/favicon.ico', '/favicon.svg'}:
                     self.send_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#28594b"/><path d="M8 23V9h4l4 7 4-7h4v14h-4v-8l-4 6-4-6v8z" fill="#fff"/></svg>', 'image/svg+xml')
@@ -458,8 +595,21 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                 self.send_json({'error': 'requested evidence unavailable or invalid'}, 400)
 
         def do_POST(self):
-            origins = {f'http://127.0.0.1:{self.server.server_port}', f'http://localhost:{self.server.server_port}'}
-            if (not self._local_request() or self.headers.get('Origin') not in (None, *origins)):
+            validated = self._validated_local_host()
+            if validated is None:
+                self.send_json({'error': 'local operator origin required'}, 403)
+                return
+            raw_host, _hostname, host_port = validated
+            origins = {
+                f'http://127.0.0.1:{self.server.server_port}',
+                f'http://localhost:{self.server.server_port}',
+                f'http://{raw_host}',
+            }
+            if host_port is not None:
+                origins.add(f'http://127.0.0.1:{host_port}')
+                origins.add(f'http://localhost:{host_port}')
+                origins.add(f'http://[::1]:{host_port}')
+            if self.headers.get('Origin') not in (None, *origins):
                 self.send_json({'error': 'local operator origin required'}, 403)
                 return
             supplied = self.headers.get('X-Control-Token', '')

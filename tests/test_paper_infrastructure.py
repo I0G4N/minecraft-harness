@@ -193,6 +193,7 @@ class WorkspaceProvisionTests(unittest.IsolatedAsyncioTestCase):
     async def test_docker_missing_object_error_is_case_insensitive_without_hiding_other_errors(self):
         for message, missing in ((b"error: no such object: fixture", True),
                                  (b"Error: No such container: fixture", True),
+                                 (b'Error: error inspecting object: no such object: "fixture"', True),
                                  (b"permission denied while contacting Docker", False)):
             class Process:
                 returncode = 1
@@ -204,6 +205,45 @@ class WorkspaceProvisionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(WorkspaceDockerError) as caught:
                     await self.provisioner._docker("inspect", "fixture")
                 self.assertEqual(caught.exception.not_found, missing)
+
+    async def test_podman_workspace_uses_keep_id_readonly_tmpfs_and_verifies_rlimit_fsize(self):
+        from minecraft_harness.container_runtime import ContainerEngine
+        podman_prov = WorkspaceProvisioner(self.config, self.root, run_id="run-one", engine=ContainerEngine("podman", "/usr/bin/podman"))
+        commands = []
+        raw_img = {"Id": "a" * 64, "Config": {"Env": ["PATH=/usr/bin"], "Cmd": ["sleep", "infinity"], "Entrypoint": None}}
+        async def run_cmd(*args, **kwargs):
+            commands.append(args)
+            if args[:2] == ("image", "inspect"):
+                return json.dumps([raw_img])
+            if args[0] == "inspect":
+                raise WorkspaceDockerError("no such object", not_found=True)
+            return ""
+        with patch.object(podman_prov, "_docker", run_cmd), patch.object(podman_prov, "_documentation", return_value=self.docs):
+            await podman_prov.provision(["player1"])
+        create = next(args for args in commands if args[0] == "run")
+        self.assertIn("--userns=keep-id", create)
+        self.assertIn("--read-only-tmpfs=false", create)
+        self.assertNotIn("--user", create)
+        info = self.existing()
+        info["Image"] = "a" * 64
+        info["EffectiveCaps"] = None
+        info["Config"]["Env"] = ["PATH=/usr/bin", "container=podman", "TERM=xterm", "HOME=/home/logan"]
+        info["HostConfig"]["CapDrop"] = [
+            "CAP_AUDIT_WRITE", "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID",
+            "CAP_KILL", "CAP_MKNOD", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW", "CAP_SETFCAP",
+            "CAP_SETGID", "CAP_SETPCAP", "CAP_SETUID", "CAP_SYS_CHROOT",
+        ]
+        info["HostConfig"]["Ulimits"] = [{"Name": "RLIMIT_FSIZE", "Soft": WORKSPACE_MAX_FILE_BYTES, "Hard": WORKSPACE_MAX_FILE_BYTES}]
+        podman_prov._verify_existing(info, raw_img, self.root / "workspaces" / "player1", self.docs, self.root / "broker", "player1")
+
+    async def test_unsafe_mount_path_with_comma_is_rejected(self):
+        bad_root = self.root / "bad,comma"
+        bad_root.mkdir()
+        prov = WorkspaceProvisioner(self.config, bad_root, run_id="run-comma")
+        with patch.object(prov, "_docker", AsyncMock(return_value=json.dumps([self.image]))), \
+             patch.object(prov, "_documentation", return_value=bad_root / "docs"):
+            with self.assertRaisesRegex(ValueError, "Unsafe character"):
+                await prov.provision(["player1"])
 
 
 class TrialPreparationTests(unittest.IsolatedAsyncioTestCase):
@@ -279,6 +319,26 @@ class TrialPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["status"] for item in result["trials"]], ["completed", "completed"])
         self.assertEqual(sum("down" in args for args, _ in commands), 2)
         self.assertTrue(all(kwargs["env"]["MC_UID"] == str(os.getuid()) and kwargs["env"]["MC_GID"] == str(os.getgid()) for _, kwargs in commands))
+
+    async def test_prepare_trials_respects_slot_base_port_and_execute_propagates_operator_interrupt(self):
+        from minecraft_harness.cli import _OperatorInterrupted
+        with patch.dict(os.environ, {"SLOT_BASE_PORT": "34100", "BIND_HOST": "127.0.0.1"}):
+            manifest = prepare_trials(self.config, self.root / "slot-batch", [42])
+        cfg = yaml.safe_load(Path(manifest["trials"][0]["config"]).read_text())
+        self.assertEqual(cfg["runtime"]["urls"]["player1"], "http://127.0.0.1:34111")
+        self.assertEqual(cfg["runtime"]["urls"]["player4"], "http://127.0.0.1:34114")
+
+        class Process:
+            returncode = 0
+            async def wait(self): return 0
+        async def interrupt_trial(config, run_dir):
+            raise _OperatorInterrupted(15)
+        with patch.dict(os.environ, {"ACCEPT_EULA": "true", "CONTAINER_ENGINE": "docker"}), \
+             patch("asyncio.create_subprocess_exec", AsyncMock(return_value=Process())), \
+             patch("minecraft_harness.trials.ServerControl.ready", AsyncMock(return_value=True)):
+            with self.assertRaises(_OperatorInterrupted):
+                await execute_trials(manifest, self.root / "slot-batch", interrupt_trial)
+        self.assertEqual(manifest["trials"][0]["status"], "interrupted")
 
 
 class DashboardTests(unittest.TestCase):

@@ -217,6 +217,134 @@ class GeneratedComposeRestartPolicyTests(unittest.TestCase):
             service["restart"] == "unless-stopped" for name, service in services.items()
             if name.startswith(("identity", "launcher", "bot"))))
 
+    def test_hardened_compose_template_disables_viewer_and_isolates_identity_from_control(self):
+        document = yaml.safe_load((ROOT / "infra" / "compose.paper.yaml").read_text(encoding="utf-8"))
+        services = document["services"]
+        networks = document["networks"]
+        self.assertTrue(networks["world"]["internal"])
+        self.assertTrue(networks["control"]["internal"])
+        self.assertEqual(services["server"]["networks"]["world"]["ipv4_address"], "172.27.0.10")
+        for idx, prefix in ((1, "172.24.0"), (2, "172.25.0"), (3, "172.26.0"), (4, "172.29.0")):
+            identity = services[f"identity{idx}"]
+            self.assertNotIn("control", identity["networks"])
+            self.assertNotIn("ports", identity)
+            self.assertNotIn("VIEWER_PROXY_PORT", identity["environment"])
+            self.assertNotIn("VIEWER_TARGET", identity["environment"])
+            self.assertEqual(identity["networks"][f"worker{idx}"]["ipv4_address"], f"{prefix}.10")
+            launcher = services[f"launcher{idx}"]
+            self.assertEqual(launcher["environment"]["WORKER_VIEWER_PORT"], "0")
+            self.assertIn("minecraft-harness-worker:research", launcher["environment"]["WORKER_SANDBOX_IMAGE"])
+            self.assertNotIn(":viewer", launcher["environment"]["WORKER_SANDBOX_IMAGE"])
+            self.assertEqual(launcher["environment"]["WORKER_NETWORK"], f"${{HARNESS_PROJECT:-minecraft-paper}}_worker{idx}")
+            self.assertEqual(launcher["environment"]["WORKER_MC_HOST"], f"{prefix}.10")
+            self.assertEqual(launcher["environment"]["WORKER_IP"], f"{prefix}.11")
+            bot = services[f"bot{idx}"]
+            self.assertEqual(bot["networks"], ["control"])
+            self.assertNotIn("ports", bot)
+        relay = services["rpc-relay"]
+        self.assertEqual(set(relay["networks"]), {"rpc", "control"})
+
+    def test_render_compose_podman_and_hardened_defaults(self):
+        rendered = render_compose(ROOT / "infra" / "compose.paper.yaml", 4, "mc-podman-test", engine="podman", slot=1, uid=1004)
+        self.assertEqual(rendered["x-podman"], {"in_pod": False})
+        self.assertTrue(rendered["networks"]["control"]["internal"])
+        self.assertNotIn("rpc-relay", rendered["services"])
+        self.assertNotIn("launcher1", rendered["services"])
+        self.assertIn("x-mc-launchers", rendered)
+        for idx in range(1, 5):
+            identity = rendered["services"][f"identity{idx}"]
+            self.assertNotIn("control", identity["networks"])
+            self.assertNotIn("ports", identity)
+            self.assertTrue(identity["networks"][f"worker{idx}"]["ipv4_address"].endswith(".10"))
+            self.assertNotIn("driver_opts", rendered["networks"][f"worker{idx}"])
+            bot = rendered["services"][f"bot{idx}"]
+            self.assertEqual(bot["networks"], ["control"])
+            self.assertEqual(bot["ports"], [f"127.0.0.1:{34100 + 10 + idx}:3001"])
+            self.assertIn("unix:///run/mc-launcher/worker.sock", bot["environment"]["WORKER_ENDPOINTS_JSON"])
+
+
+class PodmanDeploymentProvenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_capture_deployment_accepts_podman_cni_and_identity_off_control(self):
+        from minecraft_harness.container_runtime import (
+            ContainerEngine,
+            normalize_podman_container_inspect,
+            normalize_podman_image_inspect,
+            normalize_podman_network_inspect,
+        )
+        raw_server_img = '1' * 64
+        raw_worker_img = '3' * 64
+        raw_control_img = '4' * 64
+        cids = {name: container_id(name) for name in ('p-server', 'p-worker', 'p-identity', 'p-bot1')}
+        podman_caps = [
+            'CAP_AUDIT_WRITE', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID',
+            'CAP_KILL', 'CAP_MKNOD', 'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SETFCAP',
+            'CAP_SETGID', 'CAP_SETPCAP', 'CAP_SETUID', 'CAP_SYS_CHROOT',
+        ]
+        def raw_ctr(name, img, *, service=None, nets=None, mounts=None):
+            return {
+                'Id': cids[name], 'Name': name, 'Image': img, 'EffectiveCaps': None,
+                'Config': {
+                    'Image': name + ':tag', 'User': '1004:1004',
+                    'Labels': {'com.docker.compose.project': 'p-proj', 'com.docker.compose.service': service} if service else {},
+                    'Env': [
+                        'DEEPSEEK_API_KEY=must-never-leak',
+                        'ALLOWED_USERNAME=alice',
+                        'GAME_CHAT=true',
+                        'MC_HOST=server',
+                        'MC_PORT=25565',
+                    ],
+                },
+                'HostConfig': {
+                    'ReadonlyRootfs': True, 'Privileged': False, 'CapDrop': podman_caps, 'CapAdd': [],
+                    'SecurityOpt': ['no-new-privileges'], 'Memory': 536870912, 'PidsLimit': 64, 'NanoCpus': 1000000000,
+                    'NetworkMode': 'bridge', 'PidMode': 'private', 'IpcMode': 'private',
+                },
+                'NetworkSettings': {'Networks': nets or {}, 'Ports': {}},
+                'Mounts': mounts if mounts is not None else [],
+            }
+        cni_net = {
+            'cniVersion': '0.4.0', 'name': 'p-proj_worker1',
+            'plugins': [{
+                'type': 'bridge', 'bridge': 'cni-podman1', 'isGateway': False, 'ipMasq': False,
+                'ipam': {'type': 'host-local', 'ranges': [[{'subnet': '10.104.22.0/24'}]]},
+            }],
+        }
+        async def inspect(kind, identity):
+            if kind == 'project':
+                return {'container_ids': [cids['p-server'], cids['p-identity'], cids['p-bot1']]}
+            if kind == 'image':
+                return normalize_podman_image_inspect({'Id': identity.removeprefix('sha256:'), 'RepoDigests': [], 'Os': 'linux', 'Architecture': 'amd64'})
+            if kind == 'network':
+                return normalize_podman_network_inspect(
+                    cni_net, peer_containers={cids['p-worker']: {}, cids['p-identity']: {}}
+                )
+            by_id = {v: k for k, v in cids.items()}
+            name = by_id.get(identity, identity)
+            if name == 'p-server':
+                return normalize_podman_container_inspect(raw_ctr('p-server', raw_server_img, service='server', nets={'p-proj_world': {'IPAddress': '10.104.20.10'}}))
+            if name == 'p-identity':
+                # Hardened topology: identity is ONLY on worker1 + world, NEVER on control, zero published ports!
+                return normalize_podman_container_inspect(raw_ctr('p-identity', raw_control_img, service='identity1', nets={'p-proj_worker1': {'IPAddress': '10.104.22.10'}, 'p-proj_world': {'IPAddress': '10.104.20.11'}}))
+            if name == 'p-bot1':
+                return normalize_podman_container_inspect(raw_ctr('p-bot1', raw_control_img, service='bot1', nets={'p-proj_control': {'IPAddress': '10.104.21.10'}}))
+            return normalize_podman_container_inspect(raw_ctr('p-worker', raw_worker_img, nets={'p-proj_worker1': {'IPAddress': '10.104.22.11'}}, mounts=[]))
+
+        config = {'runtime': {'mode': 'minecraft', 'container_runtime': 'podman'},
+                  'experiment': {'profile': 'paper_aligned'},
+                  'server': {'managed_container': 'p-server'}, 'collaboration': {'game_chat': True}}
+        session = {'agent_id': 'alice', 'username': 'alice', 'run_id': 'run1', 'session_id': 's1',
+                   'world_epoch': 1, 'runtime_epoch': 1, 'worker_transport': 'remote',
+                   'native_sandbox': {'native_filter': True, 'version': 1},
+                   'execution_boundary': {'image_id': raw_worker_img, 'network': 'p-proj_worker1', 'identity_bound': True, 'separate_container': True}}
+        with patch('minecraft_harness.deployment.resolve_container_engine', return_value=ContainerEngine('podman', '/usr/bin/podman')), \
+             patch('minecraft_harness.deployment._docker_projection', AsyncMock(side_effect=inspect)):
+            result = await capture_deployment(config, {'alice': session}, {}, run_id='run1')
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['container_runtime'], 'podman')
+        self.assertEqual(result['worker_networks']['p-proj_worker1']['gateway_mode_ipv4'], 'isolated_cni')
+        self.assertNotIn('p-proj_control', result['project_containers']['p-identity']['networks'])
+        self.assertNotIn('must-never-leak', json.dumps(result))
+
 
 class PaperScaleOverrideTests(unittest.TestCase):
     def test_paper_scale_override_allows_eight_agents_explicitly(self):

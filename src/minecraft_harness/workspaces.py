@@ -9,10 +9,27 @@ import re
 import shutil
 from pathlib import Path
 
+from .container_runtime import (
+    ContainerEngine,
+    ContainerRuntimeError,
+    caps_dropped_all,
+    is_fsize_ulimit,
+    is_not_found_error,
+    normalize_image_id,
+    resolve_container_engine,
+)
 from .subprocesses import bounded_reap
 
 
 WORKSPACE_MAX_FILE_BYTES = 16 * 1024 ** 2
+_PODMAN_RUNTIME_ENV_KEYS = frozenset({"container", "TERM", "HOSTNAME", "HOME", "PATH"})
+
+
+def _validate_mount_path(path: Path, label: str) -> str:
+    text = str(path)
+    if any(ch in text for ch in (",", '"', "'", "\n", "\r", "\x00")):
+        raise ValueError(f"Unsafe character in {label} bind-mount path: {text!r}")
+    return text
 
 
 class WorkspaceDockerError(RuntimeError):
@@ -22,12 +39,21 @@ class WorkspaceDockerError(RuntimeError):
 
 
 class WorkspaceProvisioner:
-    def __init__(self, config, run_dir, *, run_id):
+    def __init__(self, config, run_dir, *, run_id, engine: ContainerEngine | None = None):
         self.config, self.run_dir, self.run_id = config, Path(run_dir).resolve(), run_id
+        self._configured_engine = engine
         self.owned = []
         self.claims = {}
         if config.get('network', 'none') != 'none':
             raise ValueError('Coding workspaces require network=none; external references use the bounded web adapter')
+
+    def _engine(self) -> ContainerEngine:
+        if self._configured_engine is not None:
+            return self._configured_engine
+        try:
+            return resolve_container_engine(self.config)
+        except ContainerRuntimeError:
+            return ContainerEngine(kind='docker', binary='docker')
 
     def _documentation(self):
         directory = self.run_dir / 'reference-docs'
@@ -49,12 +75,18 @@ class WorkspaceProvisioner:
         return directory
 
     async def _docker(self, *args, timeout=120):
-        process = await asyncio.create_subprocess_exec('docker', *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        engine = self._engine()
+        binary = shutil.which(engine.kind) or engine.binary
+        process = await asyncio.create_subprocess_exec(
+            binary, *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=engine.env(), start_new_session=True,
+        )
         async def capture(stream, maximum, fail_on_overflow=False):
             data = bytearray()
             while chunk := await stream.read(8192):
                 if fail_on_overflow and len(data) + len(chunk) > maximum:
-                    raise RuntimeError('Coding workspace Docker response exceeded bounded inspection size')
+                    raise RuntimeError('Coding workspace container response exceeded bounded inspection size')
                 data.extend(chunk[:max(0, maximum - len(data))])
             return bytes(data)
         readers = [asyncio.create_task(capture(process.stdout, 1024 ** 2, True)),
@@ -68,9 +100,8 @@ class WorkspaceProvisioner:
             raise
         if process.returncode:
             message = stderr.decode(errors='replace')
-            missing = bool(args and args[0] == 'inspect' and any(
-                line.casefold().startswith(('error: no such object:', 'error: no such container:')) for line in message.splitlines()))
-            raise WorkspaceDockerError('Coding workspace Docker operation failed: ' + message[-1000:], not_found=missing)
+            missing = bool(args and args[0] == 'inspect' and is_not_found_error(message))
+            raise WorkspaceDockerError('Coding workspace container operation failed: ' + message[-1000:], not_found=missing)
         return stdout.decode()
 
     async def provision(self, agent_ids):
@@ -89,10 +120,14 @@ class WorkspaceProvisioner:
         documentation = self._documentation()
         broker = self.run_dir / 'broker'
         broker.mkdir(exist_ok=True, mode=0o700)
+        docs_mount = _validate_mount_path(documentation, 'reference docs')
+        broker_mount = _validate_mount_path(broker, 'broker')
+        engine = self._engine()
         containers = {}
         for agent in agent_ids:
             workspace = self.run_dir / 'workspaces' / agent
             workspace.mkdir(parents=True, exist_ok=True)
+            workspace_mount = _validate_mount_path(workspace, 'workspace')
             name = 'mc-workspace-' + hashlib.sha256((self.run_id + ':' + agent).encode()).hexdigest()[:20]
             # Refuse unexpected existing ownership instead of adopting an arbitrary container.
             try:
@@ -114,19 +149,27 @@ class WorkspaceProvisioner:
                         raise RuntimeError('Could not confirm old coding workspace processes stopped')
                 await self._docker('start', name)
             else:
-                # Register before a detached Docker start. Lost client ACK or
+                # Register before a detached container start. Lost client ACK or
                 # cancellation must still leave an owned cleanup target.
                 self.owned.append(name)
                 self.claims[name] = workspace
                 await self._docker('run', '-d', '--name', name, '--label', 'minecraft-harness.run=' + self.run_id,
-                    '--user', f'{os.getuid()}:{os.getgid()}', '--init', '--read-only', '--cap-drop=ALL',
+                    *engine.user_args(os.getuid(), os.getgid()), '--init', *engine.readonly_args(), '--cap-drop=ALL',
                     '--security-opt=no-new-privileges', '--network', self.config.get('network', 'none'),
                     '--memory=512m', '--pids-limit=64', '--cpus=1', '--ulimit',
                     f'fsize={WORKSPACE_MAX_FILE_BYTES}:{WORKSPACE_MAX_FILE_BYTES}', '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
-                    '--mount', f'type=bind,source={workspace},target=/workspace',
-                    '--mount', f'type=bind,source={documentation},target=/reference,readonly',
-                    *(['--mount', f'type=bind,source={broker},target=/run/mc-broker,readonly'] if agent != 'observer' else []), image)
-            await self._docker('exec', '--workdir', '/workspace', name, 'git', 'init', '-q')
+                    '--mount', f'type=bind,source={workspace_mount},target=/workspace',
+                    '--mount', f'type=bind,source={docs_mount},target=/reference,readonly',
+                    *(['--mount', f'type=bind,source={broker_mount},target=/run/mc-broker,readonly'] if agent != 'observer' else []), image)
+            try:
+                await self._docker(
+                    'exec', '--env', 'HOME=/tmp', '--env', 'GIT_CONFIG_GLOBAL=/dev/null',
+                    '--env', 'GIT_CONFIG_NOSYSTEM=1', '--workdir', '/workspace',
+                    name, 'git', 'init', '-q',
+                )
+            except WorkspaceDockerError:
+                if not (workspace / '.git' / 'HEAD').is_file():
+                    raise
             containers[agent] = name
         return containers
 
@@ -142,16 +185,34 @@ class WorkspaceProvisioner:
                       and not (mount.get('Type') == 'tmpfs' and mount.get('Destination') == '/tmp')]
         image_config = image_info.get('Config', {})
         security = host.get('SecurityOpt', []) or []
-        file_limits = [item for item in host.get('Ulimits', []) or [] if item.get('Name') == 'fsize']
+        file_limits = [item for item in host.get('Ulimits', []) or [] if is_fsize_ulimit(item)]
+        engine_kind = self._engine().kind
+        actual_env = list(config.get('Env', []) or [])
+        image_env = list(image_config.get('Env', []) or [])
+        if engine_kind == 'podman':
+            image_env_set = set(image_env)
+            extra_env = [item for item in actual_env if item not in image_env_set]
+            env_ok = all(
+                isinstance(item, str) and '=' in item and item.split('=', 1)[0] in _PODMAN_RUNTIME_ENV_KEYS
+                for item in extra_env
+            )
+        else:
+            env_ok = sorted(actual_env) == sorted(image_env)
+        expected_user = f'{os.getuid()}:{os.getgid()}'
+        user_ok = config.get('User') == expected_user or (
+            engine_kind == 'podman' and str(host.get('UsernsMode') or '').startswith('keep-id')
+            and config.get('User') in {'', None, str(os.getuid()), expected_user}
+        )
         if (labels.get('minecraft-harness.run') != self.run_id or actual != expected or unexpected
-                or info.get('Image') != image_info['Id']
-                or config.get('User') != f'{os.getuid()}:{os.getgid()}'
+                or normalize_image_id(info.get('Image')) != normalize_image_id(image_info['Id'])
+                or not user_ok
                 or config.get('Cmd') != image_config.get('Cmd')
                 or config.get('Entrypoint') != image_config.get('Entrypoint')
-                or sorted(config.get('Env', [])) != sorted(image_config.get('Env', []))
+                or not env_ok
                 or host.get('NetworkMode') != 'none' or host.get('Privileged')
                 or not host.get('ReadonlyRootfs') or not host.get('Init')
-                or set(host.get('CapDrop') or []) != {'ALL'} or host.get('CapAdd')
+                or not caps_dropped_all(host.get('CapDrop'), cap_add=host.get('CapAdd'),
+                                        effective_caps=info.get('EffectiveCaps'), engine_kind=engine_kind)
                 or not any(value in {'no-new-privileges', 'no-new-privileges:true'} for value in security)
                 or host.get('PidMode', '') not in {'', 'private'}
                 or host.get('IpcMode', '') not in {'', 'private'}

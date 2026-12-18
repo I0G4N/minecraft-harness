@@ -4,6 +4,7 @@ import asyncio
 import errno
 import os
 import re
+import shutil
 import stat
 import threading
 import uuid
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from ..container_runtime import ContainerEngine, ContainerRuntimeError, resolve_container_engine
 from ..subprocesses import bounded_reap
 
 
@@ -164,11 +166,13 @@ class WorkspaceTools:
     def __init__(self, root: Path, shell_enabled: bool = False, shell_container: str | None = None,
                  max_workspace_bytes: int = 64_000_000, max_workspace_files: int = 4096,
                  shell_env: dict[str, str] | None = None, max_shell_output_bytes: int = 65536,
-                 max_shell_timeout_s: int = 120, default_shell_timeout_s: int = 120):
+                 max_shell_timeout_s: int = 120, default_shell_timeout_s: int = 120,
+                 engine: ContainerEngine | None = None):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.shell_enabled = bool(shell_enabled and shell_container)
         self.shell_container = shell_container
+        self._configured_engine = engine
         self._shell_container_stopped = False
         if shell_container is not None and (not isinstance(shell_container, str) or
                 not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", shell_container)):
@@ -185,6 +189,14 @@ class WorkspaceTools:
         self._write_lock = threading.RLock()
         if shell_enabled and not shell_container:
             raise ValueError("shell_enabled requires a separately isolated shell_container")
+
+    def _engine(self) -> ContainerEngine:
+        if self._configured_engine is not None:
+            return self._configured_engine
+        try:
+            return resolve_container_engine()
+        except ContainerRuntimeError:
+            return ContainerEngine(kind="docker", binary="docker")
 
     def _path(self, value: str) -> Path:
         candidate = Path(value)
@@ -342,20 +354,27 @@ class WorkspaceTools:
             await self._workspace_container_command("start")
             self._shell_container_stopped = False
         # Never pass the harness environment/model keys into the container.
-        environment = {key: os.environ[key] for key in ("PATH", "DOCKER_HOST") if key in os.environ}
+        engine = self._engine()
+        binary = shutil.which(engine.kind) or engine.binary
+        environment = engine.env()
         job = "/tmp/harness-shell-" + uuid.uuid4().hex
+        nonce = uuid.uuid4().hex
         # The PID is the session/process-group leader inside the container.
-        # Cancellation leaves a tombstone so a delayed docker exec cannot start
-        # the command after cleanup has already run.
-        wrapper = ('job="$1"; shift; [ ! -e "$job.cancel" ] || exit 125; '
-                   'printf "%s\\n" "$$" > "$job.tmp"; mv "$job.tmp" "$job.pid"; '
+        # Cancellation leaves a tombstone so a delayed exec cannot start
+        # the command after cleanup has already run. A per-job nonce and PID > 1
+        # guard prevent /tmp/$job.pid tampering (e.g., `echo 1 > $job.pid` or
+        # deleting the pidfile to hide detached `setsid` daemons); tamper or
+        # missing pidfiles fence the whole container PID namespace.
+        wrapper = ('job="$1"; nonce="$2"; dur="$3"; cmd="$4"; '
                    '[ ! -e "$job.cancel" ] || exit 125; '
-                   'exec timeout --signal=KILL "$1" sh -lc "$2"')
+                   'printf "%s %s\\n" "$$" "$nonce" > "$job.tmp"; mv "$job.tmp" "$job.pid"; '
+                   '[ ! -e "$job.cancel" ] || exit 125; '
+                   'exec timeout --signal=KILL "$dur" sh -lc "$cmd"')
         process = await asyncio.create_subprocess_exec(
-            "docker", "exec", *[part for key, value in sorted(self.shell_env.items())
-                                  for part in ("--env", f"{key}={value}")],
+            binary, "exec", *[part for key, value in sorted(self.shell_env.items())
+                              for part in ("--env", f"{key}={value}")],
             "--workdir", "/workspace", self.shell_container,
-            "setsid", "--wait", "sh", "-c", wrapper, "sh", job, f"{timeout_s}s", command,
+            "setsid", "--wait", "sh", "-c", wrapper, "sh", job, nonce, f"{timeout_s}s", command,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=environment)
 
         capture_state = {"output": bytearray(), "total": 0}
@@ -369,19 +388,51 @@ class WorkspaceTools:
             await process.wait()
             return bytes(output), total > self.max_shell_output_bytes
 
+        needs_fence = False
+
         async def cleanup():
-            script = ('job="$1"; : > "$job.cancel"; '
-                      'known=0; if [ -f "$job.pid" ]; then read -r pid < "$job.pid"; '
-                      'case "$pid" in ""|*[!0-9]*) exit 1;; esac; '
-                      'kill -KILL -"$pid" 2>/dev/null || true; known=1; fi; '
-                      'rm -f "$job.pid" "$job.tmp"; '
-                      'if [ "$known" = 1 ] || [ "$2" = completed ]; then rm -f "$job.cancel"; fi')
+            nonlocal needs_fence
+            script = (
+                'job="$1"; comp="$2"; expected="$3"; '
+                ': > "$job.cancel"; '
+                'known=0; tampered=0; '
+                'if [ -f "$job.pid" ] && [ ! -L "$job.pid" ]; then '
+                '  read -r pid got_nonce < "$job.pid" || tampered=1; '
+                '  case "$pid" in ""|*[!0-9]*) tampered=1 ;; esac; '
+                '  if [ "$tampered" = 0 ]; then '
+                '    if [ "$pid" -le 1 ] || [ "$got_nonce" != "$expected" ]; then tampered=1; '
+                '    else kill -KILL -"$pid" 2>/dev/null || true; known=1; fi; '
+                '  fi; '
+                'elif [ -e "$job.pid" ] || [ -L "$job.pid" ]; then '
+                '  tampered=1; '
+                'fi; '
+                'rm -f "$job.pid" "$job.tmp"; '
+                # Inside a real container PID namespace (never on host shims where PID 1 is systemd),
+                # also reap any detached setsid descendants (pid > 2, not this cleanup process).
+                'init_comm="$(cat /proc/1/comm 2>/dev/null || true)"; '
+                'case "$init_comm" in docker-init|catatonit|tini|sleep) '
+                '  for p in /proc/[0-9]*; do '
+                '    n="${p#/proc/}"; '
+                '    [ "$n" -gt 2 ] 2>/dev/null || continue; '
+                '    [ "$n" = "$$" ] && continue; '
+                '    [ "$n" = "$PPID" ] && continue; '
+                '    comm="$(cat "$p/comm" 2>/dev/null || true)"; '
+                '    [ "$comm" = "sleep" ] && [ "$(tr "\\0" " " < "$p/cmdline" 2>/dev/null || true)" = "sleep infinity " ] && continue; '
+                '    kill -KILL "$n" 2>/dev/null || true; '
+                '  done ;; '
+                'esac; '
+                'if [ "$known" = 1 ] || [ "$comp" = completed ] || [ "$tampered" = 1 ]; then rm -f "$job.cancel"; fi; '
+                'if [ "$tampered" = 1 ]; then exit 42; fi; '
+                'if [ "$known" = 0 ] && [ "$comp" = completed ]; then exit 42; fi'
+            )
             cleaner = await asyncio.create_subprocess_exec(
-                "docker", "exec", self.shell_container, "sh", "-c", script, "sh", job, completion,
+                binary, "exec", self.shell_container, "sh", "-c", script, "sh", job, completion, nonce,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=environment)
             try:
                 await asyncio.wait_for(cleaner.wait(), 5)
-                if cleaner.returncode != 0:
+                if cleaner.returncode == 42:
+                    needs_fence = True
+                elif cleaner.returncode != 0:
                     raise RuntimeError("Could not confirm container shell cleanup")
             except BaseException:
                 if cleaner.returncode is None:
@@ -429,8 +480,10 @@ class WorkspaceTools:
                     if not pending.done():
                         pending.cancel()
                 await asyncio.gather(watcher, captured, return_exceptions=True)
-                if quota_error is not None:
+                if quota_error is not None or needs_fence:
                     await self._fence_workspace_container()
+        if needs_fence and quota_error is None:
+            raise RuntimeError("Shell process tracking was tampered with or missing; workspace container was fenced")
         if quota_error is None:
             try:
                 await self._shell_quota_check()
@@ -459,10 +512,12 @@ class WorkspaceTools:
             raise
 
     async def _workspace_container_command(self, command: str) -> str:
-        environment = {key: os.environ[key] for key in ("PATH", "DOCKER_HOST") if key in os.environ}
-        arguments = ["docker", command, self.shell_container]
+        engine = self._engine()
+        binary = shutil.which(engine.kind) or engine.binary
+        environment = engine.env()
+        arguments = [binary, command, self.shell_container]
         if command == "inspect":
-            arguments = ["docker", "inspect", "--format", "{{.State.Running}}", self.shell_container]
+            arguments = [binary, "inspect", "--format", "{{.State.Running}}", self.shell_container]
         process = await asyncio.create_subprocess_exec(*arguments, stdout=asyncio.subprocess.PIPE,
                                                        stderr=asyncio.subprocess.DEVNULL, env=environment,
                                                        start_new_session=True)

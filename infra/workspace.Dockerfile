@@ -5,4 +5,5 @@ COPY src/minecraft_harness/program_cli.py /opt/mc.py
 COPY --chmod=0755 infra/mc /usr/local/bin/mc
 WORKDIR /workspace
 ENV GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/workspace
+USER node
 CMD ["sleep", "infinity"]

@@ -11,11 +11,6 @@ services:
     cpus: 2
     init: true
     restart: 'no'
-    logging: &id003
-      driver: local
-      options:
-        max-size: 10m
-        max-file: '3'
     container_name: ${MC_SERVER_CONTAINER:-minecraft-paper-server}
     image: minecraft-harness-server:1.20.4-research
     user: ${MC_UID:-1000}:${MC_GID:-1000}
@@ -27,11 +22,23 @@ services:
     volumes:
     - ${SERVER_DATA_DIR:-./server-data}:/data
     networks:
-    - world
+      world:
+        ipv4_address: 172.27.0.10
     tmpfs:
     - /tmp:rw,nosuid,nodev,size=128m
     stdin_open: true
     stop_grace_period: 60s
+    healthcheck:
+      test:
+      - CMD
+      - timeout
+      - '3'
+      - harness-control
+      - ready
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 90s
   identity1:
     read_only: true
     cap_drop: *id001
@@ -41,7 +48,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     command:
     - node
@@ -51,17 +57,12 @@ services:
       MC_HOST: server
       MC_PORT: '25565'
       GAME_CHAT: ${GAME_CHAT:-true}
-      VIEWER_PROXY_PORT: '3105'
-      VIEWER_TARGET: 172.24.0.2
     networks:
-      control: {}
       worker1:
-        ipv4_address: 172.24.0.1
+        ipv4_address: 172.24.0.10
       world: {}
     depends_on:
     - server
-    ports:
-    - 127.0.0.1:3105:3105
   launcher1:
     read_only: true
     cap_drop: *id001
@@ -71,7 +72,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-launcher:research
     user: 0:0
     volumes:
@@ -82,16 +82,16 @@ services:
       WORKER_AGENT_ID: player1
       WORKER_HOST_TOKEN: ${WORKER1_TOKEN:?Set unique WORKER1_TOKEN}
       WORKER_HOST_ID: ${HARNESS_PROJECT:-minecraft-paper}-player1
-      WORKER_SANDBOX_IMAGE: minecraft-harness-worker:viewer
+      WORKER_SANDBOX_IMAGE: ${WORKER_SANDBOX_IMAGE:-minecraft-harness-worker:research}
       WORKER_SANDBOX_RUNTIME: ${WORKER_SANDBOX_RUNTIME:-runsc}
-      WORKER_NETWORK: minecraft-paper_worker1
-      WORKER_MC_HOST: 172.24.0.1
+      WORKER_NETWORK: ${HARNESS_PROJECT:-minecraft-paper}_worker1
+      WORKER_MC_HOST: 172.24.0.10
       WORKER_BIND: 0.0.0.0
       WORKER_PORT: '3901'
       WORKER_IDENTITY_PROXY: 'true'
-      WORKER_VIEWER_PORT: '3105'
+      WORKER_VIEWER_PORT: '0'
       WORKER_MAX_MEMORY: 4g
-      WORKER_IP: 172.24.0.2
+      WORKER_IP: 172.24.0.11
     networks:
     - control
     depends_on:
@@ -105,7 +105,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     environment:
       BIND: 0.0.0.0
@@ -120,7 +119,7 @@ services:
       WORKER_ENDPOINTS_JSON: '{"player1":{"endpoint":"tcp://launcher1:3901","token":"${WORKER1_TOKEN}"}}'
       SUPERVISOR_LEASE_MS: '30000'
       MAX_BACKGROUND_JOBS: '8'
-      MAX_BACKGROUND_TTL_MS: '129600000'
+      MAX_BACKGROUND_TTL_MS: '194400000'
       MAX_TIMEOUT_MS: '194400000'
       LEFTOVER_POLICY: allow
       CHAT_DELIVERY: program_output
@@ -130,12 +129,20 @@ services:
       MAX_RESPONSE_BYTES: '268435456'
       MAX_WORKER_RSS_BYTES: '2147483648'
       PAPER_SINGLE_PROGRAM: 'true'
-    ports:
-    - 127.0.0.1:3101:3001
     networks:
     - control
     depends_on:
     - launcher1
+    healthcheck: &id004
+      test:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 60s
   identity2:
     read_only: true
     cap_drop: *id001
@@ -145,7 +152,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     command:
     - node
@@ -155,17 +161,12 @@ services:
       MC_HOST: server
       MC_PORT: '25565'
       GAME_CHAT: ${GAME_CHAT:-true}
-      VIEWER_PROXY_PORT: '3106'
-      VIEWER_TARGET: 172.25.0.2
     networks:
-      control: {}
       worker2:
-        ipv4_address: 172.25.0.1
+        ipv4_address: 172.25.0.10
       world: {}
     depends_on:
     - server
-    ports:
-    - 127.0.0.1:3106:3106
   launcher2:
     read_only: true
     cap_drop: *id001
@@ -175,7 +176,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-launcher:research
     user: 0:0
     volumes:
@@ -186,16 +186,16 @@ services:
       WORKER_AGENT_ID: player2
       WORKER_HOST_TOKEN: ${WORKER2_TOKEN:?Set unique WORKER2_TOKEN}
       WORKER_HOST_ID: ${HARNESS_PROJECT:-minecraft-paper}-player2
-      WORKER_SANDBOX_IMAGE: minecraft-harness-worker:viewer
+      WORKER_SANDBOX_IMAGE: ${WORKER_SANDBOX_IMAGE:-minecraft-harness-worker:research}
       WORKER_SANDBOX_RUNTIME: ${WORKER_SANDBOX_RUNTIME:-runsc}
-      WORKER_NETWORK: minecraft-paper_worker2
-      WORKER_MC_HOST: 172.25.0.1
+      WORKER_NETWORK: ${HARNESS_PROJECT:-minecraft-paper}_worker2
+      WORKER_MC_HOST: 172.25.0.10
       WORKER_BIND: 0.0.0.0
       WORKER_PORT: '3901'
       WORKER_IDENTITY_PROXY: 'true'
-      WORKER_VIEWER_PORT: '3106'
+      WORKER_VIEWER_PORT: '0'
       WORKER_MAX_MEMORY: 4g
-      WORKER_IP: 172.25.0.2
+      WORKER_IP: 172.25.0.11
     networks:
     - control
     depends_on:
@@ -209,7 +209,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     environment:
       BIND: 0.0.0.0
@@ -224,7 +223,7 @@ services:
       WORKER_ENDPOINTS_JSON: '{"player2":{"endpoint":"tcp://launcher2:3901","token":"${WORKER2_TOKEN}"}}'
       SUPERVISOR_LEASE_MS: '30000'
       MAX_BACKGROUND_JOBS: '8'
-      MAX_BACKGROUND_TTL_MS: '129600000'
+      MAX_BACKGROUND_TTL_MS: '194400000'
       MAX_TIMEOUT_MS: '194400000'
       LEFTOVER_POLICY: allow
       CHAT_DELIVERY: program_output
@@ -234,12 +233,11 @@ services:
       MAX_RESPONSE_BYTES: '268435456'
       MAX_WORKER_RSS_BYTES: '2147483648'
       PAPER_SINGLE_PROGRAM: 'true'
-    ports:
-    - 127.0.0.1:3102:3001
     networks:
     - control
     depends_on:
     - launcher2
+    healthcheck: *id004
   identity3:
     read_only: true
     cap_drop: *id001
@@ -249,7 +247,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     command:
     - node
@@ -259,17 +256,12 @@ services:
       MC_HOST: server
       MC_PORT: '25565'
       GAME_CHAT: ${GAME_CHAT:-true}
-      VIEWER_PROXY_PORT: '3107'
-      VIEWER_TARGET: 172.26.0.2
     networks:
-      control: {}
       worker3:
-        ipv4_address: 172.26.0.1
+        ipv4_address: 172.26.0.10
       world: {}
     depends_on:
     - server
-    ports:
-    - 127.0.0.1:3107:3107
   launcher3:
     read_only: true
     cap_drop: *id001
@@ -279,7 +271,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-launcher:research
     user: 0:0
     volumes:
@@ -290,16 +281,16 @@ services:
       WORKER_AGENT_ID: player3
       WORKER_HOST_TOKEN: ${WORKER3_TOKEN:?Set unique WORKER3_TOKEN}
       WORKER_HOST_ID: ${HARNESS_PROJECT:-minecraft-paper}-player3
-      WORKER_SANDBOX_IMAGE: minecraft-harness-worker:viewer
+      WORKER_SANDBOX_IMAGE: ${WORKER_SANDBOX_IMAGE:-minecraft-harness-worker:research}
       WORKER_SANDBOX_RUNTIME: ${WORKER_SANDBOX_RUNTIME:-runsc}
-      WORKER_NETWORK: minecraft-paper_worker3
-      WORKER_MC_HOST: 172.26.0.1
+      WORKER_NETWORK: ${HARNESS_PROJECT:-minecraft-paper}_worker3
+      WORKER_MC_HOST: 172.26.0.10
       WORKER_BIND: 0.0.0.0
       WORKER_PORT: '3901'
       WORKER_IDENTITY_PROXY: 'true'
-      WORKER_VIEWER_PORT: '3107'
+      WORKER_VIEWER_PORT: '0'
       WORKER_MAX_MEMORY: 4g
-      WORKER_IP: 172.26.0.2
+      WORKER_IP: 172.26.0.11
     networks:
     - control
     depends_on:
@@ -313,7 +304,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     environment:
       BIND: 0.0.0.0
@@ -328,7 +318,7 @@ services:
       WORKER_ENDPOINTS_JSON: '{"player3":{"endpoint":"tcp://launcher3:3901","token":"${WORKER3_TOKEN}"}}'
       SUPERVISOR_LEASE_MS: '30000'
       MAX_BACKGROUND_JOBS: '8'
-      MAX_BACKGROUND_TTL_MS: '129600000'
+      MAX_BACKGROUND_TTL_MS: '194400000'
       MAX_TIMEOUT_MS: '194400000'
       LEFTOVER_POLICY: allow
       CHAT_DELIVERY: program_output
@@ -338,12 +328,11 @@ services:
       MAX_RESPONSE_BYTES: '268435456'
       MAX_WORKER_RSS_BYTES: '2147483648'
       PAPER_SINGLE_PROGRAM: 'true'
-    ports:
-    - 127.0.0.1:3103:3001
     networks:
     - control
     depends_on:
     - launcher3
+    healthcheck: *id004
   identity4:
     read_only: true
     cap_drop: *id001
@@ -353,7 +342,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     command:
     - node
@@ -363,17 +351,12 @@ services:
       MC_HOST: server
       MC_PORT: '25565'
       GAME_CHAT: ${GAME_CHAT:-true}
-      VIEWER_PROXY_PORT: '3108'
-      VIEWER_TARGET: 172.29.0.2
     networks:
-      control: {}
       worker4:
-        ipv4_address: 172.29.0.1
+        ipv4_address: 172.29.0.10
       world: {}
     depends_on:
     - server
-    ports:
-    - 127.0.0.1:3108:3108
   launcher4:
     read_only: true
     cap_drop: *id001
@@ -383,7 +366,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-launcher:research
     user: 0:0
     volumes:
@@ -394,16 +376,16 @@ services:
       WORKER_AGENT_ID: player4
       WORKER_HOST_TOKEN: ${WORKER4_TOKEN:?Set unique WORKER4_TOKEN}
       WORKER_HOST_ID: ${HARNESS_PROJECT:-minecraft-paper}-player4
-      WORKER_SANDBOX_IMAGE: minecraft-harness-worker:viewer
+      WORKER_SANDBOX_IMAGE: ${WORKER_SANDBOX_IMAGE:-minecraft-harness-worker:research}
       WORKER_SANDBOX_RUNTIME: ${WORKER_SANDBOX_RUNTIME:-runsc}
-      WORKER_NETWORK: minecraft-paper_worker4
-      WORKER_MC_HOST: 172.29.0.1
+      WORKER_NETWORK: ${HARNESS_PROJECT:-minecraft-paper}_worker4
+      WORKER_MC_HOST: 172.29.0.10
       WORKER_BIND: 0.0.0.0
       WORKER_PORT: '3901'
       WORKER_IDENTITY_PROXY: 'true'
-      WORKER_VIEWER_PORT: '3108'
+      WORKER_VIEWER_PORT: '0'
       WORKER_MAX_MEMORY: 4g
-      WORKER_IP: 172.29.0.2
+      WORKER_IP: 172.29.0.11
     networks:
     - control
     depends_on:
@@ -417,7 +399,6 @@ services:
     cpus: 1
     init: true
     restart: unless-stopped
-    logging: *id003
     image: minecraft-harness-control:research
     environment:
       BIND: 0.0.0.0
@@ -432,7 +413,7 @@ services:
       WORKER_ENDPOINTS_JSON: '{"player4":{"endpoint":"tcp://launcher4:3901","token":"${WORKER4_TOKEN}"}}'
       SUPERVISOR_LEASE_MS: '30000'
       MAX_BACKGROUND_JOBS: '8'
-      MAX_BACKGROUND_TTL_MS: '129600000'
+      MAX_BACKGROUND_TTL_MS: '194400000'
       MAX_TIMEOUT_MS: '194400000'
       LEFTOVER_POLICY: allow
       CHAT_DELIVERY: program_output
@@ -442,12 +423,51 @@ services:
       MAX_RESPONSE_BYTES: '268435456'
       MAX_WORKER_RSS_BYTES: '2147483648'
       PAPER_SINGLE_PROGRAM: 'true'
-    ports:
-    - 127.0.0.1:3104:3001
     networks:
     - control
     depends_on:
     - launcher4
+    healthcheck: *id004
+  rpc-relay:
+    read_only: true
+    cap_drop: *id001
+    security_opt: *id002
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    init: true
+    restart: unless-stopped
+    image: ${RPC_RELAY_IMAGE:-minecraft-harness-rpc-relay:local}
+    tmpfs:
+    - /tmp:rw,nosuid,nodev,size=32m
+    environment:
+      RELAY_ENABLED_AGENTS: bot1,bot2,bot3,bot4
+      RELAY_MAX_CONNECTIONS: '128'
+      RELAY_IDLE_TIMEOUT_MS: '90000'
+      RELAY_CONNECT_TIMEOUT_MS: '5000'
+    ports:
+    - ${BIND_HOST:-127.0.0.1}:${BOT1_PORT:-3101}:3001
+    - ${BIND_HOST:-127.0.0.1}:${BOT2_PORT:-3102}:3002
+    - ${BIND_HOST:-127.0.0.1}:${BOT3_PORT:-3103}:3003
+    - ${BIND_HOST:-127.0.0.1}:${BOT4_PORT:-3104}:3004
+    networks:
+    - rpc
+    - control
+    depends_on:
+    - bot1
+    - bot2
+    - bot3
+    - bot4
+    healthcheck:
+      test:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 60s
 networks:
   world:
     internal: true
@@ -455,9 +475,11 @@ networks:
       config:
       - subnet: 172.27.0.0/16
   control:
+    internal: true
     ipam:
       config:
       - subnet: 172.28.0.0/16
+  rpc: {}
   worker1:
     internal: true
     driver_opts:

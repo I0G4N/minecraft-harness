@@ -1,11 +1,6 @@
-#!/bin/bash
-# Detached-container supervisor entrypoint.
-#
-# The host wrapper starts the Minecraft/bot stack and then starts this script
-# inside a *Docker* container with the Docker socket and same-absolute-path
-# mounts.  Docker owns the long-lived process, so a DSH/SSH client disconnect
-# cannot SIGTERM the Supervisor along with the agent process group.
-set -uo pipefail
+#!/usr/bin/env bash
+# Detached Supervisor entrypoint (Docker container supervisor or Podman setsid host supervisor).
+set -euo pipefail
 
 CONFIG=${1:?config path}
 RUN_DIR=${2:?run directory}
@@ -17,37 +12,73 @@ DEST=${7:?deployment dir}
 H=${8:?harness dir}
 PYTHON=${9:-python3}
 
+ENGINE="${CONTAINER_ENGINE:-}"
+if [ -z "$ENGINE" ]; then
+  if command -v podman >/dev/null 2>&1 && { [ ! -r /var/run/docker.sock ] || [ ! -w /var/run/docker.sock ]; }; then
+    ENGINE=podman
+  else
+    ENGINE=docker
+  fi
+fi
+export CONTAINER_ENGINE="$ENGINE"
+CTR_BIN="$(command -v "$ENGINE" || printf '%s' "$ENGINE")"
+
 mkdir -p "$(dirname "$LOG")"
 exec >> "$LOG" 2>&1
 
+CLEANED_UP=0
 cleanup() {
-  rc=$?
-  echo "SUPERVISOR_CONTAINER_EXIT $(date -u +%FT%TZ) rc=$rc"
-  if docker inspect -f '{{.State.Running}}' "${PROJECT}-server" 2>/dev/null | grep -q true; then
-    docker exec "${PROJECT}-server" harness-control save >/dev/null 2>&1 || true
-    docker stop --time 45 "${PROJECT}-server" >/dev/null 2>&1 || true
+  local rc="${1:-$?}"
+  if [ "$CLEANED_UP" = 1 ]; then
+    return 0
   fi
-  # Per-execution worker sandboxes are created by the privileged launchers,
-  # not by Compose.  Remove only this project's explicitly named leftovers
-  # before network teardown; otherwise a timed-out session close can strand a
-  # mc-worker container and keep the project networks alive.
-  worker_ids="$(docker ps -aq --filter "name=mc-worker-${PROJECT}-" 2>/dev/null || true)"
+  CLEANED_UP=1
+  trap - EXIT INT TERM
+  echo "SUPERVISOR_CONTAINER_EXIT $(date -u +%FT%TZ) engine=$ENGINE rc=$rc"
+  if "$CTR_BIN" inspect -f '{{.State.Running}}' "${PROJECT}-server" 2>/dev/null | grep -q true; then
+    "$CTR_BIN" exec "${PROJECT}-server" harness-control save >/dev/null 2>&1 || true
+    "$CTR_BIN" stop --time 45 "${PROJECT}-server" >/dev/null 2>&1 || true
+  fi
+  local worker_ids
+  worker_ids="$("$CTR_BIN" ps -aq --filter "name=mc-worker-${PROJECT}-" 2>/dev/null || true)"
   if [ -n "$worker_ids" ]; then
     echo "SUPERVISOR_CONTAINER worker-cleanup $(printf '%s' "$worker_ids" | tr '\n' ' ')"
     # shellcheck disable=SC2086
-    docker rm -f $worker_ids >/dev/null 2>&1 || true
+    "$CTR_BIN" rm -f $worker_ids >/dev/null 2>&1 || true
   fi
-  if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
-    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" down --remove-orphans >/dev/null 2>&1 || true
+  if [ "$ENGINE" = podman ]; then
+    local stack_args=(stack down --engine podman --project "$PROJECT" --compose "$COMPOSE_FILE")
+    if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+      stack_args+=(--env-file "$ENV_FILE")
+    fi
+    "$PYTHON" -m minecraft_harness.cli "${stack_args[@]}" >/dev/null 2>&1 || true
   else
-    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || true
+    if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+      "$CTR_BIN" compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" down --remove-orphans >/dev/null 2>&1 || true
+    else
+      "$CTR_BIN" compose -p "$PROJECT" -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || true
+    fi
   fi
   exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup $?' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 cd "$DEST"
-echo "START $(date -u +%FT%TZ) run_dir=$RUN_DIR"
-export PYTHONPATH="${H}/src:${H}/.venv/lib/python3.11/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+echo "START $(date -u +%FT%TZ) engine=$ENGINE run_dir=$RUN_DIR"
+
+SITE_PACKAGES=""
+VENV_ROOT="$(dirname -- "$(dirname -- "$PYTHON")")"
+for candidate in "$VENV_ROOT"/lib/python3.*/site-packages "$H"/.venv/lib/python3.*/site-packages; do
+  if [ -d "$candidate" ]; then
+    SITE_PACKAGES="$candidate"
+    break
+  fi
+done
+export PYTHONPATH="${H}/src${SITE_PACKAGES:+:$SITE_PACKAGES}${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
-"$PYTHON" -m minecraft_harness.cli run --config "$CONFIG" --run-dir "$RUN_DIR"
+
+RC=0
+"$PYTHON" -m minecraft_harness.cli run --config "$CONFIG" --run-dir "$RUN_DIR" || RC=$?
+cleanup "$RC"

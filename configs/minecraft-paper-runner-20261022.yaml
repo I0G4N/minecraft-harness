@@ -55,10 +55,10 @@ runtime:
   # broker only through an authenticated local Unix-socket RPC. The control
   # plane (Supervisor) keeps the Docker socket; runners never receive it.
   runner_mode: container
-  # Players use the pinned Pi coding-agent runtime (RPC mode): Pi owns the
-  # agent loop/context/compaction/session; Python keeps the Supervisor, ledger,
-  # budget, Observer and Minecraft gateway. The Observer stays on the Python
-  # runner until the Pi read-only observer port is implemented.
+  # Both players and the independent read-only Observer run on the pinned Pi
+  # coding-agent runtime (RPC mode): Pi owns the agent loop/context/compaction/
+  # session, while Python keeps the Supervisor, ledger, budget, and Minecraft
+  # gateway (Observer uses pi_observer_runner with read-only tools only).
   runner_runtime: pi
   pi_context_window: 64000
   runner_restart_limit: 5
@@ -77,7 +77,7 @@ runtime:
   program_timeout_max_s: 194400
   response_max_bytes: 268435456
   max_background_jobs: 8
-  max_background_ttl_ms: 129600000
+  max_background_ttl_ms: 194400000
   urls:
     player1: http://127.0.0.1:3101
     player2: http://127.0.0.1:3102
@@ -88,11 +88,9 @@ runtime:
     player2: BOT2_ADMIN_TOKEN
     player3: BOT3_ADMIN_TOKEN
     player4: BOT4_ADMIN_TOKEN
-  viewer_ports:
-    player1: 3105
-    player2: 3106
-    player3: 3107
-    player4: 3108
+  # Viewer is disabled by default for security (matching arXiv:2610.22319v1's
+  # "no pixels" protocol and trusted server-side 3D world rendering).
+  viewer_ports: {}
 server:
   world_dir: ../infra/server-data/world
   managed_container: minecraft-paper-server
@@ -131,9 +129,10 @@ storage:
   # Pi session JSONL is pruned/rotated at runner start and again at runner
   # shutdown (oldest first); the active session guard stops the runner if it
   # exceeds this cap. Artifacts beyond the shared cap become metadata-only
-  # projections instead of being stored in full; usage is persisted per agent
-  # under the runner state dir so restarts do not reset it. Both are also
-  # enforced by the Supervisor storage guard.
+  # projections instead of being stored in full; authoritative usage is
+  # persisted centrally in host-only <run_dir>/pi-budget.sqlite3 (never mounted
+  # into runner containers) so restarts do not reset it. Both are also enforced
+  # by the Supervisor storage guard.
   # Run-wide budget check: 5 agents x (6 GB artifacts + 2 GB session + 1 GB
   # archive) = 45 GB, leaving broad headroom in the 100 GiB run cap for the
   # ledger/evaluator/API artifacts. A player session may rotate at 95%; each

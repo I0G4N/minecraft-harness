@@ -66,7 +66,7 @@ def _manager(source_root, run_dir, *, mode="process", runner_env=None, recorder=
     config = {"runtime": runtime_settings}
     if mode == "container":
         config["runtime"].setdefault("runner_container_shared_dir",
-                                     str(source_root / "shared"))
+                                     str(source_root / "s"))
     specs = {"alice": {
         "schema_version": 1, "run_id": "run-fixture", "agent_id": "alice",
         "role": "player", "state_root": str(run_dir / "agents" / "alice"),
@@ -82,10 +82,11 @@ def _manager(source_root, run_dir, *, mode="process", runner_env=None, recorder=
 
 class SourceSnapshotTestCase(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        short_tmp = "/tmp" if Path("/tmp").is_dir() else None
+        self.temporary = tempfile.TemporaryDirectory(prefix="mcss-", dir=short_tmp)
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.source_root = _build_source_root(self.root / "live-source")
+        self.source_root = _build_source_root(self.root / "src-root")
         self.run_dir = self.root / "run"
         self.managers = []
 
@@ -317,10 +318,11 @@ class SourceSnapshotTestCase(unittest.TestCase):
 
 class SourceSnapshotStartupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        short_tmp = "/tmp" if Path("/tmp").is_dir() else None
+        self.temporary = tempfile.TemporaryDirectory(prefix="mcss-", dir=short_tmp)
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.source_root = _build_source_root(self.root / "live-source")
+        self.source_root = _build_source_root(self.root / "src-root")
         self.run_dir = self.root / "run"
 
     async def test_start_freezes_source_before_runtime_validation(self):

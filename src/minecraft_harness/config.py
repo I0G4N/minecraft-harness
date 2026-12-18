@@ -41,6 +41,8 @@ DEFAULTS = {
                 "runner_startup_timeout_s": 90, "runner_heartbeat_timeout_s": 180,
                 "runner_container_image": "minecraft-harness-workspace:local",
                 "runner_container_python": "/usr/bin/python3.11",
+                "container_runtime": "auto",
+                "runner_egress": None,
                 "runner_container_network": "bridge", "runner_container_memory_mb": 1024,
                 "runner_container_cpus": 1.0, "runner_container_read_only": True,
                 "runner_container_shared_dir": None,
@@ -74,7 +76,8 @@ DEFAULTS = {
                 # artifacts above the cap become metadata-only summaries.
                 "pi_session_max_bytes": 2_000_000_000,
                 "pi_session_rotation_limit": 3,
-                "pi_artifact_max_bytes": 4_000_000_000},
+                "pi_artifact_max_bytes": 4_000_000_000,
+                "pi_artifact_global_max_bytes": None},
     "supervision": {"poll_interval_s": .2, "evaluation_interval_s": 2, "resource_check_interval_s": 5, "resource_sample_interval_s": 10,
                     "recovery_attempts": 3, "max_recoveries": 20, "recovery_base_s": 1, "recovery_max_s": 30, "shutdown_timeout_s": 30,
                     # A single agent's model/infrastructure fault is an
@@ -172,8 +175,12 @@ def validate_config(raw: dict) -> dict:
     if (not isinstance(rt["runner_container_image"], str) or
             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,199}", rt["runner_container_image"])):
         raise ValueError("runtime.runner_container_image must be a Docker image reference")
-    if rt["runner_container_network"] not in {"bridge", "none"}:
-        raise ValueError("runtime.runner_container_network must be 'bridge' or 'none'")
+    if rt["container_runtime"] not in {"auto", "docker", "podman"}:
+        raise ValueError("runtime.container_runtime must be 'auto', 'docker' or 'podman'")
+    if rt.get("runner_egress") is not None and rt["runner_egress"] not in {"bridge", "model_only"}:
+        raise ValueError("runtime.runner_egress must be null, 'bridge' or 'model_only'")
+    if rt["runner_container_network"] not in {"bridge", "podman", "none"}:
+        raise ValueError("runtime.runner_container_network must be 'bridge', 'podman' or 'none'")
     _integer(rt["runner_container_memory_mb"], "runtime.runner_container_memory_mb",
              minimum=128, maximum=1024 * 1024)
     _number(rt["runner_container_cpus"], "runtime.runner_container_cpus",
@@ -299,6 +306,8 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("server.managed_container is invalid")
     for key, value in result["storage"].items():
         if key in DEFAULTS["storage"]:
+            if key == "pi_artifact_global_max_bytes" and value is None:
+                continue
             minimum = 0 if key in {"min_free_disk_bytes", "pi_session_rotation_limit"} else 1024
             _integer(value, "storage." + key, minimum=minimum)
     _integer(result["storage"]["pi_session_rotation_limit"],
@@ -307,6 +316,9 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("storage.max_artifact_bytes cannot exceed storage.max_run_bytes")
     if result["storage"]["pi_artifact_max_bytes"] > result["storage"]["max_run_bytes"]:
         raise ValueError("storage.pi_artifact_max_bytes cannot exceed storage.max_run_bytes")
+    if (result["storage"]["pi_artifact_global_max_bytes"] is not None
+            and result["storage"]["pi_artifact_global_max_bytes"] > result["storage"]["max_run_bytes"]):
+        raise ValueError("storage.pi_artifact_global_max_bytes cannot exceed storage.max_run_bytes")
     supervision = result["supervision"]
     for key in ("poll_interval_s", "evaluation_interval_s", "resource_check_interval_s", "resource_sample_interval_s", "shutdown_timeout_s"):
         _number(supervision[key], "supervision." + key, maximum=86400)

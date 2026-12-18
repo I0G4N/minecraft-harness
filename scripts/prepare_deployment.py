@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Render an exact-N-agent deployment without starting Docker or a Supervisor.
+"""Render an exact-N-agent deployment without starting containers or a Supervisor.
 
 Writes three inspectable artifacts from the checked-in templates:
 
-* a Compose file containing exactly N identity/launcher/bot triples,
+* a hardened Compose file containing exactly N player services (Viewer OFF by
+  default; ``identity1..N`` never join ``control``; ``control`` is ``internal: true``),
 * a frozen-vetted experiment config using container runner mode,
-* an owner-only .env carrying unique per-agent worker/bot tokens.
+* an owner-only (0600) .env carrying unique per-agent worker/bot tokens and a
+  fresh random world seed by default.
 
-Four players keep the paper-aligned protocol.  Other counts render the strict
-lifecycle.  The independent Observer is not a game player, so it has no bot
-triple; the Supervisor creates its runner container dynamically when
-observer.mode=llm (N player runners + one Observer runner).
+Supports both Rootless Podman (``--engine podman`` + ``podman-wt-env``
+``--slot <0-9>`` / ``.env.worktree``) and Docker (``--engine docker``).
 """
 from __future__ import annotations
 
@@ -22,26 +22,51 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from minecraft_harness.container_runtime import ContainerRuntimeError, resolve_container_engine  # noqa: E402
 from minecraft_harness.deployment_generation import (  # noqa: E402
-    MAX_AGENTS, DeploymentGenerationError, render_compose, render_config,
-    render_env, render_yaml, resolve_mode, validate_agent_count,
-    validate_project, write_private, write_text,
+    MAX_AGENTS, DeploymentGenerationError, load_worktree_env, render_compose,
+    render_config, render_env, render_yaml, resolve_mode, slot_base_port,
+    validate_agent_count, validate_project, validate_slot, write_private,
+    write_text,
 )
 
 
-def _default_project(agents: int) -> str:
+def _default_project(agents: int, worktree_env: dict[str, str]) -> str:
+    wt_project = (worktree_env.get("COMPOSE_PROJECT_NAME") or "").strip().lower()
+    if wt_project:
+        return wt_project
     return f"minecraft-paper-{agents}"
 
 
-def _paths(args) -> tuple[Path, Path, Path]:
-    project = args.project
+def _default_env_output(project: str) -> Path:
+    user = os.environ.get("USER") or ""
+    if user:
+        user_root = Path(f"/ssd_data1/users/{user}")
+        if user_root.is_dir() and os.access(user_root, os.W_OK):
+            return user_root / "local-configs" / f"mc-harness.{project}.env"
+    return ROOT / "infra" / f".env.{project}"
+
+
+def _paths(args, project: str) -> tuple[Path, Path, Path]:
     compose = Path(args.compose_output) if args.compose_output else (
         ROOT / "infra" / f"compose.{project}.yaml")
     config = Path(args.config_output) if args.config_output else (
         ROOT / "configs" / f"{project}.yaml")
-    environment = Path(args.env_output) if args.env_output else (
-        ROOT / "infra" / f".env.{project}")
+    environment = Path(args.env_output) if args.env_output else _default_env_output(project)
     return compose, config, environment
+
+
+def _resolve_engine(requested: str, worktree_env: dict[str, str], slot: int | None) -> str:
+    if requested in {"docker", "podman"}:
+        return requested
+    probe_env = dict(os.environ)
+    if slot is not None and "SLOT_BASE_PORT" not in probe_env:
+        probe_env["SLOT_BASE_PORT"] = str(slot_base_port(slot))
+    probe_env.update(worktree_env)
+    try:
+        return resolve_container_engine({"runtime": {"container_runtime": "auto"}}, env=probe_env, cwd=ROOT).kind
+    except ContainerRuntimeError:
+        return "docker"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -50,11 +75,19 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--agents", required=True, type=int,
                         help=f"exact number of player agents (1-{MAX_AGENTS})")
     parser.add_argument("--project", default=None,
-                        help="Docker Compose project name (default: minecraft-paper-<agents>)")
+                        help="stack project name (default: COMPOSE_PROJECT_NAME from .env.worktree or minecraft-paper-<agents>)")
     parser.add_argument("--mode", choices=("auto", "paper", "strict"), default="auto",
                         help="auto uses paper-aligned for exactly four players, strict otherwise")
     parser.add_argument("--allow-paper-scale", action="store_true",
                         help="allow --mode paper for non-four player counts (capacity/perf test only)")
+    parser.add_argument("--engine", choices=("auto", "podman", "docker"), default="auto",
+                        help="container runtime target (default: auto)")
+    parser.add_argument("--slot", type=int, default=None,
+                        help="podman-wt-env slot (0-9) for deterministic per-(UID,slot) ports and /24 subnets")
+    parser.add_argument("--worktree-env", default=str(ROOT / ".env.worktree"),
+                        help="optional podman-wt-env file (default: ./.env.worktree if present)")
+    parser.add_argument("--enable-viewer", action="store_true",
+                        help="OPT-IN ONLY: expose untrusted worker prismarine-viewer HTTP ports on loopback (default: OFF)")
     parser.add_argument("--runner-mode", choices=("container", "process", "inprocess"),
                         default="container",
                         help="runtime.runner_mode written into the config (default: container)")
@@ -68,11 +101,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-output", default=None,
                         help="default: configs/<project>.yaml")
     parser.add_argument("--env-output", default=None,
-                        help="default: infra/.env.<project>")
+                        help="default: /ssd_data1/users/$USER/local-configs/mc-harness.<project>.env (0600) if available, else infra/.env.<project>")
     parser.add_argument("--server-data", default=str(ROOT / "infra" / "server-data"),
                         help="shared Minecraft server data directory")
-    parser.add_argument("--seed", type=int, default=42,
-                        help="MC_SEED written to the environment file (default: 42)")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="MC_SEED written to the environment file (default: fresh random 64-bit integer)")
     parser.add_argument("--wall-minutes", type=float, default=None,
                         help="optional budgets.wall_time_minutes override")
     parser.add_argument("--max-calls", type=int, default=None,
@@ -80,7 +113,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-cost", type=float, default=None,
                         help="optional budgets.max_cost_usd override")
     parser.add_argument("--api-key", default=None,
-                        help="optional DEEPSEEK_API_KEY value (default: current environment)")
+                        help="optional DEEPSEEK_API_KEY value (prefer exporting DEEPSEEK_API_KEY instead of passing on argv)")
     parser.add_argument("--accept-eula", action="store_true",
                         help="write ACCEPT_EULA=true; only set after accepting the EULA")
     parser.add_argument("--force", action="store_true",
@@ -92,16 +125,33 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
         agents = validate_agent_count(args.agents)
-        project = validate_project(args.project or _default_project(agents))
+        slot = validate_slot(args.slot)
+        worktree_env = load_worktree_env(args.worktree_env) if args.worktree_env else {}
+        project = validate_project(args.project or _default_project(agents, worktree_env))
         mode = resolve_mode(agents, args.mode,
                             allow_paper_scale=args.allow_paper_scale)
+        engine = _resolve_engine(args.engine, worktree_env, slot)
+
+        wt_slot_base: int | None = None
+        if slot is not None:
+            wt_slot_base = slot_base_port(slot)
+        elif (worktree_env.get("SLOT_BASE_PORT") or "").isdigit():
+            wt_slot_base = int(worktree_env["SLOT_BASE_PORT"])
+            # Derive slot index 0..9 from podman-wt-env's 100-port stride when available.
+            slot = (wt_slot_base % 1000) // 100
+        elif (os.environ.get("SLOT_BASE_PORT") or "").strip().isdigit():
+            wt_slot_base = int(os.environ["SLOT_BASE_PORT"].strip())
+            slot = (wt_slot_base % 1000) // 100
+
+        bind_host = (worktree_env.get("BIND_HOST") or os.environ.get("BIND_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+
         config_template = Path(args.template_config)
         compose_template = Path(args.template_compose)
         for label, path in (("compose template", compose_template),
                             ("config template", config_template)):
             if not path.is_file():
                 raise DeploymentGenerationError(f"{label} does not exist: {path}")
-        compose_path, config_path, env_path = _paths(args)
+        compose_path, config_path, env_path = _paths(args, project)
         targets = [compose_path, config_path, env_path]
         if len({p.resolve() for p in targets}) != len(targets):
             raise DeploymentGenerationError("compose, config and env outputs must be distinct")
@@ -111,20 +161,49 @@ def main(argv=None) -> int:
                 "refusing to overwrite existing artifacts without --force: " +
                 ", ".join(str(path) for path in existing))
 
+        if args.enable_viewer:
+            print(
+                "WARNING: --enable-viewer exposes untrusted worker-served prismarine-viewer HTTP "
+                "ports on loopback. Keep disabled unless actively debugging; the Dashboard 3D World Map "
+                "renders saved worlds safely server-side without viewer ports.",
+                file=sys.stderr,
+            )
+
         server_data = Path(args.server_data).resolve()
         config_data = render_config(
             config_template, agents, project, mode,
             runner_mode=args.runner_mode,
             allow_paper_scale=args.allow_paper_scale,
             server_data_dir=server_data,
-            config_path=config_path, wall_time_minutes=args.wall_minutes,
-            total_model_calls=args.max_calls, max_cost_usd=args.max_cost)
-        compose_data = render_compose(compose_template, agents, project, mode,
-                                      allow_paper_scale=args.allow_paper_scale)
+            config_path=config_path,
+            seed=args.seed,
+            wall_time_minutes=args.wall_minutes,
+            total_model_calls=args.max_calls,
+            max_cost_usd=args.max_cost,
+            enable_viewer=args.enable_viewer,
+            engine=engine,
+            slot=slot,
+            slot_base=wt_slot_base,
+            bind_host=bind_host,
+        )
+        compose_data = render_compose(
+            compose_template, agents, project, mode,
+            allow_paper_scale=args.allow_paper_scale,
+            enable_viewer=args.enable_viewer,
+            engine=engine,
+            slot=slot,
+            slot_base=wt_slot_base,
+            bind_host=bind_host,
+        )
         environment_text = render_env(
             agents, project, server_data_dir=server_data, seed=args.seed,
             api_key=args.api_key or os.environ.get("DEEPSEEK_API_KEY"),
-            accept_eula=args.accept_eula)
+            accept_eula=args.accept_eula,
+            engine=engine,
+            slot=slot,
+            slot_base=wt_slot_base,
+            bind_host=bind_host,
+        )
         config_text = render_yaml(config_data)
         compose_text = render_yaml(compose_data)
 
@@ -137,7 +216,8 @@ def main(argv=None) -> int:
 
     observer = (config_data.get("observer") or {}).get("mode") == "llm"
     runners = agents + (1 if observer else 0)
-    print(f"agents={agents} mode={mode} project={project} "
+    print(f"agents={agents} mode={mode} project={project} engine={engine} "
+          f"viewer={'on' if args.enable_viewer else 'off'} "
           f"runner_mode={config_data['runtime']['runner_mode']}")
     print(f"runner containers per run: {runners}"
           f" ({agents} player + {'1 Observer' if observer else 'rules Observer'})")
@@ -146,10 +226,13 @@ def main(argv=None) -> int:
     print(f"env:     {env_path} (mode 0600)")
     print()
     print("start only when the previous stack is stopped and the EULA is accepted:")
-    print(f"  docker compose -p {project} -f {compose_path} --env-file {env_path} up -d")
-    print("then run the supervisor (from the deployment dir, with a fresh run directory):")
-    print(f"  PAPER_ENV_FILE={env_path} PAPER_CONFIG={config_path} "
-          "PAPER_RUN_DIR=<run-dir> <deployment>/run-paper.sh")
+    if engine == "podman":
+        print(f"  mc-harness stack up --engine podman --project {project} --compose {compose_path} --env-file {env_path}")
+    else:
+        print(f"  docker compose -p {project} -f {compose_path} --env-file {env_path} up -d")
+    print("then run the supervisor (with a fresh run directory):")
+    print(f"  CONTAINER_ENGINE={engine} PAPER_ENV_FILE={env_path} PAPER_CONFIG={config_path} "
+          f"PAPER_COMPOSE_FILE={compose_path} PAPER_RUN_DIR=<run-dir> ./run-paper.sh --prepare")
     return 0
 
 

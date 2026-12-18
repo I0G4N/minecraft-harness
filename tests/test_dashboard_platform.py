@@ -2,6 +2,7 @@
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+import minecraft_harness.dashboard as dashboard_module
 from minecraft_harness.dashboard import artifact_page, create_dashboard, world_image
 from minecraft_harness.dashboard_catalog import RunCatalog
 from minecraft_harness.cli import run_status
@@ -131,6 +133,8 @@ class DashboardPlatformHTTPTests(unittest.TestCase):
         self.assertIn('operator-token', page.decode())
         self.assertIn("script-src 'self';", headers['Content-Security-Policy'])
         self.assertNotIn("script-src 'self' 'unsafe-inline'", headers['Content-Security-Policy'])
+        self.assertIn("frame-src 'self' http://127.0.0.1:* http://localhost:*;", headers['Content-Security-Policy'])
+        self.assertNotIn("frame-src 'self' http:;", headers['Content-Security-Policy'])
         for route, content_type in [('/dashboard.css', 'text/css'), ('/dashboard.js', 'text/javascript'), ('/favicon.svg', 'image/svg+xml')]:
             code, headers, body = self.request(route)
             self.assertEqual(code, 200)
@@ -171,6 +175,37 @@ class DashboardPlatformHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/control', method='POST', body=json.dumps({'run': '../one', 'command': 'stop'}), headers=headers)[0], 400)
         self.assertEqual(self.controls, [('two', 'stop')])
 
+    def test_control_accepts_mismatched_port_ssh_tunnel_origin_and_rejects_foreign_origin(self):
+        _, _, body = self.request('/')
+        token = re.search(r'<meta name="operator-token" content="([^"]+)">', body.decode()).group(1)
+        payload = json.dumps({'run': 'one', 'command': 'pause'})
+        tunnel_headers = {
+            'Host': '127.0.0.1:18896',
+            'Origin': 'http://127.0.0.1:18896',
+            'Content-Type': 'application/json',
+            'X-Control-Token': token,
+        }
+        code, _, response = self.request('/api/control', method='POST', body=payload, headers=tunnel_headers)
+        self.assertEqual(code, 202, response)
+        self.assertEqual(self.controls, [('one', 'pause')])
+
+        foreign_headers = {
+            'Host': '127.0.0.1:18896',
+            'Origin': 'http://evil.example:18896',
+            'Content-Type': 'application/json',
+            'X-Control-Token': token,
+        }
+        self.assertEqual(self.request('/api/control', method='POST', body=payload, headers=foreign_headers)[0], 403)
+        self.assertEqual(self.controls, [('one', 'pause')])
+
+    def test_world_image_zero_width_returns_400_and_never_grows_locks(self):
+        before = len(dashboard_module._WORLD_IMAGE_LOCKS)
+        code, _, _ = self.request('/api/world-image?run=one&w=0&d=160')
+        self.assertEqual(code, 400)
+        code_meta, _, _ = self.request('/api/world-meta?run=one&w=999&d=160')
+        self.assertEqual(code_meta, 400)
+        self.assertEqual(len(dashboard_module._WORLD_IMAGE_LOCKS), before)
+
     def test_report_download_preserves_original_bytes_and_refuses_symlinks(self):
         reports = self.one / 'reports'
         reports.mkdir()
@@ -191,22 +226,51 @@ class WorldImageCacheTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_world_image_cache_never_writes_into_reports(self):
-        # The dashboard runs as a different UID than the Supervisor. Its world
-        # render cache must not live in run_dir/reports, or final report
-        # creation can fail with EACCES.
+    def test_world_image_cache_never_writes_into_run_dir(self):
+        # The dashboard must remain strictly read-only with respect to run_dir
+        # (never mutating run_dir/reports or run_dir/renders) and cache atomically
+        # in an external bounded directory.
         run = make_run(self.root, 'image')
+        world = run / 'world'
+        world.mkdir()
+        external_cache = self.root / 'ext-render-cache'
+        manifest = json.loads((run / 'manifest.json').read_text())
+        manifest['config']['server'] = {'world_dir': str(world)}
+        (run / 'manifest.json').write_text(json.dumps(manifest))
+        with patch.dict(os.environ, {'MC_DASHBOARD_RENDER_CACHE_DIR': str(external_cache)}), \
+             patch('minecraft_harness.dashboard.world_fingerprint',
+                   return_value={'sha256': 'fingerprint'}), \
+             patch('minecraft_harness.dashboard.render_world',
+                   side_effect=lambda path, png, **kwargs: (png.write_bytes(b'PNG'), {'projection': {'ok': True}})[1]):
+            png, metadata = world_image(run)
+        self.assertEqual(png, b'PNG')
+        self.assertEqual(metadata['view']['width'], 160)
+        self.assertFalse((run / 'reports').exists())
+        self.assertFalse((run / 'renders').exists())
+        self.assertTrue(list(external_cache.glob('*world_render_mesh_160.png')))
+        self.assertTrue(list(external_cache.glob('*world_render_mesh_160.json')))
+
+    def test_world_image_validates_bounds_before_lock_insertion_and_bounds_lock_lru(self):
+        run = make_run(self.root, 'bounds')
         world = run / 'world'
         world.mkdir()
         manifest = json.loads((run / 'manifest.json').read_text())
         manifest['config']['server'] = {'world_dir': str(world)}
         (run / 'manifest.json').write_text(json.dumps(manifest))
-        with patch('minecraft_harness.dashboard.world_fingerprint',
-                   return_value={'sha256': 'fingerprint'}), \
-             patch('minecraft_harness.dashboard.render_world',
-                   side_effect=lambda path, png, **kwargs: (png.write_bytes(b'PNG'), {})[1]):
-            png, metadata = world_image(run)
-        self.assertEqual(png, b'PNG')
-        self.assertTrue((run / 'renders' / 'world_render_mesh_160.png').is_file())
-        self.assertTrue((run / 'renders' / 'world_render_mesh_160.json').is_file())
-        self.assertFalse((run / 'reports').exists())
+        with patch.object(dashboard_module, '_WORLD_IMAGE_LOCKS', dashboard_module.OrderedDict()):
+            for bad_kwargs in ({'width': 0}, {'depth': 0}, {'width': 15}, {'depth': 257}, {'width': True}, {'center': (30_000_001, 0)}):
+                with self.assertRaises(ValueError):
+                    world_image(run, **bad_kwargs)
+            self.assertEqual(len(dashboard_module._WORLD_IMAGE_LOCKS), 0)
+            for idx in range(dashboard_module._WORLD_IMAGE_MAX_LOCKS + 20):
+                dashboard_module._get_world_image_lock(('run', 'mesh', f's{idx}'))
+            self.assertLessEqual(len(dashboard_module._WORLD_IMAGE_LOCKS), dashboard_module._WORLD_IMAGE_MAX_LOCKS)
+
+    def test_dashboard_js_fixes_chat_clear_omissions_and_viewer_sandbox(self):
+        js_path = Path(__file__).resolve().parents[1] / 'src' / 'minecraft_harness' / 'static' / 'dashboard.js'
+        source = js_path.read_text(encoding='utf-8')
+        chat_idx = source.index('function renderFigChat()')
+        self.assertIn('body.replaceChildren();', source[chat_idx:chat_idx + 220])
+        self.assertNotIn('number(value) > 0', source)
+        self.assertIn('(num(value) || 0) > 0', source)
+        self.assertIn("frame.setAttribute('sandbox'", source)

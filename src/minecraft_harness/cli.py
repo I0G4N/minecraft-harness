@@ -10,6 +10,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import subprocess
 import sys
 import uuid
 from datetime import datetime
@@ -20,6 +21,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import load_config
+from .container_runtime import ContainerRuntimeError, resolve_container_engine
 from .observer import write_report
 from .recorder import atomic_json
 from .supervisor import Supervisor, is_active, request_control
@@ -176,9 +178,35 @@ async def _runtime_doctor(config):
 
 
 def doctor(config):
-    result = {"python": sys.version.split()[0], "node": shutil.which("node"), "docker": shutil.which("docker"), "runtime_mode": config["runtime"]["mode"], "model_kind": config["model"]["kind"], "dependencies": {name: importlib.metadata.version(name) for name in ("httpx", "PyYAML")}, "checks": []}
+    resolved_engine = None
+    try:
+        resolved_engine = resolve_container_engine(config)
+    except ContainerRuntimeError:
+        resolved_engine = None
+    result = {
+        "python": sys.version.split()[0],
+        "node": shutil.which("node"),
+        "docker": shutil.which("docker"),
+        "podman": shutil.which("podman"),
+        "container_engine": resolved_engine.kind if resolved_engine else None,
+        "runtime_mode": config["runtime"]["mode"],
+        "model_kind": config["model"]["kind"],
+        "dependencies": {name: importlib.metadata.version(name) for name in ("httpx", "PyYAML")},
+        "checks": [],
+    }
     checks = result["checks"]
     external = bool(config["runtime"].get("url") or config["runtime"].get("urls"))
+    needs_container = (
+        config["runtime"].get("runner_mode") == "container"
+        or config.get("workspace", {}).get("provision")
+        or bool(config.get("server", {}).get("managed_container"))
+    )
+    if needs_container:
+        checks.append({
+            "check": "container runtime available",
+            "engine": resolved_engine.kind if resolved_engine else None,
+            "ok": resolved_engine is not None,
+        })
     if config["runtime"]["mode"] == "fake" and not external:
         checks.append({"check": "node_installed", "ok": bool(result["node"])})
     else:
@@ -226,8 +254,44 @@ def main(argv=None):
             p.description = "Serve one run or a runs folder as the local experiment dashboard"
         if name == "restore":
             p.add_argument("--checkpoint-id", required=True)
+    stack_parser = commands.add_parser("stack", help="Manage Minecraft/identity/bot container stack (Podman or Docker)")
+    stack_parser.add_argument("action", choices=("up", "down", "status"))
+    stack_parser.add_argument("--compose", type=Path, default=Path("infra/compose.paper.yaml"))
+    stack_parser.add_argument("--project", default=None)
+    stack_parser.add_argument("--env-file", type=Path, default=None)
+    stack_parser.add_argument("--engine", choices=("auto", "podman", "docker"), default="auto")
     args = parser.parse_args(argv)
     try:
+        if args.command == "stack":
+            from .podman_stack import PodmanStackError, stack_down, stack_status, stack_up
+            cfg = {"runtime": {"container_runtime": args.engine}}
+            engine = resolve_container_engine(cfg)
+            if engine.kind == "podman":
+                if args.action == "up":
+                    info = stack_up(args.compose, project=args.project, env_file=args.env_file, engine=engine)
+                elif args.action == "down":
+                    project = args.project or os.environ.get("HARNESS_PROJECT") or "minecraft-paper"
+                    info = stack_down(project=project, compose_file=args.compose, env_file=args.env_file, engine=engine)
+                else:
+                    project = args.project or os.environ.get("HARNESS_PROJECT") or "minecraft-paper"
+                    info = stack_status(project=project, engine=engine)
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+                return 0
+            # Docker engine: delegate to docker compose.
+            compose_cmd = [engine.binary, "compose"]
+            if args.project:
+                compose_cmd.extend(["-p", args.project])
+            compose_cmd.extend(["-f", str(args.compose)])
+            if args.env_file:
+                compose_cmd.extend(["--env-file", str(args.env_file)])
+            if args.action == "up":
+                compose_cmd.extend(["up", "-d"])
+            elif args.action == "down":
+                compose_cmd.extend(["down", "--remove-orphans"])
+            else:
+                compose_cmd.extend(["ps"])
+            completed = subprocess.run(compose_cmd, env=dict(os.environ))
+            return int(completed.returncode)
         if args.command in {"doctor", "run", "batch", "prepare-trials"}:
             config = load_config(args.config)
             directory = getattr(args, 'run_dir', None) or Path("runs") / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])

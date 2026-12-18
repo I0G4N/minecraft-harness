@@ -7,13 +7,24 @@ import json
 import os
 from pathlib import Path
 import time
+from urllib.parse import urlparse
 import uuid
 
 import yaml
 
+from .container_runtime import ContainerEngine, ContainerRuntimeError, resolve_container_engine
 from .environment import provision_world
 from .recorder import atomic_json
 from .server import ServerControl
+
+
+def _trial_bot_port_base() -> int:
+    raw = (os.environ.get('SLOT_BASE_PORT') or '').strip()
+    if raw.isdigit():
+        base = int(raw) + 10
+        if 1024 <= base <= 65500:
+            return base
+    return 3100
 
 
 def prepare_trials(config, directory, seeds, repetitions=1):
@@ -36,8 +47,10 @@ def prepare_trials(config, directory, seeds, repetitions=1):
             trial = copy.deepcopy(config)
             trial['experiment']['seed'] = seed  # null means privately recorded, randomly generated seed.
             if trial['runtime']['mode'] == 'minecraft':
+                port_base = _trial_bot_port_base()
+                bind_host = (os.environ.get('BIND_HOST') or '127.0.0.1').strip() or '127.0.0.1'
                 trial['runtime']['url'] = None
-                trial['runtime']['urls'] = {f'player{i}': f'http://127.0.0.1:{3100 + i}' for i in range(1, 5)}
+                trial['runtime']['urls'] = {f'player{i}': f'http://{bind_host}:{port_base + i}' for i in range(1, 5)}
                 trial['runtime']['token_envs'] = {f'player{i}': f'BOT{i}_ADMIN_TOKEN' for i in range(1, 5)}
             trial['server'].update(world_dir=str(root / 'server-data' / 'world'),
                 log_path=str(root / 'server-data' / 'logs' / 'latest.log'),
@@ -59,7 +72,9 @@ def prepare_trials(config, directory, seeds, repetitions=1):
 async def execute_trials(manifest, directory, run_trial):
     if os.environ.get('ACCEPT_EULA') != 'true':
         raise ValueError('Starting Vanilla requires explicitly accepted EULA (ACCEPT_EULA=true); prepared trials remain inspectable')
+    from .cli import _OperatorInterrupted
     from .config import load_config
+    from .podman_stack import stack_down, stack_up
     compose = Path(__file__).resolve().parents[2] / 'infra' / 'compose.paper.yaml'
     for trial in manifest['trials']:
         if trial.get('status') != 'prepared':
@@ -67,12 +82,30 @@ async def execute_trials(manifest, directory, run_trial):
         config = load_config(trial['config'])
         if config['experiment']['profile'] != 'paper_aligned':
             raise ValueError('Managed Vanilla batch requires paper_aligned deployment')
-        environment = {**os.environ, 'HARNESS_PROJECT': trial['project'], 'MC_SERVER_CONTAINER': trial['server_container'],
+        try:
+            engine = resolve_container_engine(config)
+        except ContainerRuntimeError:
+            engine = ContainerEngine(kind='docker', binary='docker')
+        bot_ports = {}
+        for idx in range(1, 5):
+            url = (config.get('runtime', {}).get('urls') or {}).get(f'player{idx}')
+            if url:
+                parsed = urlparse(url)
+                if parsed.port:
+                    bot_ports[f'BOT{idx}_PORT'] = str(parsed.port)
+        environment = {**os.environ, **bot_ports, 'HARNESS_PROJECT': trial['project'], 'MC_SERVER_CONTAINER': trial['server_container'],
                        'SERVER_DATA_DIR': trial['server_data'], 'MC_SEED': str(trial['seed']),
                        'GAME_CHAT': str(config['collaboration']['game_chat']).lower(),
                        'MC_UID': str(os.getuid()), 'MC_GID': str(os.getgid())}
         async def command(*arguments):
-            process = await asyncio.create_subprocess_exec('docker', 'compose', '-p', trial['project'], '-f', str(compose),
+            if engine.kind == 'podman':
+                if arguments and arguments[0] == 'up':
+                    await asyncio.to_thread(stack_up, compose, project=trial['project'], engine=engine, base_env=environment)
+                    return
+                if arguments and arguments[0] == 'down':
+                    await asyncio.to_thread(stack_down, project=trial['project'], compose_file=compose, engine=engine, base_env=environment)
+                    return
+            process = await asyncio.create_subprocess_exec(engine.binary, 'compose', '-p', trial['project'], '-f', str(compose),
                 *arguments, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=environment)
             try:
                 async with asyncio.timeout(180):
@@ -86,7 +119,7 @@ async def execute_trials(manifest, directory, run_trial):
             atomic_json(Path(directory) / 'batch.json', manifest)
             await command('up', '-d', '--no-build')
             # Probe readiness without creating model/runtime sessions.
-            server = ServerControl(config['server'], None)
+            server = ServerControl(config['server'], None, engine=engine)
             deadline = time.monotonic() + config['server']['startup_timeout_s']
             while True:
                 try:
@@ -98,6 +131,9 @@ async def execute_trials(manifest, directory, run_trial):
                     await asyncio.sleep(1)
             trial['result'] = await run_trial(config, Path(trial['run_dir']))
             trial['status'] = trial['result']['status']
+        except _OperatorInterrupted:
+            trial['status'] = 'interrupted'
+            raise
         except Exception as exc:
             trial['status'] = 'infra_failed'
             trial['error_type'] = type(exc).__name__
@@ -106,7 +142,8 @@ async def execute_trials(manifest, directory, run_trial):
                 await command('down', '--remove-orphans', '--timeout', '15')
             except Exception:
                 trial['cleanup_unconfirmed'] = True
-                trial['status'] = 'infra_failed'
+                if trial.get('status') != 'interrupted':
+                    trial['status'] = 'infra_failed'
             atomic_json(Path(directory) / 'batch.json', manifest)
         if trial['status'] in {'infra_failed', 'model_failed', 'resource_exhausted', 'reliability_failed'}:
             break

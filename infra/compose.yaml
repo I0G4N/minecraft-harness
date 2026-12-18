@@ -17,9 +17,6 @@ x-bot: &bot
   cpus: 1
   init: true
   restart: "unless-stopped"
-  logging:
-    driver: local
-    options: {max-size: "10m", max-file: "3"}
   healthcheck:
     test: [CMD, node, -e, "fetch('http://127.0.0.1:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
     interval: 15s
@@ -75,9 +72,6 @@ services:
     init: true
     stop_grace_period: 60s
     restart: "no"
-    logging:
-      driver: local
-      options: {max-size: "10m", max-file: "3"}
     healthcheck:
       test: [CMD, timeout, "3", harness-control, ready]
       interval: 15s
@@ -139,10 +133,10 @@ services:
     # Host endpoints stay fixed; only this fixed-upstream relay joins the
     # ordinary network needed for Docker localhost publication/NAT.
     ports:
-      - "127.0.0.1:3101:3001"
-      - "127.0.0.1:3102:3002"
-      - "127.0.0.1:3103:3003"
-      - "127.0.0.1:3104:3004"
+      - "${BIND_HOST:-127.0.0.1}:${BOT1_PORT:-3101}:3001"
+      - "${BIND_HOST:-127.0.0.1}:${BOT2_PORT:-3102}:3002"
+      - "${BIND_HOST:-127.0.0.1}:${BOT3_PORT:-3103}:3003"
+      - "${BIND_HOST:-127.0.0.1}:${BOT4_PORT:-3104}:3004"
     networks: [rpc, game1, game2, game3, game4]
     depends_on: [bot1]
     read_only: true
@@ -155,9 +149,6 @@ services:
     cpus: 0.5
     init: true
     restart: "no"
-    logging:
-      driver: local
-      options: {max-size: "10m", max-file: "3"}
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 15s
