@@ -169,6 +169,10 @@ class EnvironmentTests(unittest.TestCase):
         self.assertFalse((repo_root / 'infra' / 'spigot.yml').exists())
         self.assertNotIn('spigot.yml', (repo_root / 'infra' / 'server.Dockerfile').read_text(encoding='utf-8'))
         self.assertNotIn('spigot.yml', (repo_root / 'infra' / 'server-entrypoint.sh').read_text(encoding='utf-8'))
+        self.assertNotIn('spigot.yml', (repo_root / 'infra' / '.dockerignore').read_text(encoding='utf-8'))
+        env_example_lines = (repo_root / 'infra' / '.env.example').read_text(encoding='utf-8').splitlines()
+        self.assertIn('MC_SEED=', env_example_lines)
+        self.assertNotIn('MC_SEED=42', env_example_lines)
 
     def test_server_entrypoint_allows_empty_seed_and_validates_signed_integers(self):
         import subprocess
