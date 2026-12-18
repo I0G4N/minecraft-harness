@@ -7,7 +7,7 @@ experiment:
     session's shared Minecraft survival world. This is the only criterion. Any means
     of meeting it within the rules of survival mode is permitted, and the players
     decide how to share the work.
-  stop_on_success: false
+  stop_on_success: true
 agents:
   count: 4
   max_turns: 100000
@@ -55,10 +55,11 @@ runtime:
   # broker only through an authenticated local Unix-socket RPC. The control
   # plane (Supervisor) keeps the Docker socket; runners never receive it.
   runner_mode: container
-  # Both players and the independent read-only Observer run on the pinned Pi
-  # coding-agent runtime (RPC mode): Pi owns the agent loop/context/compaction/
-  # session, while Python keeps the Supervisor, ledger, budget, and Minecraft
-  # gateway (Observer uses pi_observer_runner with read-only tools only).
+  # Both players and the independent Observer run on the pinned Pi coding-agent
+  # runtime (RPC mode): Pi owns the agent loop/context/compaction/session, while
+  # Python keeps the Supervisor, ledger, budget, and Minecraft gateway (Observer
+  # runs in its own isolated container with coding tools + RO /memory/team and
+  # observer evidence tools, zero game client or broker socket).
   runner_runtime: pi
   pi_context_window: 64000
   runner_restart_limit: 5

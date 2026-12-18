@@ -7,7 +7,7 @@ experiment:
     session's shared Minecraft survival world. This is the only criterion. Any means
     of meeting it within the rules of survival mode is permitted, and the players
     decide how to share the work.
-  stop_on_success: false
+  stop_on_success: true
 agents:
   count: 4
   max_turns: 100000
@@ -55,11 +55,8 @@ runtime:
     player2: BOT2_ADMIN_TOKEN
     player3: BOT3_ADMIN_TOKEN
     player4: BOT4_ADMIN_TOKEN
-  viewer_ports:
-    player1: 3105
-    player2: 3106
-    player3: 3107
-    player4: 3108
+  # Viewer is disabled by default for security; use the Dashboard 3D World Map.
+  viewer_ports: {}
 server:
   world_dir: ../infra/server-data/world
   managed_container: minecraft-paper-server

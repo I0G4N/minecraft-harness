@@ -156,3 +156,140 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn('resource-pack', result['server_properties'])
         self.assertNotIn('private-rcon-key', json.dumps(result))
         self.assertNotIn('token=secret', json.dumps(result))
+
+    def test_vanilla_server_defaults_and_no_dead_spigot_yml(self):
+        from minecraft_harness.environment import read_properties
+        repo_root = Path(__file__).resolve().parents[1]
+        props = read_properties(repo_root / 'infra' / 'server.properties')
+        self.assertEqual(props['view-distance'], '10')
+        self.assertEqual(props['simulation-distance'], '10')
+        self.assertEqual(props['gamemode'], 'survival')
+        self.assertEqual(props['difficulty'], 'easy')
+        self.assertEqual(props['enable-command-block'], 'false')
+        self.assertFalse((repo_root / 'infra' / 'spigot.yml').exists())
+        self.assertNotIn('spigot.yml', (repo_root / 'infra' / 'server.Dockerfile').read_text(encoding='utf-8'))
+        self.assertNotIn('spigot.yml', (repo_root / 'infra' / 'server-entrypoint.sh').read_text(encoding='utf-8'))
+
+    def test_server_entrypoint_allows_empty_seed_and_validates_signed_integers(self):
+        import subprocess
+        repo_root = Path(__file__).resolve().parents[1]
+        entrypoint = (repo_root / 'infra' / 'server-entrypoint.sh').read_text(encoding='utf-8')
+        # Rewrite container paths /data, /opt/minecraft, and final exec java for hermetic testing.
+        for seed_val, expected_rc, expected_line in (
+            ('', 0, 'level-seed='),
+            ('42', 0, 'level-seed=42'),
+            ('-9223372036854775808', 0, 'level-seed=-9223372036854775808'),
+            ('-', 64, None),
+            ('abc', 64, None),
+            ('1-2', 64, None),
+        ):
+            with self.subTest(seed=seed_val):
+                case_dir = Path(tempfile.mkdtemp(dir=self.root))
+                data_dir = case_dir / 'data'
+                opt_dir = case_dir / 'opt'
+                ctrl_dir = case_dir / 'ctrl'
+                data_dir.mkdir()
+                opt_dir.mkdir()
+                (opt_dir / 'server.properties').write_text(
+                    (repo_root / 'infra' / 'server.properties').read_text(encoding='utf-8'),
+                    encoding='utf-8',
+                )
+                patched = (
+                    entrypoint
+                    .replace('/data', str(data_dir))
+                    .replace('/opt/minecraft', str(opt_dir))
+                    .replace('exec java ', 'exit 0 # ')
+                )
+                script_path = case_dir / 'entry.sh'
+                script_path.write_text(patched, encoding='utf-8')
+                env = {
+                    'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                    'ACCEPT_EULA': 'true',
+                    'HARNESS_CONTROL_DIR': str(ctrl_dir),
+                    'MC_SEED': seed_val,
+                }
+                proc = subprocess.run(['sh', str(script_path)], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+                if expected_line is not None:
+                    lines = (data_dir / 'server.properties').read_text(encoding='utf-8').splitlines()
+                    self.assertIn(expected_line, lines)
+
+    def test_explicit_config_seed_reports_fixed_seed_deviation(self):
+        random_dir = self.root / 'rand-explicit'
+        identity = provision_world(random_dir)
+        (random_dir / 'world').mkdir()
+        doc = {'Version': {'Name': '1.20.4'}, 'WorldGenSettings': {'seed': identity['seed']},
+               'GameType': 0, 'Difficulty': 1, 'hardcore': 0, 'allowCommands': 0}
+        raw = bytes([10]) + text('') + nbt_compound({'Data': doc})
+        (random_dir / 'world' / 'level.dat').write_bytes(gzip.compress(raw))
+
+        # True random world with experiment.seed=None has zero deviations.
+        cfg_rand = validate_config({
+            'experiment': {'profile': 'paper_aligned', 'seed': None},
+            'runtime': {'mode': 'minecraft', 'lifecycle': 'paper_aligned', 'url': 'http://127.0.0.1:3001'},
+            'server': {'world_dir': str(random_dir / 'world'), 'require_fresh_world': True},
+            'workspace': {'provision': True}, 'observer': {'mode': 'llm'},
+        })
+        res_rand = inspect_environment(cfg_rand, run_id='run-rand')
+        self.assertEqual(res_rand['deviations'], [])
+
+        # Explicitly fixing experiment.seed flags fixed_seed even if marker says new_random.
+        cfg_fixed = validate_config({
+            'experiment': {'profile': 'paper_aligned', 'seed': identity['seed']},
+            'runtime': {'mode': 'minecraft', 'lifecycle': 'paper_aligned', 'url': 'http://127.0.0.1:3001'},
+            'server': {'world_dir': str(random_dir / 'world'), 'require_fresh_world': True},
+            'workspace': {'provision': True}, 'observer': {'mode': 'llm'},
+        })
+        res_fixed = inspect_environment(cfg_fixed, run_id='run-rand', resume=True)
+        self.assertEqual(res_fixed['deviations'], ['fixed_seed'])
+
+    def test_prepare_world_marker_never_stamps_fixed_seed_as_new_random(self):
+        import subprocess
+        import sys
+        repo_root = Path(__file__).resolve().parents[1]
+        run_paper = (repo_root / 'run-paper.sh').read_text(encoding='utf-8')
+        # Extract the Python snippet embedded in prepare_world_marker.
+        start = run_paper.index("<<'PYMARK'\n") + len("<<'PYMARK'\n")
+        end = run_paper.index("\nPYMARK", start)
+        snippet = run_paper[start:end]
+
+        def run_marker(seed_val, *, cfg_seed=None, props_seed='', env_seed='', env_origin=''):
+            case_dir = Path(tempfile.mkdtemp(dir=self.root))
+            world_dir = case_dir / 'world'
+            world_dir.mkdir()
+            doc = {'Version': {'Name': '1.20.4'}, 'WorldGenSettings': {'seed': seed_val},
+                   'GameType': 0, 'Difficulty': 1, 'hardcore': 0, 'allowCommands': 0}
+            raw = bytes([10]) + text('') + nbt_compound({'Data': doc})
+            (world_dir / 'level.dat').write_bytes(gzip.compress(raw))
+            (case_dir / 'server.properties').write_text(f'level-seed={props_seed}\n', encoding='utf-8')
+            cfg_path = case_dir / 'config.yaml'
+            cfg_path.write_text(
+                f"experiment:\n  profile: strict\n  seed: {'null' if cfg_seed is None else cfg_seed}\n",
+                encoding='utf-8',
+            )
+            env = {
+                'PATH': os.environ.get('PATH', '/usr/bin'),
+                'PYTHONPATH': str(repo_root / 'src'),
+                'MC_SEED': env_seed,
+                'MC_SEED_ORIGIN': env_origin,
+            }
+            proc = subprocess.run(
+                [sys.executable, '-c', snippet, str(world_dir), str(cfg_path)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            return json.loads((case_dir / '.harness-world.json').read_text(encoding='utf-8'))
+
+        # 1. Fixed seed=42 from server.properties or env must NEVER be new_random.
+        self.assertEqual(run_marker(42, props_seed='42', env_seed='42')['origin'], 'new_seeded')
+        self.assertEqual(run_marker(42, props_seed='42', env_seed='42', env_origin='new_random')['origin'], 'new_seeded')
+        # 2. Explicitly configured fixed seed in config.yaml -> new_seeded.
+        self.assertEqual(run_marker(987654321, cfg_seed=987654321)['origin'], 'new_seeded')
+        # 3. Blank MC_SEED + blank level-seed (Vanilla random generation) -> new_random.
+        self.assertEqual(run_marker(1234567890123456, props_seed='', env_seed='')['origin'], 'new_random')
+        # 4. prepare_deployment.py freshly generated random seed -> new_random.
+        self.assertEqual(
+            run_marker(-987654321012345, props_seed='-987654321012345',
+                       env_seed='-987654321012345', env_origin='new_random')['origin'],
+            'new_random',
+        )

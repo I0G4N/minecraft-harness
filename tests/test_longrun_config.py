@@ -44,6 +44,62 @@ class LongRunConfigurationTests(unittest.TestCase):
         self.assertTrue(template['agents']['paper_tight_interface'])
         self.assertTrue(template['agents']['paper_shell_cli'])
         self.assertTrue(template['agents']['paper_cli_output'])
+        self.assertTrue(template['experiment']['stop_on_success'])
+
+    def test_all_checked_in_configs_load_and_paper_defaults_hold(self):
+        configs_dir = Path(__file__).resolve().parents[1] / 'configs'
+        yaml_files = sorted(configs_dir.glob('*.yaml'))
+        self.assertEqual(len(yaml_files), 11, [p.name for p in yaml_files])
+        for path in yaml_files:
+            with self.subTest(config=path.name):
+                loaded = load_config(path)
+                self.assertIn('experiment', loaded)
+        defaults = validate_config({})
+        self.assertIsNone(defaults['experiment']['seed'])
+        self.assertTrue(defaults['experiment']['stop_on_success'])
+
+        paper_configs = [
+            'minecraft-paper-aligned.yaml',
+            'minecraft-paper-runner-20261022.yaml',
+            'minecraft-paper-replication-20261022.yaml',
+            'minecraft-paper-stable-20261022.yaml',
+            'minecraft-paper-whole-session.yaml',
+            'minecraft-paper-final-20261022.yaml',
+        ]
+        for name in paper_configs:
+            with self.subTest(paper_config=name):
+                cfg = load_config(configs_dir / name)
+                self.assertTrue(cfg['experiment']['stop_on_success'])
+                self.assertEqual(cfg['runtime']['viewer_ports'], {})
+                self.assertEqual(cfg['collaboration']['chat_delivery'], 'program_output')
+                self.assertEqual(cfg['runtime']['leftover_policy'], 'allow')
+                self.assertTrue(cfg['agents']['paper_single_program'])
+        final_cfg = load_config(configs_dir / 'minecraft-paper-final-20261022.yaml')
+        self.assertEqual(final_cfg['budgets']['max_web_calls'], 2000)
+
+    def test_paper_aligned_defaults_and_rejects_mismatched_interface_flags(self):
+        minimal = validate_config({
+            'experiment': {'profile': 'paper_aligned'},
+            'runtime': {'lifecycle': 'paper_aligned'},
+        })
+        self.assertEqual(minimal['collaboration']['chat_delivery'], 'program_output')
+        self.assertEqual(minimal['runtime']['leftover_policy'], 'allow')
+        self.assertTrue(minimal['agents']['paper_single_program'])
+
+        for override in (
+            {'collaboration': {'chat_delivery': 'events'}},
+            {'runtime': {'lifecycle': 'paper_aligned', 'leftover_policy': 'reset'}},
+            {'agents': {'paper_single_program': False}},
+        ):
+            payload = {
+                'experiment': {'profile': 'paper_aligned'},
+                'runtime': {'lifecycle': 'paper_aligned'},
+            }
+            for k, v in override.items():
+                payload.setdefault(k, {}).update(v)
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    validate_config(payload)
 
     def test_pi_alignment_limits_fail_before_start(self):
         invalid = [

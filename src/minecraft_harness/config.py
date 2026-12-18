@@ -11,7 +11,7 @@ import yaml
 
 
 DEFAULTS = {
-    "experiment": {"name": "minecraft", "task": "observe_only", "goal": "Observe the shared world and verify your observations.", "seed": 42,
+    "experiment": {"name": "minecraft", "task": "observe_only", "goal": "Observe the shared world and verify your observations.", "seed": None,
                    "profile": "strict", "stop_on_success": True},
     "agents": {"count": 4, "max_turns": 30, "context_chars": 48000, "max_no_progress_turns": 5, "paper_single_program": False, "paper_tight_interface": False, "paper_cli_output": False, "paper_shell_cli": False, "max_shell_output_bytes": 65536, "max_shell_timeout_s": 120, "default_shell_timeout_s": 120,
                "max_model_failures": 5, "max_event_failures": 5, "retry_base_s": 1, "retry_max_s": 30,
@@ -146,6 +146,16 @@ def validate_config(raw: dict) -> dict:
     experiment = result["experiment"]
     if experiment["profile"] not in {"strict", "paper_aligned"}:
         raise ValueError("experiment.profile must be strict or paper_aligned")
+    if experiment["profile"] == "paper_aligned":
+        raw_collab = raw.get("collaboration") if isinstance(raw.get("collaboration"), dict) else {}
+        raw_runtime = raw.get("runtime") if isinstance(raw.get("runtime"), dict) else {}
+        raw_agents = raw.get("agents") if isinstance(raw.get("agents"), dict) else {}
+        if "chat_delivery" not in raw_collab:
+            result["collaboration"]["chat_delivery"] = "program_output"
+        if "leftover_policy" not in raw_runtime:
+            rt["leftover_policy"] = "allow"
+        if "paper_single_program" not in raw_agents:
+            agents["paper_single_program"] = True
     for key in ("stop_on_success",):
         if type(experiment[key]) is not bool:
             raise ValueError("experiment." + key + " must be boolean")
@@ -402,6 +412,12 @@ def validate_config(raw: dict) -> dict:
                 "and runtime.lifecycle=paper_aligned")
         if server["save_interval_s"] != 300:
             raise ValueError("paper_aligned requires server.save_interval_s=300")
+        if result["collaboration"].get("chat_delivery") != "program_output":
+            raise ValueError("paper_aligned requires collaboration.chat_delivery='program_output'")
+        if rt.get("leftover_policy") != "allow":
+            raise ValueError("paper_aligned requires runtime.leftover_policy='allow'")
+        if agents.get("paper_single_program") is not True:
+            raise ValueError("paper_aligned requires agents.paper_single_program=true")
         if rt["mode"] == "minecraft":
             if not server["require_fresh_world"] or not server.get("world_dir"):
                 raise ValueError("paper_aligned requires verified fresh world evidence")

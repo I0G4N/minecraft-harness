@@ -719,11 +719,14 @@ prepare_world_marker() {
   local world_path
   world_path="$(resolve_world_path)"
   if [ ! -s "$(dirname "$world_path")/.harness-world.json" ]; then
-    PYTHONPATH="$H/src" "$PYTHON_BIN" - "$world_path" <<'PYMARK'
-import json, secrets, sys
+    PYTHONPATH="$H/src" "$PYTHON_BIN" - "$world_path" "$CONFIG" <<'PYMARK'
+import json, os, secrets, sys
 from pathlib import Path
-from minecraft_harness.environment import read_level
+from minecraft_harness.config import load_config
+from minecraft_harness.environment import read_level, read_properties
+
 world = Path(sys.argv[1])
+config_path = Path(sys.argv[2])
 marker = world.parent / ".harness-world.json"
 if marker.exists():
     raise SystemExit(0)
@@ -734,8 +737,30 @@ settings = data.get("WorldGenSettings") if isinstance(data.get("WorldGenSettings
 seed = settings.get("seed", data.get("RandomSeed"))
 if type(seed) is not int:
     raise SystemExit("generated level.dat has no integer seed; refusing to create a mismatching marker")
+
+cfg_seed = None
+if config_path.is_file():
+    cfg_seed = load_config(config_path).get("experiment", {}).get("seed")
+env_seed = (os.environ.get("MC_SEED") or "").strip()
+env_origin = (os.environ.get("MC_SEED_ORIGIN") or "").strip()
+props_path = world.parent / "server.properties"
+props_seed = read_properties(props_path).get("level-seed", "").strip() if props_path.is_file() else ""
+
+# Never certify a fixed seed (or hardcoded 42) as "new_random".
+# Only record "new_random" when no fixed seed was configured and either
+# Vanilla 1.20.4 freshly randomized an empty level-seed or prepare_deployment.py
+# generated a fresh random 64-bit seed (MC_SEED_ORIGIN=new_random).
+if cfg_seed is not None:
+    origin = "new_seeded"
+elif not env_seed and not props_seed:
+    origin = "new_random"
+elif env_origin == "new_random" and env_seed == str(seed) and seed != 42:
+    origin = "new_random"
+else:
+    origin = "new_seeded"
+
 marker.write_text(json.dumps({"schema_version": 1, "world_id": secrets.token_hex(16),
-                              "origin": "new_random", "seed": seed}, indent=2) + "\n")
+                              "origin": origin, "seed": seed}, indent=2) + "\n")
 marker.chmod(0o600)
 PYMARK
   fi

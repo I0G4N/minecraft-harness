@@ -47,6 +47,25 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\?|-|\?)([^}]*))?\}")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_AIRBAG_ENV_DEFAULTS = {
+    "PHYSICS_GUARD": "1",
+    "PATHFINDER_REJECTION_GUARD": "1",
+    "SOFT_RESET_ENABLED": "1",
+    "ATTACK_GUARD_MODE": "anti_kick",
+}
+
+
+def _resolve_airbag_env(
+    service_env: Mapping[str, str],
+    merged_env: Mapping[str, str],
+) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for key, default in _AIRBAG_ENV_DEFAULTS.items():
+        val = service_env.get(key)
+        if val is None or val == "":
+            val = merged_env.get(key)
+        resolved[key] = default if (val is None or val == "") else str(val)
+    return resolved
 
 
 class PodmanStackError(RuntimeError):
@@ -326,6 +345,7 @@ def _spawn_host_worker_launcher(
     worker_memory: str,
     viewer_port: int,
     nproc_limit: int = 256,
+    airbag_env: Mapping[str, str] | None = None,
     state_root: Path,
     engine: ContainerEngine,
     base_env: Mapping[str, str],
@@ -365,6 +385,7 @@ def _spawn_host_worker_launcher(
         "WORKER_MAX_MEMORY": worker_memory,
         "WORKER_NPROC_LIMIT": str(nproc_limit),
         "WORKER_HOST_SOCKET": str(sock_path),
+        **_resolve_airbag_env(airbag_env or {}, base_env),
     })
 
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -594,6 +615,7 @@ def stack_up(
                 or "256"
             )
             nproc_limit_val = int(nproc_limit_raw)
+            launcher_airbag_env = _resolve_airbag_env(launcher_env_cfg, merged_env)
 
             launcher_info = _spawn_host_worker_launcher(
                 index=index,
@@ -608,6 +630,7 @@ def stack_up(
                 worker_memory=worker_memory,
                 viewer_port=viewer_port_val,
                 nproc_limit=nproc_limit_val,
+                airbag_env=launcher_airbag_env,
                 state_root=state_root,
                 engine=resolved_engine,
                 base_env=merged_env,
@@ -619,6 +642,7 @@ def stack_up(
             #    connecting to host launcher via bind-mounted unix:///run/mc-launcher/worker.sock.
             bot_name = f"{project_name}-bot{index}"
             bot_env = _extract_env_dict(bot_svc.get("environment"))
+            bot_env.update(_resolve_airbag_env(bot_env, merged_env))
             bot_env["WORKER_ENDPOINTS_JSON"] = json.dumps(
                 {player: {"endpoint": "unix:///run/mc-launcher/worker.sock", "token": worker_token}},
                 separators=(",", ":"),

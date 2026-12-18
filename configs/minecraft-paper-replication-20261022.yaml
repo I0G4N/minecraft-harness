@@ -55,11 +55,8 @@ runtime:
     player2: BOT2_ADMIN_TOKEN
     player3: BOT3_ADMIN_TOKEN
     player4: BOT4_ADMIN_TOKEN
-  viewer_ports:
-    player1: 3105
-    player2: 3106
-    player3: 3107
-    player4: 3108
+  # Viewer is disabled by default for security; use the Dashboard 3D World Map.
+  viewer_ports: {}
 server:
   world_dir: ../infra/server-data/world
   managed_container: minecraft-paper-server

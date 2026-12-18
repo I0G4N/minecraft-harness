@@ -203,7 +203,7 @@ def inspect_environment(config: dict, *, run_id: str, resume=False) -> dict:
             'server_properties_whitelist_version': 1,
             'properties_sha256': hashlib.sha256(_read_regular(properties_path, 1024 ** 2)).hexdigest(),
             'level_dat_sha256': hashlib.sha256(_read_regular(world / 'level.dat', 16 * 1024 ** 2)).hexdigest(),
-            'deviations': ['fixed_seed'] if paper and identity['origin'] != 'new_random' else [], 'operator_only': True}
+            'deviations': ['fixed_seed'] if paper and (identity['origin'] != 'new_random' or expected is not None) else [], 'operator_only': True}
 
 
 def provision_world(data_dir: Path, *, seed: int | None = None, properties_template: Path | None = None) -> dict:

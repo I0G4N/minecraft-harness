@@ -45,6 +45,16 @@ _STATIC_IDENTITY_HOST = 10
 _STATIC_WORKER_HOST = 11
 _STATIC_SERVER_HOST = 10
 
+# Configurable Mineflayer stability airbags (default ON / anti_kick for long-run
+# resilience; overridable to 0 / off for strict published-Mineflayer ablations).
+DEFAULT_AIRBAG_ENV = {
+    "PHYSICS_GUARD": "1",
+    "PATHFINDER_REJECTION_GUARD": "1",
+    "SOFT_RESET_ENABLED": "1",
+    "ATTACK_GUARD_MODE": "anti_kick",
+}
+VALID_ATTACK_GUARD_MODES = frozenset({"anti_kick", "off"})
+
 # Legacy static subnets used when --slot is not specified.
 _STATIC_WORKER_SUBNETS = {
     1: "172.24.0.0/16",
@@ -178,7 +188,57 @@ def _ip(subnet: str, host: int) -> str:
 
 def random_world_seed() -> int:
     """Return a fresh random signed 64-bit world seed (arXiv:2610.22319v1 §2)."""
-    return secrets.randbits(63)
+    return secrets.randbits(64) - 2 ** 63
+
+
+def _airbag_compose_env(
+    *,
+    physics_guard: bool | None = None,
+    pathfinder_rejection_guard: bool | None = None,
+    soft_reset_enabled: bool | None = None,
+    attack_guard_mode: str | None = None,
+) -> dict[str, str]:
+    if attack_guard_mode is not None and attack_guard_mode not in VALID_ATTACK_GUARD_MODES:
+        raise DeploymentGenerationError(
+            "attack_guard_mode must be 'anti_kick' or 'off'")
+    for label, value in (
+        ("physics_guard", physics_guard),
+        ("pathfinder_rejection_guard", pathfinder_rejection_guard),
+        ("soft_reset_enabled", soft_reset_enabled),
+    ):
+        if value is not None and type(value) is not bool:
+            raise DeploymentGenerationError(f"{label} must be a boolean or None")
+    return {
+        "PHYSICS_GUARD": ("1" if physics_guard else "0") if physics_guard is not None else "${PHYSICS_GUARD:-1}",
+        "PATHFINDER_REJECTION_GUARD": ("1" if pathfinder_rejection_guard else "0") if pathfinder_rejection_guard is not None else "${PATHFINDER_REJECTION_GUARD:-1}",
+        "SOFT_RESET_ENABLED": ("1" if soft_reset_enabled else "0") if soft_reset_enabled is not None else "${SOFT_RESET_ENABLED:-1}",
+        "ATTACK_GUARD_MODE": attack_guard_mode if attack_guard_mode is not None else "${ATTACK_GUARD_MODE:-anti_kick}",
+    }
+
+
+def _airbag_literal_env(
+    *,
+    physics_guard: bool | None = None,
+    pathfinder_rejection_guard: bool | None = None,
+    soft_reset_enabled: bool | None = None,
+    attack_guard_mode: str | None = None,
+) -> dict[str, str]:
+    if attack_guard_mode is not None and attack_guard_mode not in VALID_ATTACK_GUARD_MODES:
+        raise DeploymentGenerationError(
+            "attack_guard_mode must be 'anti_kick' or 'off'")
+    for label, value in (
+        ("physics_guard", physics_guard),
+        ("pathfinder_rejection_guard", pathfinder_rejection_guard),
+        ("soft_reset_enabled", soft_reset_enabled),
+    ):
+        if value is not None and type(value) is not bool:
+            raise DeploymentGenerationError(f"{label} must be a boolean or None")
+    return {
+        "PHYSICS_GUARD": DEFAULT_AIRBAG_ENV["PHYSICS_GUARD"] if physics_guard is None else ("1" if physics_guard else "0"),
+        "PATHFINDER_REJECTION_GUARD": DEFAULT_AIRBAG_ENV["PATHFINDER_REJECTION_GUARD"] if pathfinder_rejection_guard is None else ("1" if pathfinder_rejection_guard else "0"),
+        "SOFT_RESET_ENABLED": DEFAULT_AIRBAG_ENV["SOFT_RESET_ENABLED"] if soft_reset_enabled is None else ("1" if soft_reset_enabled else "0"),
+        "ATTACK_GUARD_MODE": DEFAULT_AIRBAG_ENV["ATTACK_GUARD_MODE"] if attack_guard_mode is None else attack_guard_mode,
+    }
 
 
 def _load_yaml(value: dict[str, Any] | str | Path) -> dict[str, Any]:
@@ -267,6 +327,10 @@ def render_compose(
     slot_base: int | None = None,
     uid: int | None = None,
     bind_host: str = "127.0.0.1",
+    physics_guard: bool | None = None,
+    pathfinder_rejection_guard: bool | None = None,
+    soft_reset_enabled: bool | None = None,
+    attack_guard_mode: str | None = None,
 ) -> dict[str, Any]:
     """Return a hardened Compose document for ``agents`` players.
 
@@ -286,6 +350,12 @@ def render_compose(
     if engine not in {"docker", "podman"}:
         raise DeploymentGenerationError("engine must be 'docker' or 'podman'")
     mode = resolve_mode(agents, mode, allow_paper_scale=allow_paper_scale)
+    airbag_env = _airbag_compose_env(
+        physics_guard=physics_guard,
+        pathfinder_rejection_guard=pathfinder_rejection_guard,
+        soft_reset_enabled=soft_reset_enabled,
+        attack_guard_mode=attack_guard_mode,
+    )
     resolved_slot_base = slot_base
     if resolved_slot_base is None and slot is not None:
         resolved_slot_base = slot_base_port(slot, uid=uid)
@@ -381,6 +451,7 @@ def render_compose(
             launcher_environment["WORKER_MC_HOST"] = identity_ip
             launcher_environment["WORKER_VIEWER_PORT"] = str(v_port)
             launcher_environment["WORKER_IP"] = worker_ip
+            launcher_environment.update(airbag_env)
             launcher["networks"] = ["control"]
             launcher["depends_on"] = [f"identity{index}"]
             launcher["restart"] = "unless-stopped"
@@ -401,6 +472,7 @@ def render_compose(
                     "WORKER_VIEWER_PORT": str(v_port),
                     "WORKER_MAX_MEMORY": "4g",
                     "WORKER_IP": worker_ip,
+                    **airbag_env,
                 }
             }
 
@@ -436,6 +508,7 @@ def render_compose(
             {player: {"endpoint": endpoint, "token": f"${{WORKER{index}_TOKEN}}"}},
             separators=(",", ":"))
         _bot_mode_environment(bot_environment, mode)
+        bot_environment.update(airbag_env)
         bot["restart"] = "unless-stopped"
         rendered["services"][f"bot{index}"] = bot
 
@@ -499,6 +572,10 @@ def render_config(
     slot_base: int | None = None,
     uid: int | None = None,
     bind_host: str = "127.0.0.1",
+    physics_guard: bool | None = None,
+    pathfinder_rejection_guard: bool | None = None,
+    soft_reset_enabled: bool | None = None,
+    attack_guard_mode: str | None = None,
 ) -> dict[str, Any]:
     """Return a validated config for the same exact-N deployment."""
     validate_agent_count(agents)
@@ -595,6 +672,10 @@ def render_env(
     slot: int | None = None,
     slot_base: int | None = None,
     bind_host: str = "127.0.0.1",
+    physics_guard: bool | None = None,
+    pathfinder_rejection_guard: bool | None = None,
+    soft_reset_enabled: bool | None = None,
+    attack_guard_mode: str | None = None,
 ) -> str:
     """Return a token-bearing .env document for exactly ``agents`` player bots.
 
@@ -605,7 +686,14 @@ def render_env(
     validate_agent_count(agents)
     validate_project(project)
     validate_slot(slot)
-    resolved_seed = random_world_seed() if seed is None else seed
+    airbag_env = _airbag_literal_env(
+        physics_guard=physics_guard,
+        pathfinder_rejection_guard=pathfinder_rejection_guard,
+        soft_reset_enabled=soft_reset_enabled,
+        attack_guard_mode=attack_guard_mode,
+    )
+    random_seed = seed is None
+    resolved_seed = random_world_seed() if random_seed else seed
     if type(resolved_seed) is not int or not -(2 ** 63) <= resolved_seed < 2 ** 63:
         raise DeploymentGenerationError("seed must be null or a signed 64-bit integer")
     for label, value in (("server_data_dir", str(server_data_dir)),
@@ -626,6 +714,7 @@ def render_env(
     values: list[tuple[str, str]] = [
         ("ACCEPT_EULA", "true" if accept_eula else "false"),
         ("MC_SEED", str(resolved_seed)),
+        ("MC_SEED_ORIGIN", "new_random" if random_seed else "new_seeded"),
         ("MC_SERVER_CONTAINER", server_container or f"{project}-server"),
         ("HARNESS_PROJECT", project),
         ("BIND_HOST", bind_host),
@@ -636,6 +725,7 @@ def render_env(
         ("JAVA_IMAGE", "eclipse-temurin:17-jre-jammy"),
         ("NODE_IMAGE", "node:22-bookworm-slim"),
         ("WORKER_SANDBOX_IMAGE", WORKER_SANDBOX_IMAGE),
+        *airbag_env.items(),
     ]
     if engine in {"docker", "podman"}:
         values.append(("CONTAINER_ENGINE", engine))

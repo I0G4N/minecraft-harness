@@ -92,8 +92,8 @@ supervision:
   shutdown_timeout_s: 60
 budgets:
   wall_time_minutes: 2160
-  total_model_calls: null
-  max_cost_usd: null
+  total_model_calls: 30000
+  max_cost_usd: 1500.0
   max_input_tokens: 250000
   prices_per_million:
     input: 0.3

@@ -1,4 +1,13 @@
-# 实现与验证状态
+# Implementation & Validation Status
+
+> **Current baseline (`feat/phase0-phase1-podman-hardening` + `arXiv:2610.22319v1` alignment):**
+> - **Hardened runtime & security:** Rootless Podman 3.4.4 + Docker support (`podman_stack.py`, `podman-wt-env` slots, Slurm `cpu` compatible), `AF_UNIX` + `SO_PEERCRED` Pi IPC, zero `models.json`, stdin secret envelope (`HARNESS_RUNNER_SECRETS_STDIN`), 5-line on-demand `pi_runtime/prctl_guard.c`, host-only `runners/<agent>.log`, viewer default-OFF (`viewer_ports: {}`), `identity1..N` isolated off `control`.
+> - **Paper alignment:** Mojang Vanilla 1.20.4 restored to `view-distance=10`/`simulation-distance=10` with inert `spigot.yml` removed; true random 64-bit world seed by default; `stop_on_success: true` across paper configs (all 11/11 `configs/*.yaml` pass `load_config()`); published `mineflayer-pathfinder@2.4.5` unmodified by default (`PATCH_PATHFINDER=0`); toggleable stability airbags (`PHYSICS_GUARD`, `PATHFINDER_REJECTION_GUARD`, `SOFT_RESET_ENABLED`, `ATTACK_GUARD_MODE`); unified `~/memory/private` + `~/memory/team` filesystem memory; Observer §2.1 coding-agent parity (RO `/memory/team`, 95% auto-rotation, `observer.peek_updates`, wired `broken_tool`/`quota_ceiling` hooks); `[Free the End]` server-log win authority; fixed Fig. 12/13/13-milestone metrics and multi-dimension 3D world rendering (Overworld/Nether/The End).
+> - **Authoritative living docs:** [`README.md`](README.md), [`PAPER_ALIGNMENT.md`](PAPER_ALIGNMENT.md), [`PI_METHOD_ALIGNMENT.md`](PI_METHOD_ALIGNMENT.md), [`DASHBOARD.md`](DASHBOARD.md), [`infra/README.md`](infra/README.md). Historical October 2026 audit/smoke reports are archived in [`docs/archive/`](docs/archive/README.md).
+
+---
+
+## Historical Log (October 2026)
 
 日期：2026-10-21；分支：`harness_embodiment_v1`。论文实验框架已实现，完整单元/集成与隔离短测通过。**原冻结一小时脚本验收为 failed：14/16 运行检查通过，最终导出/报告在仍开启 tracemalloc 时超过夹具的 45 秒等待。**已定位并只修测试仪器，同一冻结框架的完整账本重放和独立收尾补证通过；不将原一小时改写为通过。真实 Vanilla 单 Agent 已通过（见下文），4 Agent paper_aligned、付费模型能力实验和日尺度运行仍未建立通过证据。
 
@@ -7,7 +16,7 @@
 - 玩家和 Observer 都使用真实 Pi coding-agent CLI（`runtime.runner_runtime: pi`，RPC 模式）：Pi 负责 loop/session/context/compaction；玩家工具为 built-in read/write/edit/bash + memory/web extension，游戏只经 `mc exec --file`；Observer 使用只读 `records_read/evidence_read/observer_report/infra_issue`，无 bash/mc/team-memory/broker。Python 只保留 Supervisor、ledger、budget、Minecraft gateway 和 python-mode 回退。下一轮 `minecraft-paper-runner-20261022.yaml` 已切 `runner_runtime: pi` + container。`pi_runtime` 依赖 pin 到 1.4.0，首次部署需 `npm ci --prefix pi_runtime`。
 - 内部仍保留 Python runtime 的 Pi 风格 context projection / compaction / branch summary / effect sandwich：工具先写 `tool_intent`（仅参数 SHA256），崩溃后 `tool_effect_unknown` 且不重放；团队记忆 FTS5 ranked `memory_search`。这些只在 `runner_runtime=python` 或 Observer 路径使用。
 - 长程稳定性：单玩家 model/infra 失败按 `agent_failure_policy=isolate` 记录 `agent_degraded` 并继续；Observer 失败默认 `observer_degraded` 降级；pause 不再消耗 wall budget；web 调用受 `budgets.max_web_calls` 限制；runner RPC 有默认超时；Compose 的 identity/launcher/bot 使用 `unless-stopped`；runner 重启加载 `run_dir/source-snapshot` 冻结源码。runner-mode Observer 通过 ledger 重要事件在 ≤1 s 内唤醒 review。
-- 验证：Python **762 passed, 3 skipped, 734 subtests**；Pi/Observer 定向 **196 passed / 119 subtests**（含真实 Pi CLI host e2e、memory/web extension、fixture observer bridge/RPC、session/artifact retention）；Node **51 passed**。**本窗口已跑真实 DeepSeek 的 host + container Pi credential smoke**（synthetic Minecraft runtime；见 REAL_SMOKE_2026-10-23.md）：host 15/15 model/tool、container 13/13 model + 15/15 tool，均无 token/key 泄漏；3 个 Docker-gated 完整 compose 测试仍 skipped；已跑 6-agent 真实 Minecraft 全栈 smoke（6/6 runtime_ready，40/40 model，52/51 tools，0 infrastructure_error），详见 SIX_AGENT_SMOKE_2026-10-23.md。`run-paper.sh --prepare` 现在会在 compose up 之前检查**两个** Pi extension（`minecraft-tools.js` + `observer-tools.js`），并跑一次无启动容器镜像 probe（Node ≥ 22 / Pi CLI / 两扩展 / Python imports，`docker run --rm --network none`）；Docker 不可用时只报告并拒绝启动。`final11` 已停止并归档（旧 Supervisor 退出、compose down，run 目录保留）；6-agent smoke 已完成。`run-paper.sh` 默认只 prepare，`--start` 才启动。
+- 验证：Python **762 passed, 3 skipped, 734 subtests**；Pi/Observer 定向 **196 passed / 119 subtests**（含真实 Pi CLI host e2e、memory/web extension、fixture observer bridge/RPC、session/artifact retention）；Node **51 passed**。**本窗口已跑真实 DeepSeek 的 host + container Pi credential smoke**（synthetic Minecraft runtime；见 `docs/archive/REAL_SMOKE_2026-10-23.md`）：host 15/15 model/tool、container 13/13 model + 15/15 tool，均无 token/key 泄漏；3 个 Docker-gated 完整 compose 测试仍 skipped；已跑 6-agent 真实 Minecraft 全栈 smoke（6/6 runtime_ready，40/40 model，52/51 tools，0 infrastructure_error），详见 `docs/archive/SIX_AGENT_SMOKE_2026-10-23.md`。`run-paper.sh --prepare` 现在会在 compose up 之前检查 Pi extensions 并跑一次无启动容器镜像 probe。`final11` 已停止并归档；6-agent smoke 已完成。`run-paper.sh` 默认只 prepare，`--start` 才启动。
 - 详细设计、偏差与验收命令见 [PI_METHOD_ALIGNMENT.md](PI_METHOD_ALIGNMENT.md) 第 9 节。
 
 ## 2026-10-21 真实模型复核与修复（独立运行）
@@ -125,7 +134,7 @@
 - Pi session/artifact retention：session 启动剪枝/活跃超限轮转，artifact 共享预算超限转 metadata-only；paper run 配置 1 GB/8 GB。
 - Observer：`runner_runtime=pi` 时改用 `pi_observer_runner.py` + observer 只读 tool bridge/ServiceHub RPC，Python ObserverAgent 仅作回退。
 - 安全审计 F1–F6 已修（PID1 env、artifact grant 所有权、viewed-event 证据、report key 注入、bridge 错误泄漏、infra issue id/kinds）。
-- 验证：762 passed / 3 skipped / 734 subtests；Pi/Observer 定向 196 passed / 119 subtests。本窗口真实 DeepSeek host+container Pi credential smoke 均通过（synthetic runtime；见 REAL_SMOKE_2026-10-23.md）；3 个 Docker-gated 完整 compose 测试仍 skipped；已跑 6-agent 真实 Minecraft 全栈 smoke（6/6 runtime_ready，40/40 model，52/51 tools，0 infrastructure_error），详见 SIX_AGENT_SMOKE_2026-10-23.md。`run-paper.sh --prepare` 新增无启动镜像 probe：要求两个 Pi extension，检查 Node ≥ 22 / Pi CLI / Python imports，Docker 不可用或 probe 失败即拒绝 `--start`。
+- 验证：762 passed / 3 skipped / 734 subtests；Pi/Observer 定向 196 passed / 119 subtests。本窗口真实 DeepSeek host+container Pi credential smoke 均通过（synthetic runtime；见 `docs/archive/REAL_SMOKE_2026-10-23.md`）；3 个 Docker-gated 完整 compose 测试仍 skipped；已跑 6-agent 真实 Minecraft 全栈 smoke（6/6 runtime_ready，40/40 model，52/51 tools，0 infrastructure_error），详见 `docs/archive/SIX_AGENT_SMOKE_2026-10-23.md`。`run-paper.sh --prepare` 新增无启动镜像 probe：要求 Pi extension，检查 Node ≥ 22 / Pi CLI / Python imports，容器引擎不可用或 probe 失败即拒绝 `--start`。
 
 ### 已知残余与未验证（2026-10-23，accepted / 后续 task）
 
@@ -175,7 +184,7 @@
   memory peak ~1.40 GiB；ledger +4.7 MB、run dir +68.7 MB / 5min。
 - 链路发现：provider latency 是模型链主因；tool 长尾来自 Minecraft program；运行中
   player1 停止后 heartbeat watcher 仍反复记录 timeout（已修复为 finished 后退出）。
-- 报告：[EIGHT_AGENT_PAPER_PERF_2026-10-23.md](EIGHT_AGENT_PAPER_PERF_2026-10-23.md)
+- 报告：[docs/archive/EIGHT_AGENT_PAPER_PERF_2026-10-23.md](docs/archive/EIGHT_AGENT_PAPER_PERF_2026-10-23.md)
 
 
 ## 2026-10-23 8-agent fixes / optimization
@@ -186,8 +195,7 @@
   `Budget.recover_all_pending()`，按 unknown usage 保守计费并清空，新增测试。
 - Pi model proxy 复用每个 runner 的 `httpx.Client`/连接池（含 UDS forwarder），
   减少每轮模型调用的连接握手开销。
-- server 增加 `spigot.yml`（`moved-too-quickly-multiplier=100`），降低 8-agent
-  并发下 Mineflayer 移动被 `invalid_player_movement` kick 的概率；镜像已重建。
+- *(Historical note — later removed because Mojang Vanilla `server.jar` ignores Spigot config)* 曾添加 `spigot.yml`（现已 `git rm` 移除，详见 `PAPER_ALIGNMENT.md`）。
 - 8-agent 2 分钟复测：8/8 ready、9 runners、157/153 model、181/176 tools、
   **0 bot kick、0 heartbeat timeout、pending {}**、0 infrastructure_error；
   recheck model p50 1.31s / p95 4.17s / max 7.84s（此前 5min run 为 1.64/5.83/18.19，
@@ -286,7 +294,7 @@
 
 ## 2026-10-23 端到端链路审查
 
-- 详见 [CHAIN_AUDIT_2026-10-23.md](CHAIN_AUDIT_2026-10-23.md)。
+- 详见 [docs/archive/CHAIN_AUDIT_2026-10-23.md](docs/archive/CHAIN_AUDIT_2026-10-23.md)。
 - 额外修复：run_dir 过长导致 broker Docker socket `AF_UNIX path too long`；
   `run-paper.sh` preflight 与 `SubmissionBroker` 均提前拒绝 >107 字节的 socket 路径，
   新增 `tests/test_broker_paths.py`。
@@ -342,8 +350,7 @@
 - 服务器调优（研究环境，非 paper 规则变更）：
   - `server.properties`: `network-compression-threshold=-1`
     （本地研究网络；避免 Mineflayer codec 异常）；
-  - `spigot.yml`: `moved-too-quickly-multiplier=1000.0`、
-    `moved-wrongly-threshold=1.0`，保留检查但给研究 bot 余量；
+  - *(Historical note — later removed)* 曾写入 `spigot.yml`，后确认 Vanilla 1.20.4 服务端完全忽略该文件并已删除；
   - 重建 `minecraft-harness-server:1.20.4-research`，新 image ID
     `sha256:634b270f...`。
 - 5 分钟 fresh-world 对照：**3 次 kick、0 DecoderException、0 moved-too-quickly
@@ -393,7 +400,7 @@
 - 修复：bot/identity/launcher/server `pids_limit` 从 64/128 提升到 **256**；
   worker memory 已提升到 4g、guardian 2 GiB；server 8g/Java 3G heap；
   Supervisor 8g。下一轮 run 验证。
-- root 清理后约 5.4 GB 可用；实验资源路径全部在 `/ssd_data/caizihao`，
+- root 清理后约 5.4 GB 可用；实验资源路径统一见 `RESOURCE_PATHS.md`（不再硬编码个人目录），
   Docker data-root 仍为共享 `/var/lib/docker`（迁移需维护窗口）。
 
 
@@ -428,7 +435,7 @@
 
 ## 2026-10-25 P0: pathfinder patches + rejection boundary + nonfinite quiesce
 
-Implemented the three P0 items from `DSH_MC_AGENT_COMPARISON.md`:
+Implemented the three P0 items from `docs/archive/DSH_MC_AGENT_COMPARISON.md` (note: `patch-pathfinder.mjs` is now OFF by default unless `PATCH_PATHFINDER=1`, matching `arXiv:2610.22319v1 §7`):
 
 - `bot_runtime/scripts/patch-pathfinder.mjs`: idempotent patch for
   `mineflayer-pathfinder@2.4.5` (collision-aware `canStraightLine`, no diagonal
@@ -529,7 +536,7 @@ Validation (same 8-agent paper-aligned config, fresh seed-42 worlds):
   unavailable), so one clean production image build is pending; archived
   `p8-f3-01/events.sqlite3` failed SQLite integrity on re-analysis (its
   run-time analysis JSON is intact).
-- Full report: `P1_SOFT_RESET_REPORT_2026-10-25.md`.
+- Full report: `docs/archive/P1_SOFT_RESET_REPORT_2026-10-25.md`.
 
 ## 2026-10-25 follow-up: moved-too-quickly warnings + program error rate
 
@@ -559,7 +566,7 @@ Two P1 validation residuals were investigated and fixed/characterised:
 - Validation: `p8-p1-dig-04` (loop-guard fix, 20 min): 518 programs, 37 failed
   (7.1%), 0 instrumentation SyntaxErrors, 2 fallbacks (already-invalid
   originals), 0 hard restarts, 0 kicks. `p8-p1-dig-05` (both client-side guards,
-  20 min) results are in `P1_SOFT_RESET_REPORT_2026-10-25.md` §9.
+  20 min) results are in `docs/archive/P1_SOFT_RESET_REPORT_2026-10-25.md` §9.
 - Analyses: `mc-logs/.p1-analysis/moved-too-quickly-forensics.md`,
   `mc-logs/.p1-analysis/loop-guard-fix-analysis.md`.
 

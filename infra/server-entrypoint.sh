@@ -6,10 +6,15 @@ if [ "${ACCEPT_EULA:-false}" != "true" ]; then
 fi
 if [ ! -f /data/server.properties ]; then
     cp /opt/minecraft/server.properties /data/server.properties
-    case "${MC_SEED:-42}" in
-        ''|*[!0-9-]*) echo 'MC_SEED must be a signed integer' >&2; exit 64 ;;
-    esac
-    printf '\nlevel-seed=%s\n' "${MC_SEED:-42}" >> /data/server.properties
+    if [ -n "${MC_SEED:-}" ]; then
+        case "$MC_SEED" in
+            '-'|*[!0-9-]*|?*-*) echo 'MC_SEED must be a signed integer or empty for a random world seed' >&2; exit 64 ;;
+        esac
+        printf '\nlevel-seed=%s\n' "$MC_SEED" >> /data/server.properties
+    else
+        # Empty level-seed delegates true 64-bit random seed generation to Vanilla 1.20.4.
+        printf '\nlevel-seed=\n' >> /data/server.properties
+    fi
     if [ -n "${MAX_PLAYERS:-}" ]; then
         case "$MAX_PLAYERS" in
             ''|*[!0-9]*) echo 'MAX_PLAYERS must be a positive integer' >&2; exit 64 ;;
@@ -21,9 +26,6 @@ if [ ! -f /data/server.properties ]; then
             printf 'max-players=%s\n' "$MAX_PLAYERS" >> /data/server.properties
         fi
     fi
-fi
-if [ ! -f /data/spigot.yml ] && [ -f /opt/minecraft/spigot.yml ]; then
-    cp /opt/minecraft/spigot.yml /data/spigot.yml
 fi
 printf 'eula=true\n' > /data/eula.txt
 control=${HARNESS_CONTROL_DIR:-/tmp/harness-control}

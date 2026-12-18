@@ -106,6 +106,14 @@ def _parser() -> argparse.ArgumentParser:
                         help="shared Minecraft server data directory")
     parser.add_argument("--seed", type=int, default=None,
                         help="MC_SEED written to the environment file (default: fresh random 64-bit integer)")
+    parser.add_argument("--physics-guard", choices=("0", "1"), default=None,
+                        help="override PHYSICS_GUARD airbag toggle (default: 1)")
+    parser.add_argument("--pathfinder-rejection-guard", choices=("0", "1"), default=None,
+                        help="override PATHFINDER_REJECTION_GUARD airbag toggle (default: 1)")
+    parser.add_argument("--soft-reset-enabled", choices=("0", "1"), default=None,
+                        help="override SOFT_RESET_ENABLED airbag toggle (default: 1)")
+    parser.add_argument("--attack-guard-mode", choices=("anti_kick", "off"), default=None,
+                        help="override ATTACK_GUARD_MODE airbag toggle (default: anti_kick)")
     parser.add_argument("--wall-minutes", type=float, default=None,
                         help="optional budgets.wall_time_minutes override")
     parser.add_argument("--max-calls", type=int, default=None,
@@ -186,6 +194,12 @@ def main(argv=None) -> int:
             slot_base=wt_slot_base,
             bind_host=bind_host,
         )
+        physics_guard = None if args.physics_guard is None else (args.physics_guard == "1")
+        pathfinder_rejection_guard = (
+            None if args.pathfinder_rejection_guard is None else (args.pathfinder_rejection_guard == "1")
+        )
+        soft_reset_enabled = None if args.soft_reset_enabled is None else (args.soft_reset_enabled == "1")
+
         compose_data = render_compose(
             compose_template, agents, project, mode,
             allow_paper_scale=args.allow_paper_scale,
@@ -194,6 +208,10 @@ def main(argv=None) -> int:
             slot=slot,
             slot_base=wt_slot_base,
             bind_host=bind_host,
+            physics_guard=physics_guard,
+            pathfinder_rejection_guard=pathfinder_rejection_guard,
+            soft_reset_enabled=soft_reset_enabled,
+            attack_guard_mode=args.attack_guard_mode,
         )
         environment_text = render_env(
             agents, project, server_data_dir=server_data, seed=args.seed,
@@ -203,6 +221,10 @@ def main(argv=None) -> int:
             slot=slot,
             slot_base=wt_slot_base,
             bind_host=bind_host,
+            physics_guard=physics_guard,
+            pathfinder_rejection_guard=pathfinder_rejection_guard,
+            soft_reset_enabled=soft_reset_enabled,
+            attack_guard_mode=args.attack_guard_mode,
         )
         config_text = render_yaml(config_data)
         compose_text = render_yaml(compose_data)

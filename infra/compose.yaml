@@ -6,6 +6,7 @@ x-bot: &bot
     dockerfile: infra/bot.Dockerfile
     args:
       NODE_IMAGE: ${NODE_IMAGE:-node:22-bookworm-slim}
+      PATCH_PATHFINDER: ${PATCH_PATHFINDER:-0}
   image: minecraft-harness-bot:local
   read_only: true
   cap_drop: [ALL]
@@ -42,6 +43,10 @@ x-bot-environment: &bot-environment
   MAX_EVENT_BYTES: "8388608"
   MAX_RETAINED_EXECUTIONS: "128"
   MAX_RESPONSE_BYTES: "4194304"
+  PHYSICS_GUARD: ${PHYSICS_GUARD:-1}
+  PATHFINDER_REJECTION_GUARD: ${PATHFINDER_REJECTION_GUARD:-1}
+  SOFT_RESET_ENABLED: ${SOFT_RESET_ENABLED:-1}
+  ATTACK_GUARD_MODE: ${ATTACK_GUARD_MODE:-anti_kick}
 
 services:
   server:
@@ -55,7 +60,7 @@ services:
     image: minecraft-harness-server:1.20.4-local
     environment:
       ACCEPT_EULA: ${ACCEPT_EULA:-false}
-      MC_SEED: ${MC_SEED:-42}
+      MC_SEED: ${MC_SEED:-}
     volumes: ["${SERVER_DATA_DIR:-./server-data}:/data"]
     # Bots reach server:25565 on their internal game network. Host gameplay
     # would require a separate, explicitly provisioned fixed game relay.

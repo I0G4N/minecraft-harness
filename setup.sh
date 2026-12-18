@@ -97,12 +97,16 @@ if $INSTALL; then
   fi
 
   # Safe supply-chain install: always disable arbitrary npm lifecycle scripts and
-  # invoke only the audited local shim/patch scripts explicitly.
+  # invoke only audited local scripts explicitly. Published mineflayer-pathfinder
+  # stays unmodified by default (arXiv:2610.22319v1 §7); set PATCH_PATHFINDER=1
+  # only to opt into the experimental pathfinder patch.
   if [ ! -d bot_runtime/node_modules ]; then
     npm --prefix bot_runtime ci --ignore-scripts --no-audit --no-fund
   fi
   node bot_runtime/scripts/canvas-shim.mjs
-  node bot_runtime/scripts/patch-pathfinder.mjs
+  if [ "${PATCH_PATHFINDER:-0}" = "1" ]; then
+    PATCH_PATHFINDER=1 node bot_runtime/scripts/patch-pathfinder.mjs --root "$ROOT/bot_runtime" --apply
+  fi
 
   if [ -f pi_runtime/package-lock.json ] && [ ! -d pi_runtime/node_modules ]; then
     npm --prefix pi_runtime ci --ignore-scripts --no-audit --no-fund

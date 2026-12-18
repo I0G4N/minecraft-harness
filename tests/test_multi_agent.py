@@ -281,6 +281,11 @@ class ConfigAndEnvironmentRenderingTests(unittest.TestCase):
         self.assertEqual(lines["HARNESS_PROJECT"], "mc-dynamic-6")
         self.assertEqual(lines["MC_SERVER_CONTAINER"], "mc-dynamic-6-server")
         self.assertEqual(lines["MC_SEED"], "123")
+        self.assertEqual(lines["MC_SEED_ORIGIN"], "new_seeded")
+        self.assertEqual(lines["PHYSICS_GUARD"], "1")
+        self.assertEqual(lines["PATHFINDER_REJECTION_GUARD"], "1")
+        self.assertEqual(lines["SOFT_RESET_ENABLED"], "1")
+        self.assertEqual(lines["ATTACK_GUARD_MODE"], "anti_kick")
         self.assertNotIn("DEEPSEEK_API_KEY", lines)
         worker_tokens = [lines[f"WORKER{i}_TOKEN"] for i in range(1, 7)]
         bot_tokens = [lines[f"BOT{i}_ADMIN_TOKEN"] for i in range(1, 7)]
@@ -292,6 +297,34 @@ class ConfigAndEnvironmentRenderingTests(unittest.TestCase):
             self.assertEqual(set(parsed), {f"player{index}"})
         self.assertNotIn("WORKER7_TOKEN", lines)
         self.assertNotIn("BOT7_ADMIN_TOKEN", lines)
+
+    def test_env_and_compose_support_airbag_toggles_and_random_seed_origin(self):
+        text = render_env(
+            2, "mc-airbag", server_data_dir="/tmp/mc-server", uid=1000, gid=1000,
+            physics_guard=False, pathfinder_rejection_guard=False,
+            soft_reset_enabled=False, attack_guard_mode="off",
+        )
+        lines = dict(line.split("=", 1) for line in text.splitlines()
+                     if line and not line.startswith("#"))
+        self.assertEqual(lines["MC_SEED_ORIGIN"], "new_random")
+        self.assertEqual(lines["PHYSICS_GUARD"], "0")
+        self.assertEqual(lines["PATHFINDER_REJECTION_GUARD"], "0")
+        self.assertEqual(lines["SOFT_RESET_ENABLED"], "0")
+        self.assertEqual(lines["ATTACK_GUARD_MODE"], "off")
+
+        rendered = render_compose(
+            TEMPLATE_COMPOSE, 2, "mc-airbag",
+            physics_guard=False, attack_guard_mode="off",
+        )
+        for svc in ("bot1", "launcher1", "bot2", "launcher2"):
+            env = rendered["services"][svc]["environment"]
+            self.assertEqual(env["PHYSICS_GUARD"], "0")
+            self.assertEqual(env["PATHFINDER_REJECTION_GUARD"], "${PATHFINDER_REJECTION_GUARD:-1}")
+            self.assertEqual(env["SOFT_RESET_ENABLED"], "${SOFT_RESET_ENABLED:-1}")
+            self.assertEqual(env["ATTACK_GUARD_MODE"], "off")
+
+        with self.assertRaises(DeploymentGenerationError):
+            render_env(1, "mc-bad", attack_guard_mode="invalid")
 
     def test_env_can_optionally_include_the_model_key(self):
         text = render_env(1, "mc-one", api_key="sk-fixture")

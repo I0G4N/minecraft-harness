@@ -396,12 +396,19 @@ class PodmanStackOrchestratorTests(unittest.TestCase):
                 self.assertNotIn("BOT1_ADMIN_TOKEN", " ".join(cmd))
                 self.assertIn("-p", cmd)
 
-            # Verify host-side daemonless launchers received Podman topology, nproc limit, and .10/.11 IPs.
+            # Verify host-side daemonless launchers received Podman topology, nproc limit, airbags, and .10/.11 IPs.
             self.assertEqual(len(spawned_launchers), 2)
             self.assertTrue(all(item["identity_ip"].endswith(".10") for item in spawned_launchers))
             self.assertTrue(all(item["worker_ip"].endswith(".11") for item in spawned_launchers))
             self.assertTrue(all(item["viewer_port"] == 0 for item in spawned_launchers))
             self.assertTrue(all(item["nproc_limit"] == 256 for item in spawned_launchers))
+            for item in spawned_launchers:
+                self.assertEqual(item["airbag_env"], {
+                    "PHYSICS_GUARD": "1",
+                    "PATHFINDER_REJECTION_GUARD": "1",
+                    "SOFT_RESET_ENABLED": "1",
+                    "ATTACK_GUARD_MODE": "anti_kick",
+                })
 
             with patch("minecraft_harness.podman_stack._run_cmd", side_effect=fake_run):
                 status = stack_status(project="mc-pstack", engine=engine, base_env=base_env)
@@ -620,11 +627,31 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
         ws_df = (ROOT / "infra" / "workspace.Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER node", ws_df)
 
-        for rel in ("run-paper.sh", "run-smoke.sh", "setup.sh", "scripts/container_supervisor.sh", "Makefile"):
+        for rel in (
+            "run-paper.sh", "run-smoke.sh", "setup.sh",
+            "scripts/container_supervisor.sh", "scripts/start_8agent_round.sh",
+            "scripts/wait_round_analysis.sh", "scripts/monitor_containers.sh", "Makefile",
+        ):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertNotIn("/ssd_data/caizihao", text, rel)
             for nonexistent in ("install_gvisor.sh", "scripts/configure.py", "scripts/render_compose.py", "scripts/run.sh"):
                 self.assertNotIn(nonexistent, text, f"{rel} still references {nonexistent}")
+
+        # monitor_containers.sh must guard empty container ID list so `stats` never queries all host containers.
+        mon_text = (ROOT / "scripts" / "monitor_containers.sh").read_text(encoding="utf-8")
+        self.assertIn('if [ -n "$ids" ]; then', mon_text)
+
+        # Published Mineflayer default: bot Dockerfiles & setup.sh only patch pathfinder when PATCH_PATHFINDER=1.
+        for rel in ("infra/bot.Dockerfile", "infra/bot.offline.Dockerfile", "setup.sh"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("PATCH_PATHFINDER", text, rel)
+            self.assertIn("canvas-shim.mjs", text, rel)
+
+        # Compose templates default MC_SEED to empty (true random Vanilla world), never hardcoded 42.
+        for rel in ("infra/compose.paper.yaml", "infra/compose.yaml"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("MC_SEED: ${MC_SEED:-}", text, rel)
+            self.assertNotIn("MC_SEED: ${MC_SEED:-42}", text, rel)
 
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("discover -s infra", makefile)
