@@ -8,6 +8,7 @@ import json
 import importlib.metadata
 import os
 import platform
+import re
 import secrets
 import subprocess
 import sys
@@ -156,39 +157,407 @@ class Supervisor:
                                        source_timezone=self.config['server']['log_timezone'])
             await asyncio.sleep(self.config['server']['log_interval_s'])
 
+    _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+    _BROKEN_TOOL_KINDS = frozenset({
+        "tool_error", "execution_failed", "runtime_error", "runtime_fault",
+        "tool_effect_unknown", "execution_unknown", "reliability_failed",
+        "agent_error",
+    })
+    _QUOTA_PRESSURE_KINDS = frozenset({
+        "agent_budget_exhausted", "budget_exhausted", "storage_alert",
+        "pi_retention_pressure", "pi_artifact_retention", "pi_session_alert",
+        "pi_session_size_limit", "pi_session_rotation_exhausted",
+    })
+    _RATE_LIMIT_RE = re.compile(
+        r"\b429\b|rate[\s_-]*limit|quota|insufficient_quota|resource_exhausted|"
+        r"too many requests|billing|credit",
+        re.IGNORECASE,
+    )
+
+    def _verify_artifact_ref(self, digest):
+        if not isinstance(digest, str) or not self._HEX64_RE.fullmatch(digest):
+            return False
+        artifact_dir = getattr(self.recorder, "artifact_dir", None)
+        if artifact_dir is not None:
+            candidate = Path(artifact_dir) / digest
+            try:
+                if candidate.is_file() and not candidate.is_symlink():
+                    if hasattr(self.recorder, "_file_digest"):
+                        return self.recorder._file_digest(candidate) == digest
+                    return hashlib.sha256(candidate.read_bytes()).hexdigest() == digest
+            except OSError:
+                return False
+        artifacts = getattr(self.recorder, "artifacts", None)
+        if isinstance(artifacts, dict):
+            return digest in artifacts
+        return False
+
+    def _recent_ledger_events(self, limit: int = 200) -> list[dict]:
+        try:
+            latest = int(self.recorder.latest_event_seq())
+        except Exception:
+            latest = 0
+        after = max(0, latest - limit)
+        try:
+            rows = self.recorder.read_events(after, limit)
+        except Exception:
+            return []
+        return [row for row in (rows or []) if isinstance(row, dict)]
+
+    def _budget_status_snapshot(self) -> dict:
+        if self.budget is None:
+            return {}
+        if hasattr(self.budget, "snapshot") and callable(self.budget.snapshot):
+            try:
+                snap = self.budget.snapshot()
+                if isinstance(snap, dict):
+                    return dict(snap)
+            except Exception:
+                pass
+        state = getattr(self.budget, "state", None)
+        cfg = getattr(self.budget, "config", None)
+        exhausted = False
+        if hasattr(self.budget, "is_exhausted") and callable(self.budget.is_exhausted):
+            try:
+                exhausted = bool(self.budget.is_exhausted())
+            except Exception:
+                exhausted = False
+        pressure = []
+        if isinstance(state, dict) and isinstance(cfg, dict):
+            pairs = (
+                ("calls", ("total_model_calls", "max_calls")),
+                ("cost_usd", ("max_cost_usd", "max_estimated_cost_usd")),
+                ("web_calls", ("max_web_calls",)),
+            )
+            for used_key, limit_keys in pairs:
+                used = state.get(used_key)
+                limit = next((cfg.get(k) for k in limit_keys if cfg.get(k) is not None), None)
+                if (isinstance(used, (int, float)) and not isinstance(used, bool)
+                        and isinstance(limit, (int, float)) and not isinstance(limit, bool)
+                        and limit > 0 and used >= limit * 0.9):
+                    pressure.append({
+                        "metric": used_key,
+                        "used": used,
+                        "limit": limit,
+                        "ratio": round(float(used) / float(limit), 4),
+                    })
+            in_tok = state.get("input_tokens")
+            out_tok = state.get("output_tokens")
+            tok_limit = cfg.get("max_total_tokens")
+            if (isinstance(in_tok, int) and isinstance(out_tok, int)
+                    and isinstance(tok_limit, (int, float)) and not isinstance(tok_limit, bool)
+                    and tok_limit > 0 and (in_tok + out_tok) >= tok_limit * 0.9):
+                pressure.append({
+                    "metric": "total_tokens",
+                    "used": in_tok + out_tok,
+                    "limit": tok_limit,
+                    "ratio": round(float(in_tok + out_tok) / float(tok_limit), 4),
+                })
+        return {
+            "exhausted": exhausted,
+            "stopped": bool(getattr(self.budget, "stopped", False)),
+            "state": dict(state) if isinstance(state, dict) else {},
+            "pressure": pressure,
+        }
+
+    def _event_matches_broken_tool(self, event: dict) -> bool:
+        if event.get("source") in {"agent_claim", "orphaned_runtime"}:
+            return False
+        if event.get("actor_id") == "observer":
+            return False
+        kind = event.get("kind")
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        if kind in self._BROKEN_TOOL_KINDS:
+            return True
+        if kind == "tool_result":
+            if payload.get("is_error") is True:
+                return True
+            if payload.get("status") in {"error", "tool_error", "failed"}:
+                return True
+        if kind == "execution_finished":
+            if payload.get("status") in {"failed", "error", "infra_failed", "crashed", "rejected"}:
+                return True
+        return False
+
+    def _event_matches_rate_limit(self, event: dict) -> bool:
+        if event.get("source") in {"agent_claim", "orphaned_runtime"}:
+            return False
+        kind = event.get("kind")
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        if kind not in {"model_error", "observer_model_error", "agent_error", "model_response", "infrastructure_error"}:
+            return False
+        for status_key in ("status", "http_status", "status_code", "last_upstream_status"):
+            if payload.get(status_key) == 429:
+                return True
+        encoded = json.dumps(payload, ensure_ascii=False, default=str)
+        return bool(self._RATE_LIMIT_RE.search(encoded))
+
     async def _observer_infra_issue(self, issue):
-        """A model report can request a probe, never authorize a game mutation."""
+        """A model report can request a probe/confirmation, never authorize a game mutation."""
         key = 'observer_issue:' + hashlib.sha256(str(issue.get('issue_id', '')).encode()).hexdigest()
         if self.recorder.get_state(key):
             return {'status': 'duplicate'}
         kind = issue.get('kind')
         refs = issue.get('evidence_refs', [])
         valid_refs = []
+        valid_event_rows = []
         for reference in refs[:32]:
-            sequence = reference.get('event_seq') if isinstance(reference, dict) else reference
-            if type(sequence) is not int or sequence < 1:
+            if type(reference) is int or (isinstance(reference, dict) and 'event_seq' in reference):
+                sequence = reference.get('event_seq') if isinstance(reference, dict) else reference
+                if type(sequence) is not int or sequence < 1:
+                    continue
+                rows = self.recorder.read_events(sequence - 1, 1)
+                if rows and rows[0]['event_seq'] == sequence and rows[0].get('source') not in {'agent_claim', 'orphaned_runtime'}:
+                    valid_refs.append(sequence)
+                    valid_event_rows.append(rows[0])
                 continue
-            rows = self.recorder.read_events(sequence - 1, 1)
-            if rows and rows[0]['event_seq'] == sequence and rows[0]['source'] not in {'agent_claim', 'orphaned_runtime'}:
-                valid_refs.append(sequence)
+            digest = None
+            if isinstance(reference, str):
+                digest = reference
+            elif isinstance(reference, dict):
+                digest = reference.get('hash', reference.get('sha256'))
+            if self._verify_artifact_ref(digest):
+                valid_refs.append(digest)
         result = {'status': 'reported', 'reason': 'no independently confirmed infrastructure failure'}
-        if (self.config['observer']['allow_infra_requests'] and valid_refs and
-                kind in {'runtime_unavailable', 'server_unavailable', 'reconnect', 'runtime_recovery', 'server_recovery'} and self.status == 'running'):
-            try:
-                if kind in {'server_unavailable', 'server_recovery'}:
-                    if not self._observer_server.container:
-                        raise ValueError('no managed server to probe')
-                    await self._observer_server.ready()
-                else:
+        if self.config['observer']['allow_infra_requests'] and valid_refs and self.status == 'running':
+            if kind in {'runtime_unavailable', 'server_unavailable', 'reconnect', 'runtime_recovery', 'server_recovery'}:
+                try:
+                    if kind in {'server_unavailable', 'server_recovery'}:
+                        if not self._observer_server.container:
+                            raise ValueError('no managed server to probe')
+                        await self._observer_server.ready()
+                    else:
+                        for agent in self.config['agents']['ids']:
+                            await self.gateway._request('GET', '/health', agent_id=agent)
+                except ValueError:
+                    pass
+                except Exception as exc:
+                    self.gateway.fault = RuntimeUnavailable('Observer request independently confirmed by Supervisor probe')
+                    result = {'status': 'recovery_requested', 'confirmed': True, 'evidence_refs': valid_refs}
+                    self.recorder.append('observer_infra_confirmed', {
+                        'issue_id': issue.get('issue_id'),
+                        'kind': kind,
+                        'confirmed_by': 'supervisor_probe',
+                        'error': type(exc).__name__,
+                        'action': 'recovery_requested',
+                        'evidence_refs': valid_refs,
+                    })
+            elif kind == 'broken_tool':
+                failed_agents = []
+                if self.gateway is not None and hasattr(self.gateway, '_request'):
                     for agent in self.config['agents']['ids']:
-                        await self.gateway._request('GET', '/health', agent_id=agent)
-            except ValueError:
-                pass
-            except Exception:
-                self.gateway.fault = RuntimeUnavailable('Observer request independently confirmed by Supervisor probe')
-                result = {'status': 'recovery_requested', 'evidence_refs': valid_refs}
+                        try:
+                            await self.gateway._request('GET', '/health', agent_id=agent)
+                        except Exception:
+                            failed_agents.append(agent)
+                seen_seqs: set[int] = set()
+                matched_tool_seqs: list[int] = []
+                for row in list(valid_event_rows) + self._recent_ledger_events(200):
+                    seq = row.get('event_seq')
+                    if type(seq) is int and seq not in seen_seqs and self._event_matches_broken_tool(row):
+                        seen_seqs.add(seq)
+                        matched_tool_seqs.append(seq)
+                matched_tool_seqs.sort()
+                if failed_agents:
+                    self.gateway.fault = RuntimeUnavailable(
+                        'Observer broken_tool independently confirmed by Supervisor runtime health probe')
+                    result = {
+                        'status': 'recovery_requested',
+                        'confirmed': True,
+                        'confirmed_by': 'runtime_health_probe',
+                        'failed_agents': failed_agents,
+                        'matched_event_seqs': matched_tool_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    }
+                    self.recorder.append('observer_infra_confirmed', {
+                        'issue_id': issue.get('issue_id'),
+                        'kind': kind,
+                        'confirmed_by': 'runtime_health_probe',
+                        'failed_agents': failed_agents,
+                        'matched_event_seqs': matched_tool_seqs[-20:],
+                        'action': 'recovery_requested',
+                        'evidence_refs': valid_refs,
+                    })
+                    self.recorder.append('operator_alert', {
+                        'kind': kind,
+                        'issue_id': issue.get('issue_id'),
+                        'action': 'recovery_requested',
+                        'failed_agents': failed_agents,
+                        'evidence_refs': valid_refs,
+                    })
+                elif matched_tool_seqs:
+                    result = {
+                        'status': 'confirmed_alert',
+                        'confirmed': True,
+                        'confirmed_by': 'ledger_tool_errors',
+                        'matched_event_seqs': matched_tool_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    }
+                    self.recorder.append('observer_infra_confirmed', {
+                        'issue_id': issue.get('issue_id'),
+                        'kind': kind,
+                        'confirmed_by': 'ledger_tool_errors',
+                        'matched_event_seqs': matched_tool_seqs[-20:],
+                        'action': 'operator_alert',
+                        'evidence_refs': valid_refs,
+                    })
+                    self.recorder.append('operator_alert', {
+                        'kind': kind,
+                        'issue_id': issue.get('issue_id'),
+                        'action': 'operator_alert',
+                        'matched_event_seqs': matched_tool_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    })
+            elif kind == 'quota_ceiling':
+                snap = self._budget_status_snapshot()
+                seen_seqs = set()
+                rate_limit_seqs: list[int] = []
+                quota_event_seqs: list[int] = []
+                for row in list(valid_event_rows) + self._recent_ledger_events(200):
+                    seq = row.get('event_seq')
+                    if type(seq) is not int or seq in seen_seqs:
+                        continue
+                    seen_seqs.add(seq)
+                    if self._event_matches_rate_limit(row):
+                        rate_limit_seqs.append(seq)
+                    elif (row.get('source') not in {'agent_claim', 'orphaned_runtime'}
+                          and row.get('kind') in self._QUOTA_PRESSURE_KINDS):
+                        quota_event_seqs.append(seq)
+                rate_limit_seqs.sort()
+                quota_event_seqs.sort()
+                budget_exhausted = bool(snap.get('exhausted'))
+                budget_pressure = list(snap.get('pressure') or [])
+                provider_quota = bool(rate_limit_seqs or snap.get('quota_exceeded') or snap.get('rate_limited'))
+                if budget_exhausted:
+                    result = {
+                        'status': 'confirmed_budget_exhausted',
+                        'confirmed': True,
+                        'confirmed_by': 'budget_exhausted',
+                        'evidence_refs': valid_refs,
+                    }
+                    self.recorder.append('observer_infra_confirmed', {
+                        'issue_id': issue.get('issue_id'),
+                        'kind': kind,
+                        'confirmed_by': 'budget_exhausted',
+                        'action': 'budget_exhausted_confirmed',
+                        'evidence_refs': valid_refs,
+                    })
+                    self.recorder.append('operator_alert', {
+                        'kind': kind,
+                        'issue_id': issue.get('issue_id'),
+                        'action': 'budget_exhausted_confirmed',
+                        'evidence_refs': valid_refs,
+                    })
+                elif provider_quota:
+                    if not self.paused:
+                        self.paused = True
+                        if self.budget is not None and hasattr(self.budget, 'admission'):
+                            self.budget.admission.clear()
+                        if self.gateway is not None and hasattr(self.gateway, 'admission'):
+                            self.gateway.admission.clear()
+                        self._pause_clock()
+                        if (self.gateway is not None and not self.sessions_fenced
+                                and hasattr(self.gateway, 'pause_sessions')):
+                            try:
+                                await self.gateway.pause_sessions()
+                            except Exception:
+                                pass
+                        self.status = 'reasoning_paused_world_running'
+                        self.recorder.set_state('status', self.status)
+                    result = {
+                        'status': 'paused_for_quota',
+                        'confirmed': True,
+                        'confirmed_by': 'provider_rate_limit',
+                        'matched_event_seqs': rate_limit_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    }
+                    self.recorder.append('observer_infra_confirmed', {
+                        'issue_id': issue.get('issue_id'),
+                        'kind': kind,
+                        'confirmed_by': 'provider_rate_limit',
+                        'matched_event_seqs': rate_limit_seqs[-20:],
+                        'action': 'paused_for_quota',
+                        'evidence_refs': valid_refs,
+                    })
+                    self.recorder.append('operator_alert', {
+                        'kind': kind,
+                        'issue_id': issue.get('issue_id'),
+                        'action': 'paused_for_quota',
+                        'matched_event_seqs': rate_limit_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    })
+                elif budget_pressure or quota_event_seqs:
+                    result = {
+                        'status': 'confirmed_alert',
+                        'confirmed': True,
+                        'confirmed_by': 'quota_pressure',
+                        'budget_pressure': budget_pressure,
+                        'matched_event_seqs': quota_event_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    }
+                    self.recorder.append('observer_infra_confirmed', {
+                        'issue_id': issue.get('issue_id'),
+                        'kind': kind,
+                        'confirmed_by': 'quota_pressure',
+                        'budget_pressure': budget_pressure,
+                        'matched_event_seqs': quota_event_seqs[-20:],
+                        'action': 'operator_alert',
+                        'evidence_refs': valid_refs,
+                    })
+                    self.recorder.append('operator_alert', {
+                        'kind': kind,
+                        'issue_id': issue.get('issue_id'),
+                        'action': 'operator_alert',
+                        'budget_pressure': budget_pressure,
+                        'matched_event_seqs': quota_event_seqs[-20:],
+                        'evidence_refs': valid_refs,
+                    })
         self.recorder.state_event(key, result, 'observer_infra_issue_checked', {'issue': issue, 'result': result})
         return result
+
+    @staticmethod
+    def _init_workspace_git(workspace: Path) -> None:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(workspace),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        completed = subprocess.run(
+            ["git", "init", "-q"],
+            cwd=str(workspace),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if completed.returncode != 0 and not (workspace / ".git" / "HEAD").is_file():
+            raise RuntimeError(
+                f"git init failed in {workspace}: {completed.stderr.strip()[:400]}"
+            )
+
+    async def _provision_pi_workspaces(self, workspaces, agent_ids, *, runner_mode: str) -> dict:
+        """Prepare Pi workspaces (git init, reference docs, broker socket) without duplicate containers."""
+        for agent in agent_ids:
+            workspace = self.run_dir / "workspaces" / agent
+            workspace.mkdir(parents=True, exist_ok=True)
+            if not (workspace / ".git" / "HEAD").is_file():
+                await asyncio.to_thread(self._init_workspace_git, workspace)
+        if self.config["workspace"].get("provision"):
+            try:
+                await asyncio.to_thread(workspaces._documentation)
+            except RuntimeError:
+                if self.config["runtime"].get("mode") != "fake":
+                    raise
+            broker = self.run_dir / "broker"
+            broker.mkdir(exist_ok=True, mode=0o700)
+            self.gateway.config["cli_broker_socket"] = str(broker / "socket")
+            self.gateway.config["cli_broker_socket_advertise"] = (
+                "/run/mc-broker/socket" if runner_mode == "container" else str(broker / "socket")
+            )
+        return {}
 
     def _consume_observer_outcome(self, outcome, *, expected_shutdown=False):
         """Persist reviewer health separately from game capability evaluation.
@@ -697,10 +1066,17 @@ class Supervisor:
                 await self.gateway.fence_with_cleanup()
             self._sync_gateway_deadline()
             workspaces = WorkspaceProvisioner(self.config['workspace'], self.run_dir, run_id=self.recorder.run_id, engine=engine)
-            coding_containers = await workspaces.provision(agents + (['observer'] if self.config['observer']['mode'] == 'llm' else []))
-            if coding_containers:
-                self.gateway.config['cli_broker_socket'] = str(self.run_dir / 'broker' / 'socket')
-                self.gateway.config['cli_broker_socket_advertise'] = '/run/mc-broker/socket'
+            workspace_agents = agents + (['observer'] if self.config['observer']['mode'] == 'llm' else [])
+            runner_mode = self.config['runtime'].get('runner_mode', 'inprocess')
+            runner_runtime = self.config['runtime'].get('runner_runtime', 'python')
+            if runner_runtime == 'pi' and runner_mode in {'process', 'container'}:
+                coding_containers = await self._provision_pi_workspaces(
+                    workspaces, workspace_agents, runner_mode=runner_mode)
+            else:
+                coding_containers = await workspaces.provision(workspace_agents)
+                if coding_containers:
+                    self.gateway.config['cli_broker_socket'] = str(self.run_dir / 'broker' / 'socket')
+                    self.gateway.config['cli_broker_socket_advertise'] = '/run/mc-broker/socket'
             source_epoch = self.gateway.world_epoch
             self.gateway.world_epoch += int(self.resume)
             self.recorder.set_state("world_epoch", self.gateway.world_epoch)
@@ -743,6 +1119,7 @@ class Supervisor:
                     models.append(model)
                     agent_config = {**self.config["agents"], "agent_id": agent, "peers": [x for x in agents if x != agent], "goal": self.config["experiment"]["goal"],
                         'profile': self.config['experiment']['profile'], 'lifecycle': self.config['runtime']['lifecycle'], 'web': self._web_config(agent),
+                        "shared_memory": self.config["collaboration"]["shared_memory"],
                         "game_chat": self.config["collaboration"]["game_chat"], "chat_delivery": self.config["collaboration"].get("chat_delivery", "events"), "model_request_timeout_s": self.config["agents"].get("model_request_timeout_s", self.config["model"]["timeout_s"] + 5),
                         "program_timeout_ms": int(self.config["runtime"]["program_timeout_default_s"] * 1000),
                         "leftover_policy": self.config["runtime"].get("leftover_policy", "reset"), "paper_tight_interface": self.config["agents"].get("paper_tight_interface", False)}
@@ -759,6 +1136,7 @@ class Supervisor:
                     observer_config = {**self.config['agents'], **self.config['observer'],
                                        'profile': self.config['experiment']['profile'],
                                        'web': self._web_config('observer'),
+                                       'shared_memory': self.config['collaboration']['shared_memory'],
                                        'lifecycle': self.config['runtime']['lifecycle']}
                     if 'observer' in coding_containers:
                         observer_config.update(shell_enabled=True, shell_container=coding_containers['observer'])
@@ -1109,6 +1487,15 @@ class Supervisor:
             role = 'observer' if agent == 'observer' else 'player'
             token_map[secrets.token_urlsafe(32)] = {'agent_id': agent, 'role': role}
 
+        runner_mode = self.config["runtime"].get("runner_mode", "process")
+        runner_runtime = self.config["runtime"].get("runner_runtime", "python")
+        pi_mode = runner_runtime == "pi"
+        shared_memory = bool(self.config["collaboration"]["shared_memory"])
+        reference_root = (
+            "/reference" if runner_mode == "container"
+            else str(self.run_dir / "reference-docs")
+        )
+
         def player_config(agent):
             config = {**self.config["agents"], "agent_id": agent,
                       "peers": [x for x in agents if x != agent],
@@ -1116,6 +1503,8 @@ class Supervisor:
                       'profile': self.config['experiment']['profile'],
                       'lifecycle': self.config['runtime']['lifecycle'],
                       'web': self._web_config(agent),
+                      "shared_memory": shared_memory,
+                      "reference_root": reference_root,
                       "game_chat": self.config["collaboration"]["game_chat"],
                       "chat_delivery": self.config["collaboration"].get("chat_delivery", "events"),
                       "model_request_timeout_s": self.config["agents"].get(
@@ -1123,14 +1512,14 @@ class Supervisor:
                       "program_timeout_ms": int(self.config["runtime"]["program_timeout_default_s"] * 1000),
                       "leftover_policy": self.config["runtime"].get("leftover_policy", "reset"),
                       "paper_tight_interface": self.config["agents"].get("paper_tight_interface", False)}
-            config["shell_enabled"] = agent in coding_containers
+            config["shell_enabled"] = (agent in coding_containers) or pi_mode
             return config
 
         for agent in agents:
             specs[agent] = {
                 "schema_version": 1, "run_id": self.recorder.run_id, "agent_id": agent,
                 "role": "player", "state_root": str(self.run_dir / 'agents' / agent),
-                "shell_enabled": agent in coding_containers, "heartbeat_s": 10,
+                "shell_enabled": (agent in coding_containers) or pi_mode, "heartbeat_s": 10,
                 "agent_config": player_config(agent),
                 "model": json.loads(json.dumps(self.config["model"])),
                 # Pi-runtime integration: the per-agent submission-broker CLI
@@ -1142,13 +1531,14 @@ class Supervisor:
             observer_config = {**self.config['agents'], **self.config['observer'],
                                'profile': self.config['experiment']['profile'],
                                'web': self._web_config('observer'),
+                               'shared_memory': shared_memory,
                                'lifecycle': self.config['runtime']['lifecycle'],
                                'agent_id': 'observer'}
-            observer_config["shell_enabled"] = 'observer' in coding_containers
+            observer_config["shell_enabled"] = ('observer' in coding_containers) or pi_mode
             specs['observer'] = {
                 "schema_version": 1, "run_id": self.recorder.run_id, "agent_id": "observer",
                 "role": "observer", "state_root": str(self.run_dir / 'agents' / 'observer'),
-                "shell_enabled": 'observer' in coding_containers, "heartbeat_s": 10,
+                "shell_enabled": ('observer' in coding_containers) or pi_mode, "heartbeat_s": 10,
                 "agent_config": observer_config,
                 "model": json.loads(json.dumps(self.config["model"])),
                 "cli_environment": {},

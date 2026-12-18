@@ -508,11 +508,21 @@ class PiE2ERuntimeTests(_PiE2EBase):
         tool_names = {item.get("function", {}).get("name")
                       for item in (first_request.get("tools") or [])
                       if isinstance(item, dict)}
+        # Paper-faithful unified filesystem memory: Pi players do NOT expose
+        # conflicting SQLite memory_* tools by default; web_* is exposed only
+        # because agent_config.web.enabled is True in this fixture.
         self.assertEqual(tool_names, {
             "read", "write", "edit", "bash",
-            "memory_read", "memory_write", "memory_list", "memory_search",
             "web_search", "web_fetch",
         })
+        # Paper Fig. 5 symlinks: ~/memory/private and ~/memory/team are created
+        # under $HOME/memory pointing to the canonical filesystem directories.
+        home_memory = self.state / "home" / "memory"
+        self.assertTrue((home_memory / "private").is_symlink())
+        self.assertEqual((home_memory / "private").resolve(),
+                         (self.workspace / "memory" / "private").resolve())
+        self.assertTrue((home_memory / "team").is_symlink())
+        self.assertEqual((home_memory / "team").resolve(), self.team_memory.resolve())
 
         # 3. The built-in bash tool actually executed in the workspace, and the
         #    model-directed shell could not read the Pi environment or talk to

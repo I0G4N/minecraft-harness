@@ -7,16 +7,18 @@ bridge validates the tool name and arguments, forwards the call over the
 runner's RPC client (bound to the Observer identity), and returns a bounded,
 safe ``content``/``details`` payload to the extension.
 
-The Observer tool surface is deliberately small and paper-aligned:
+The Observer tool bridge surface is paper-aligned (§2.1 + §2.3):
 
 * ``records_read``   - paged durable experiment records;
 * ``evidence_read``  - one artifact referenced by a viewed record;
 * ``observer_report``- the Observer's advisory report;
-* ``infra_issue``    - a request to repair an environment failure.
+* ``infra_issue``    - a request to repair an environment failure;
+* ``web_search`` / ``web_fetch`` - optional reference search (only when ``web_enabled=True``).
 
-There is no shell, game client, memory or web tool here.  The server binds only
-``127.0.0.1`` on an OS-assigned port, never logs request bodies or tokens, and
-turns every failure into a generic JSON error without leaking harness internals.
+There is no game client, submission broker, or SQLite memory tool here.  The
+server binds only an AF_UNIX socket (or optional loopback TCP in unit tests),
+never logs request bodies or tokens, and turns every failure into a generic JSON
+error without leaking harness internals.
 
 The random bridge token is passed to the Pi child environment (the extension
 needs it to reach this loopback server).  It authorizes only the four observer
@@ -60,6 +62,7 @@ MAX_RECORDS_LIMIT = 100
 OBSERVER_TOOL_NAMES = frozenset({
     "records_read", "evidence_read", "observer_report", "infra_issue",
 })
+OBSERVER_WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
 # Alias matching the player-side PiToolBridge naming.
 KNOWN_TOOLS = OBSERVER_TOOL_NAMES
 REPORT_STATUSES = frozenset({
@@ -77,6 +80,8 @@ _RPC_METHODS = {
     "evidence_read": "observer.evidence_read",
     "observer_report": "observer.report",
     "infra_issue": "supervisor.observer_infra_issue",
+    "web_search": "web.search",
+    "web_fetch": "web.fetch",
 }
 # Only explicit user-validation errors may surface, and only when their text is
 # bounded and free of paths/secrets.  Everything else (RunnerControlError,
@@ -125,6 +130,7 @@ class PiObserverBridge:
                  expected_agent_id: str = "observer", host: str = "127.0.0.1",
                  socket_path: str | os.PathLike[str] | None = None,
                  allowed_peer_pid: int | None = None,
+                 web_enabled: bool = False,
                  max_body_bytes: int = MAX_BODY_BYTES,
                  max_text_chars: int = MAX_TEXT_CHARS) -> None:
         role = getattr(rpc_client, "role", None)
@@ -136,6 +142,11 @@ class PiObserverBridge:
         self.rpc = rpc_client
         self.agent_id = agent_id
         self.host = host
+        self.web_enabled = bool(web_enabled)
+        self.enabled_tools = (
+            OBSERVER_TOOL_NAMES | OBSERVER_WEB_TOOL_NAMES
+            if self.web_enabled else OBSERVER_TOOL_NAMES
+        )
         if socket_path is None:
             self._socket_path: str | None = None
         elif is_abstract_unix_socket(socket_path):
@@ -331,7 +342,7 @@ class PiObserverBridge:
 
     # -- tool dispatch --------------------------------------------------
     def handle_tool(self, tool: Any, arguments: Any) -> tuple[int, dict[str, Any]]:
-        if not isinstance(tool, str) or tool not in OBSERVER_TOOL_NAMES:
+        if not isinstance(tool, str) or tool not in self.enabled_tools:
             return 404, {"ok": False, "error": "unknown tool"}
         if not isinstance(arguments, dict):
             return 400, {"ok": False, "error": "tool arguments must be an object"}
@@ -420,6 +431,16 @@ class PiObserverBridge:
                 raise ObserverBridgeError("findings is required")
             params["findings"] = self._findings(arguments.get("findings"))
             return _RPC_METHODS[tool], params
+        if tool == "web_search":
+            self._require_keys(arguments, {"query"})
+            return _RPC_METHODS[tool], {
+                "query": self._text(arguments.get("query"), "query", MAX_QUERY_CHARS),
+            }
+        if tool == "web_fetch":
+            self._require_keys(arguments, {"url"})
+            return _RPC_METHODS[tool], {
+                "url": self._text(arguments.get("url"), "url", 4096),
+            }
         # infra_issue
         self._require_keys(arguments, {"kind", "reason", "evidence_refs"})
         kind = arguments.get("kind")

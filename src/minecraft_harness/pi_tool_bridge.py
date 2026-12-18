@@ -25,7 +25,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .pi_security import PeerCredGate, is_abstract_unix_socket
 
@@ -93,11 +93,19 @@ class PiToolBridge:
     def __init__(self, rpc_client: Any, *, agent_id: str, host: str = "127.0.0.1",
                  socket_path: str | os.PathLike[str] | None = None,
                  allowed_peer_pid: int | None = None,
+                 enabled_tools: Iterable[str] | None = None,
                  max_body_bytes: int = MAX_BODY_BYTES,
                  max_text_chars: int = MAX_TEXT_CHARS) -> None:
         self.rpc = rpc_client
         self.agent_id = agent_id
         self.host = host
+        if enabled_tools is None:
+            self.enabled_tools = KNOWN_TOOLS
+        else:
+            requested = frozenset(str(name) for name in enabled_tools)
+            if not requested <= KNOWN_TOOLS:
+                raise ValueError("unknown tools in enabled_tools")
+            self.enabled_tools = requested
         if socket_path is None:
             self._socket_path: str | None = None
         elif is_abstract_unix_socket(socket_path):
@@ -293,7 +301,7 @@ class PiToolBridge:
 
     # -- tool dispatch --------------------------------------------------
     def handle_tool(self, tool: Any, arguments: Any) -> tuple[int, dict[str, Any]]:
-        if not isinstance(tool, str) or tool not in KNOWN_TOOLS:
+        if not isinstance(tool, str) or tool not in self.enabled_tools:
             return 404, {"ok": False, "error": "unknown tool"}
         if not isinstance(arguments, dict):
             return 400, {"ok": False, "error": "tool arguments must be an object"}

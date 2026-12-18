@@ -44,9 +44,9 @@ PI_CLI = Path(os.environ.get(
 HAVE_PI_RUNTIME = shutil.which("node") is not None and PI_CLI.is_file()
 
 TOKEN = "pi-observer-test-token"
-PI_TOOLS = {"read", "write", "records_read", "evidence_read",
+PI_TOOLS = {"read", "write", "edit", "bash", "records_read", "evidence_read",
             "observer_report", "infra_issue"}
-FORBIDDEN_TOOLS = {"bash", "edit", "mc_execute", "memory_read", "memory_write",
+FORBIDDEN_TOOLS = {"mc_execute", "memory_read", "memory_write",
                    "memory_list", "memory_search", "web_search", "web_fetch"}
 
 
@@ -164,6 +164,8 @@ class FakeObserverHub:
         self.infra_issues: list[dict[str, Any]] = []
         self.records_calls: list[dict[str, Any]] = []
         self.evidence_calls: list[dict[str, Any]] = []
+        self.peek_calls: list[dict[str, Any]] = []
+        self.read_events_calls: list[dict[str, Any]] = []
         # Trusted control-plane artifact budget (P1-5): the Observer runner must
         # account artifacts here, not only in its model-writable /state marker.
         self.pi_budget = {"used_bytes": 0, "metadata_bytes": 0,
@@ -208,9 +210,43 @@ class FakeObserverHub:
             return {"hash": digest, "sha256": digest, "path": "artifacts/" + digest}
         if method == "recorder.read_events":
             with self.lock:
+                self.read_events_calls.append(dict(params))
                 trigger = self.trigger_event
                 self.trigger_event = None
             return [trigger] if trigger is not None else []
+        if method == "observer.peek_updates":
+            with self.lock:
+                self.peek_calls.append(dict(params))
+                trigger = self.trigger_event
+                self.trigger_event = None
+            after = int(params.get("after", 0) or 0)
+            if trigger is not None:
+                seq = int(trigger.get("event_seq") or (after + 1))
+                kind = str(trigger.get("kind") or "")
+                important = kind in {
+                    "runtime_reset", "runtime_fault", "recovery_failed",
+                    "server_error", "infra_failed", "execution_unknown",
+                    "success_candidate", "task_success", "world_restored",
+                    "reliability_failed", "runtime_recovery_started",
+                    "runtime_recovery_completed", "first_success_verified",
+                    "agent_degraded", "agent_task_crashed",
+                    "agent_task_cancelled", "observer_degraded",
+                    "server_unavailable", "runtime_unavailable",
+                }
+                return {
+                    "latest_seq": seq,
+                    "scanned_seq": seq,
+                    "important_pending": important,
+                    "important_kinds": [kind] if important else [],
+                    "new_events_count": 1,
+                }
+            return {
+                "latest_seq": after,
+                "scanned_seq": after,
+                "important_pending": False,
+                "important_kinds": [],
+                "new_events_count": 0,
+            }
         if method == "recorder.latest_event_seq":
             with self.lock:
                 return len(self.events)
@@ -973,10 +1009,11 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         spec_path = self.make_spec(interval_s=60.0, max_reviews=2, max_turns=2)
         self.upstream.set_script(
             *self.report_script(),
-            sse_response({"role": "assistant", "content": "updated report"}),
+            *self.report_script(),
         )
         # A runtime reset is important: the next review should be requested
-        # immediately rather than after the 60 s interval.
+        # immediately rather than after the 60 s interval, using read-only
+        # observer.peek_updates rather than recorder.read_events.
         self.hub.trigger_event = {"event_seq": 9, "kind": "runtime_reset",
                                   "actor_id": "supervisor", "payload": {}}
         process = await self.spawn(spec_path)
@@ -989,10 +1026,13 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         result = (self.hub.finished or {}).get("result") or {}
         self.assertEqual(result.get("status"), "turns_exhausted")
         self.assertEqual(result.get("reviews"), 2)
+        self.assertEqual(result.get("reports"), 2)
         self.assertLess(elapsed, 45)
+        self.assertTrue(self.hub.peek_calls)
+        self.assertEqual(self.hub.read_events_calls, [])
         self.assertEqual(len(self.hub.events_of("agent_started")), 2)
-        self.assertGreaterEqual(len(self.hub.events_of("model_request")), 3)
-        self.assertGreaterEqual(len(self.upstream.request_bodies()), 3)
+        self.assertGreaterEqual(len(self.hub.events_of("model_request")), 4)
+        self.assertGreaterEqual(len(self.upstream.request_bodies()), 4)
 
     async def test_elapsed_interval_triggers_the_next_review(self):
         spec_path = self.make_spec(interval_s=0.25, max_reviews=2, max_turns=2)

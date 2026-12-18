@@ -1,10 +1,13 @@
 /**
  * Minecraft harness tools for the Pi coding-agent runtime.
  *
- * Registers the local `mcproxy` AF_UNIX model provider and six model-callable
- * tools that mirror the paper's persistent-memory and reference-search surface:
- *   memory_read / memory_write / memory_list / memory_search
- *   web_search / web_fetch
+ * Registers the local `mcproxy` AF_UNIX model provider and optional model-callable
+ * bridge tools gated by the one-shot bootstrap payload:
+ *   - web_search / web_fetch (only when `bootstrap.web_enabled === true`)
+ *   - memory_read / memory_write / memory_list / memory_search
+ *     (disabled by default so Pi players use unified filesystem memory under
+ *     `~/memory/private` and `~/memory/team`; enabled only when
+ *     `bootstrap.memory_tools_enabled === true`)
  *
  * All model and tool-bridge traffic travels over kernel-authenticated AF_UNIX
  * sockets bootstrapped from a single one-shot inherited FD (mc-ipc.js), so no
@@ -19,6 +22,15 @@ import { callBridge, getBootstrap, registerProxyProvider } from "./mc-ipc.js";
 // later child process can inherit or inspect it, while caching in memory for
 // subsequent `new_session` provider re-registrations.
 getBootstrap();
+
+const MEMORY_TOOL_NAMES = new Set([
+	"memory_read",
+	"memory_write",
+	"memory_list",
+	"memory_search",
+]);
+
+const WEB_TOOL_NAMES = new Set(["web_search", "web_fetch"]);
 
 const scopeSchema = (description) =>
 	Type.Union([Type.Literal("private"), Type.Literal("team")], { description });
@@ -103,8 +115,17 @@ const TOOL_SPECS = [
 ];
 
 export default function minecraftToolsExtension(pi) {
+	const bootstrap = getBootstrap();
 	registerProxyProvider(pi);
+	const memoryEnabled = Boolean(bootstrap && bootstrap.memory_tools_enabled === true);
+	const webEnabled = Boolean(bootstrap && bootstrap.web_enabled === true);
 	for (const spec of TOOL_SPECS) {
+		if (MEMORY_TOOL_NAMES.has(spec.name) && !memoryEnabled) {
+			continue;
+		}
+		if (WEB_TOOL_NAMES.has(spec.name) && !webEnabled) {
+			continue;
+		}
 		pi.registerTool({
 			name: spec.name,
 			label: spec.label,

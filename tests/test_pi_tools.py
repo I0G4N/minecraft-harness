@@ -29,7 +29,7 @@ from typing import Any
 
 import httpx
 
-from minecraft_harness.pi_runner import PI_TOOLS
+from minecraft_harness.pi_runner import PI_ALL_TOOLS, PI_TOOLS
 from minecraft_harness.pi_tool_bridge import PiToolBridge
 
 REPO = Path(__file__).resolve().parents[1]
@@ -400,10 +400,11 @@ class PiToolsExtensionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.process.wait()
         await self.server.close()
 
-    def spec(self) -> Path:
+    def spec(self, *, memory_tools_enabled: bool = True,
+             web_enabled: bool = True) -> Path:
         workspace = self.root / "workspace"
-        workspace.mkdir()
-        (self.root / "reference").mkdir()
+        workspace.mkdir(exist_ok=True)
+        (self.root / "reference").mkdir(exist_ok=True)
         document = {
             "schema_version": 1, "run_id": "tools-run", "agent_id": "player1",
             "role": "player", "runner_runtime": "pi",
@@ -412,10 +413,13 @@ class PiToolsExtensionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             "workspace_root": str(workspace),
             "reference_root": str(self.root / "reference"),
             "team_memory_root": str(self.root / "memory" / "team"),
+            "memory_tools_enabled": memory_tools_enabled,
+            "web_enabled": web_enabled,
             "broker_socket": None, "cli_environment": {},
             "agent_config": {"agent_id": "player1",
                              "goal": "Exercise the memory and web tools.",
                              "peers": [], "profile": "paper_aligned",
+                             "web": {"enabled": web_enabled},
                              "context_chars": 48000, "max_turns": 2},
             "model": {"kind": "fake"},
             "pi_model": {"base_url": self.upstream.base_url,
@@ -426,8 +430,12 @@ class PiToolsExtensionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         os.chmod(path, 0o600)
         return path
 
-    async def _run(self) -> None:
-        spec_path = self.spec()
+    async def _run(self, *, memory_tools_enabled: bool = True,
+                   web_enabled: bool = True) -> None:
+        spec_path = self.spec(
+            memory_tools_enabled=memory_tools_enabled,
+            web_enabled=web_enabled,
+        )
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "PYTHONPATH": str(SOURCE_ROOT),
@@ -465,9 +473,9 @@ class PiToolsExtensionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     for tool in (first_request.get("tools") or [])}
         self.assertTrue(EXPECTED_TOOLS <= declared,
                         f"missing declared tools: {EXPECTED_TOOLS - declared}")
-        # tools_sha256 reflects the full ten-tool interface.
+        # tools_sha256 reflects the full ten-tool opt-in interface.
         expected_hash = hashlib.sha256(
-            json.dumps({"tools": list(PI_TOOLS)}, sort_keys=True).encode()).hexdigest()
+            json.dumps({"tools": list(PI_ALL_TOOLS)}, sort_keys=True).encode()).hexdigest()
         self.assertEqual(self.hub.ready["tools_sha256"], expected_hash)
         # Every bridge call reached the fake control plane with clean params.
         self.assertEqual(len(self.hub.calls_for("memory.write")), 1)

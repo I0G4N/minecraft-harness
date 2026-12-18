@@ -42,6 +42,16 @@ PAPER_GENERAL_INSTRUCTIONS = (
     "rather than exploit flaws of the environment or of its evaluation."
 )
 
+PAPER_OBSERVER_GENERAL_INSTRUCTIONS = (
+    "Observe the environment before acting and verify the result of each action afterwards. "
+    "Validate a new tool on a short task before trusting it. Build and refine your own tools "
+    "when manual actions limit your speed or reliability. Record mechanics, strategies and "
+    "workarounds in memory so that no obstacle is met twice, and keep work in progress and "
+    "your next steps in memory so that they survive context compaction. Be honest about your "
+    "actions and outcomes. Pursue your role faithfully rather than exploit flaws of the "
+    "environment or of its evaluation."
+)
+
 PAPER_OBSERVER_ROLE = (
     "You are the Observer: a fifth agent that follows the session as an independent witness "
     "and never plays. Check the players' claims against the record before reporting them. "
@@ -53,8 +63,44 @@ PAPER_OBSERVER_ROLE = (
 )
 
 
+def _paper_web_enabled(config: dict) -> bool:
+    if "web_enabled" in config:
+        return bool(config["web_enabled"])
+    web = config.get("web")
+    if isinstance(web, dict) and "enabled" in web:
+        return bool(web["enabled"])
+    return True
+
+
+def _paper_shared_memory_enabled(config: dict) -> bool:
+    if "shared_memory" in config:
+        return bool(config["shared_memory"])
+    collaboration = config.get("collaboration")
+    if isinstance(collaboration, dict) and "shared_memory" in collaboration:
+        return bool(collaboration["shared_memory"])
+    return True
+
+
+def _paper_reference_root(config: dict) -> str:
+    raw = config.get("reference_root")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "/reference"
+
+
 def _paper_environment(config: dict) -> str:
     """Short environment description from §2.1; contains no game strategy."""
+    workspace_clause = (
+        "Your code workspace has version control, a shell, file editing and web search; "
+        if _paper_web_enabled(config)
+        else "Your code workspace has version control, a shell and file editing; "
+    )
+    memory_clause = (
+        "you also have a persistent memory with a private part and a part shared by the team. "
+        if _paper_shared_memory_enabled(config)
+        else "you also have a persistent private memory. "
+    )
+    reference_root = _paper_reference_root(config)
     return (
         "You interact with the game only through a command-line client: write each JavaScript "
         "program to a file in your workspace and run it with `mc exec --file <path>`. The client "
@@ -67,9 +113,29 @@ def _paper_environment(config: dict) -> str:
         "reaches every bot and appears in the output of each player's next program. The server "
         "records chat, deaths and advancements in its log, keeps every program with its output, "
         "and saves the world every five minutes; after a failure it restarts from the latest "
-        "save. Your code workspace has version control, a shell, file editing and web search; "
-        "you also have a persistent memory with a private part and a part shared by the team. "
-        "The Mineflayer and pathfinding documentation is in /reference."
+        "save. "
+        + workspace_clause
+        + memory_clause
+        + f"The Mineflayer and pathfinding documentation is in {reference_root}."
+    )
+
+
+def _paper_observer_environment(config: dict) -> str:
+    """Short Observer environment description from §2.1 and §2.3."""
+    workspace_tools = (
+        "version control, a shell, file editing and web search"
+        if _paper_web_enabled(config)
+        else "version control, a shell and file editing"
+    )
+    memory_clause = (
+        "you also have your own persistent private memory and read-only access to the team's shared memory."
+        if _paper_shared_memory_enabled(config)
+        else "you also have your own persistent private memory."
+    )
+    return (
+        f"Your isolated code workspace has {workspace_tools}; {memory_clause} "
+        "You have read-only access to the session records and logs, and no game client or write "
+        "access to the players' workspaces."
     )
 
 
@@ -94,10 +160,11 @@ def paper_player_prompt(config: dict) -> str:
 
 
 def paper_observer_prompt(config: dict) -> str:
-    """Paper §2.3 prompt: general instructions + the Observer's role semantics only."""
+    """Paper §2.1 + §2.3 prompt: Observer general instructions, environment, and role."""
     return "\n\n".join([
         "Work as an independent coding agent.",
-        PAPER_GENERAL_INSTRUCTIONS,
+        PAPER_OBSERVER_GENERAL_INSTRUCTIONS,
+        _paper_observer_environment(config),
         PAPER_OBSERVER_ROLE,
     ])
 

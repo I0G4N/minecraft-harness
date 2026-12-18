@@ -211,7 +211,12 @@ class ObserverAgent(AgentCore):
         db = self._db()
         for ref in refs:
             sequence = ref if type(ref) is int else ref.get("event_seq") if isinstance(ref, dict) else None
-            digest = ref.get("hash", ref.get("sha256")) if isinstance(ref, dict) else None
+            if isinstance(ref, str) and re.fullmatch(r"[a-f0-9]{64}", ref):
+                digest = ref
+            elif isinstance(ref, dict):
+                digest = ref.get("hash", ref.get("sha256"))
+            else:
+                digest = None
             if type(sequence) is int and db.execute("SELECT 1 FROM seen_events WHERE seq=?", (sequence,)).fetchone():
                 continue
             if isinstance(digest, str) and self._artifact_owned(digest):

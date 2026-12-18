@@ -357,8 +357,10 @@ class PiRunnerSpecTests(_ManagerFixture):
         self.assertEqual(spec["observer"], {"interval_s": 30, "max_reviews": 7})
         self.assertEqual(spec["interval_s"], 30)
         self.assertEqual(spec["max_reviews"], 7)
-        self.assertFalse(spec["shell_enabled"])
-        self.assertNotIn("team_memory_root", spec)
+        self.assertTrue(spec["shell_enabled"])
+        self.assertTrue(spec["shared_memory"])
+        self.assertEqual(spec["team_memory_root"], "/memory/team")
+        self.assertTrue(spec["team_memory_readonly"])
         self.assertIn(spec.get("broker_socket"), (None, ""))
         self.assertIn(spec.get("cli_environment"), (None, {}))
         # Player specs keep the full Pi player contract.
@@ -396,7 +398,8 @@ class PiRunnerSpecTests(_ManagerFixture):
         self.assertIn(f"src={reference},dst=/reference,readonly", command)
         self.assertIn(f"src={pi_tree},dst={pi_tree},readonly", command)
         self.assertIn(f"src={state_dir},dst=/state", command)
-        self.assertNotIn("dst=/memory/team", command)
+        team_memory = manager._pi_host_team_memory()
+        self.assertIn(f"src={team_memory},dst=/memory/team,readonly", command)
         self.assertNotIn("/run/mc-broker", command)
         self.assertNotIn("/var/run/docker.sock", command)
         self.assertNotIn("MC_AGENT_ID", command)
@@ -406,8 +409,8 @@ class PiRunnerSpecTests(_ManagerFixture):
         self.assertIn("HARNESS_PI_CONTEXT_WINDOW=32000", command)
         self.assertNotIn("PATH=/state/bin:", command)
         self.assertNotIn("--init", command)
-        # No shared team memory or broker directory is created for the Observer.
-        self.assertFalse((self.run_dir / "memory" / "team").exists())
+        # Shared team memory is mounted read-only; no broker directory is created for the Observer.
+        self.assertTrue((self.run_dir / "memory" / "team").is_dir())
         self.assertFalse((self.run_dir / "broker").exists())
 
     def test_observer_pi_process_spec_and_environment(self):

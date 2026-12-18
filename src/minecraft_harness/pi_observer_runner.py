@@ -1,21 +1,25 @@
-"""Pi Observer runner process for the paper-aligned experiment.
+"""Pi Observer runner process for the paper-aligned experiment (§2.1 + §2.3).
 
 The Python :class:`minecraft_harness.observer.agent.ObserverAgent` is replaced at
-runtime by a real Pi coding-agent process with a deliberately small, read-only
-observer tool surface:
+runtime by a real Pi coding-agent process running inside its own isolated
+workspace/container with Paper §2.1 coding-agent parity:
 
-* a loopback :class:`minecraft_harness.pi_model_proxy.PiModelProxy` provides the
-  OpenAI-compatible endpoint and meters every model review through the runner
-  RPC budget/ledger with ``role=observer`` and ``purpose=observer_review``;
-* a loopback :class:`minecraft_harness.pi_observer_bridge.PiObserverBridge`
-  exposes exactly ``records_read``, ``evidence_read``, ``observer_report`` and
-  ``infra_issue`` to the Pi extension; the bridge forwards them over the runner
-  RPC connection bound to the Observer identity;
-* Pi runs as a long-lived ``--mode rpc`` subprocess with only
-  ``read``/``write`` plus the four registered observer tools - no bash, no game
-  client, no memory or web tools;
+* a loopback/AF_UNIX :class:`minecraft_harness.pi_model_proxy.PiModelProxy`
+  provides the OpenAI-compatible endpoint and meters every model review through
+  the runner RPC budget/ledger with ``role=observer`` and
+  ``purpose=observer_review``;
+* a loopback/AF_UNIX :class:`minecraft_harness.pi_observer_bridge.PiObserverBridge`
+  exposes ``records_read``, ``evidence_read``, ``observer_report`` and
+  ``infra_issue`` (plus ``web_search``/``web_fetch`` when ``web.enabled`` is
+  true) to the Pi extension over the Observer RPC identity;
+* Pi runs as a long-lived ``--mode rpc`` subprocess with ``read``/``write``/
+  ``edit``/``bash`` (and Git in its own isolated ``/workspace``, private memory
+  ``~/memory/private``, and read-only ``~/memory/team`` when team memory is
+  enabled), with ZERO game client, ZERO broker socket, ZERO player workspace
+  write access, and ZERO SQLite memory or ledger write access;
 * Pi's session directory gives crash/resume continuity via ``--continue`` and is
-  bounded with the shared ``pi_runner`` retention policy;
+  bounded with the shared ``pi_runner`` retention policy and 95% ``new_session``
+  auto-rotation;
 * the runner speaks ``runner.ready``/``runner.heartbeat``/``runner.finished`` so
   the Supervisor/RunnerManager control plane can supervise it like any runner.
 
@@ -36,6 +40,7 @@ import stat
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -71,11 +76,19 @@ MAX_SPEC_BYTES = _pi.MAX_SPEC_BYTES
 MAX_PATH_CHARS = _pi.MAX_PATH_CHARS
 MAX_RUN_ID_CHARS = _pi.MAX_RUN_ID_CHARS
 
-OBSERVER_TOOLS = ("read", "write", "records_read", "evidence_read",
-                  "observer_report", "infra_issue")
-OBSERVER_READ_ONLY_TOOLS = frozenset({"read", "records_read", "evidence_read"})
+OBSERVER_BUILTIN_TOOLS = ("read", "write", "edit", "bash")
+OBSERVER_CORE_TOOLS = ("records_read", "evidence_read",
+                       "observer_report", "infra_issue")
+OBSERVER_WEB_TOOLS = ("web_search", "web_fetch")
+OBSERVER_TOOLS = OBSERVER_BUILTIN_TOOLS + OBSERVER_CORE_TOOLS
+OBSERVER_ALL_TOOLS = OBSERVER_TOOLS + OBSERVER_WEB_TOOLS
+OBSERVER_READ_ONLY_TOOLS = frozenset({
+    "read", "records_read", "evidence_read", "web_search", "web_fetch",
+})
 OBSERVER_EXTENSION_RELATIVE = Path("extensions") / "observer-tools.js"
 
+DEFAULT_PI_SESSION_ROTATION_LIMIT = 3
+MAX_PI_SESSION_ROTATION_LIMIT = 100
 DEFAULT_INTERVAL_S = 60.0
 MIN_INTERVAL_S = 0.05
 MAX_INTERVAL_S = 86_400.0
@@ -91,10 +104,22 @@ RESUME_PROMPT = (
     "Resume the review after a restart. Re-read the records and your workspace notes, "
     "re-verify anything uncertain, then publish an updated report."
 )
+ROTATED_PROMPT = (
+    "The previous Pi session exceeded its retention limit and was archived, so this is "
+    "a fresh session. Re-read your durable workspace notes and ~/memory/private, read "
+    "any new records since your last report, and publish an updated report."
+)
 REVIEW_PROMPT = (
     "A new review is due. Read the new records since your last report, check claims and "
     "important events against the record, verify artifacts where needed, and publish an "
     "updated report. Keep useful notes in your workspace."
+)
+MISSING_REPORT_NUDGE_PROMPT = (
+    "Review checkpoint: new experiment records are present for this review, but no "
+    "observer_report was published yet. Call observer_report now with a short "
+    "progress_summary, the verified_events you relied on, infrastructure_findings, "
+    "and evidence-referenced findings. Use insufficient_evidence when the record "
+    "cannot establish a claim."
 )
 
 PI_OBSERVER_READY_TIMEOUT_SECONDS = _pi.READY_TIMEOUT_SECONDS
@@ -140,6 +165,18 @@ class PiObserverSpec:
     max_reviews: int
     agent_config: dict[str, Any]
     pi_model: dict[str, Any]
+    pi_session_rotation_limit: int = DEFAULT_PI_SESSION_ROTATION_LIMIT
+    team_memory_root: Path | None = None
+    shared_memory: bool = False
+    web_enabled: bool = False
+
+
+def observer_tools_for_spec(spec: PiObserverSpec) -> tuple[str, ...]:
+    """Return the exact Pi --tools tuple enabled for this Observer."""
+    tools: list[str] = list(OBSERVER_BUILTIN_TOOLS) + list(OBSERVER_CORE_TOOLS)
+    if spec.web_enabled:
+        tools.extend(OBSERVER_WEB_TOOLS)
+    return tuple(tools)
 
 
 def _repo_root() -> Path:
@@ -202,8 +239,8 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
         # and agent_id=observer); fail closed rather than run with unusable tools.
         raise PiObserverError(
             "pi_observer_runner requires HARNESS_RUNNER_AGENT=observer")
-    # The Observer has no game client and no shell, so player CLI credentials and
-    # a game broker socket must never be present in its spec.
+    # The Observer has no game client, so player CLI credentials and a game
+    # broker socket must never be present in its spec.
     if document.get("cli_environment") not in (None, {}):
         raise PiObserverError("Observer runner spec must not carry player CLI credentials")
     if document.get("broker_socket") not in (None, ""):
@@ -254,6 +291,37 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
             or not _pi.MIN_RETENTION_BYTES <= pi_artifact_max_bytes
             <= _pi.MAX_RETENTION_BYTES):
         raise PiObserverError("Runner spec pi_artifact_max_bytes is out of range")
+    pi_session_rotation_limit = document.get(
+        "pi_session_rotation_limit", DEFAULT_PI_SESSION_ROTATION_LIMIT)
+    if (type(pi_session_rotation_limit) is not int
+            or not 0 <= pi_session_rotation_limit
+            <= MAX_PI_SESSION_ROTATION_LIMIT):
+        raise PiObserverError("Runner spec pi_session_rotation_limit is out of range")
+    raw_shared_memory = document.get("shared_memory")
+    if raw_shared_memory is None:
+        if "shared_memory" in agent_config:
+            raw_shared_memory = agent_config.get("shared_memory")
+        else:
+            raw_shared_memory = document.get("team_memory_root") is not None
+    if not isinstance(raw_shared_memory, bool):
+        raise PiObserverError("Runner spec shared_memory must be a boolean")
+    shared_memory = raw_shared_memory
+    raw_team_memory = document.get("team_memory_root")
+    if shared_memory and raw_team_memory is not None:
+        team_memory_root: Path | None = _pi._absolute_path(
+            raw_team_memory, "Runner spec team_memory_root")
+    else:
+        team_memory_root = None
+    raw_web_enabled = document.get("web_enabled")
+    if raw_web_enabled is None:
+        web_cfg = agent_config.get("web")
+        raw_web_enabled = (
+            bool(web_cfg.get("enabled", False))
+            if isinstance(web_cfg, dict) else False
+        )
+    if not isinstance(raw_web_enabled, bool):
+        raise PiObserverError("Runner spec web_enabled must be a boolean")
+    web_enabled = raw_web_enabled
     heartbeat_s = document.get("heartbeat_s", _pi.DEFAULT_HEARTBEAT_SECONDS)
     if isinstance(heartbeat_s, bool) or not isinstance(heartbeat_s, (int, float)):
         raise PiObserverError("Runner spec heartbeat_s must be a number")
@@ -283,6 +351,10 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
         pi_artifact_max_bytes=pi_artifact_max_bytes,
         heartbeat_s=heartbeat_s, interval_s=interval_s,
         max_reviews=max_reviews, agent_config=agent_config, pi_model=pi_model,
+        pi_session_rotation_limit=pi_session_rotation_limit,
+        team_memory_root=team_memory_root,
+        shared_memory=shared_memory,
+        web_enabled=web_enabled,
     )
 
 
@@ -292,11 +364,21 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
 
 def _observer_appendix(spec: PiObserverSpec) -> str:
     """Short environment note appended to the paper Observer prompt."""
-    return "\n".join([
+    lines = [
         "Runtime environment:",
-        f"- Your workspace is {spec.workspace_root}; use read/write to keep review notes.",
-        "- You are an independent witness: you do not play and you have no game client, "
-        "shell, memory or web tools.",
+        f"- Your isolated workspace is {spec.workspace_root} (with Git); built-in tools: "
+        "read, write, edit, bash.",
+        "- Persistent private memory is at ~/memory/private "
+        f"({spec.workspace_root / 'memory' / 'private'}).",
+    ]
+    if spec.shared_memory and spec.team_memory_root is not None:
+        lines.append(
+            f"- Read-only team memory is at ~/memory/team ({spec.team_memory_root}); "
+            "inspect team notes without modifying them."
+        )
+    lines.extend([
+        "- You are an independent witness: you do not play, you have no `mc` game client "
+        "or game broker access, and you have no write access to player workspaces or the ledger.",
         "- records_read returns experiment records page by page; cite an event by its "
         "event_seq. evidence_read reads one referenced artifact; cite its SHA256 hash.",
         "- observer_report publishes your advisory report: progress_summary, "
@@ -306,12 +388,17 @@ def _observer_appendix(spec: PiObserverSpec) -> str:
         "- infra_issue is only for failures of the environment; use kind reconnect, "
         "runtime_recovery, server_recovery, broken_tool or quota_ceiling. Never intervene "
         "in the players' strategy or game state.",
-        "- Never invent evidence. If the record cannot establish a claim, say so.",
     ])
+    if spec.web_enabled:
+        lines.append("- Reference web tools available: web_search and web_fetch.")
+    lines.append("- Never invent evidence. If the record cannot establish a claim, say so.")
+    return "\n".join(lines)
 
 
 def _system_prompt(spec: PiObserverSpec) -> str:
-    config = spec.agent_config
+    config = dict(spec.agent_config)
+    config["web_enabled"] = spec.web_enabled
+    config["shared_memory"] = spec.shared_memory
     if config.get("profile") == "paper_aligned":
         base = paper_observer_prompt(config)
     else:
@@ -333,14 +420,16 @@ def _extension_path(spec: PiObserverSpec) -> Path:
 
 
 def _observer_command(spec: PiObserverSpec, *, prompt_path: Path, session_dir: Path,
-                      node: str, resume: bool, extension_path: Path) -> list[str]:
+                      node: str, resume: bool, extension_path: Path,
+                      tools: tuple[str, ...] | None = None) -> list[str]:
+    effective_tools = tools if tools is not None else observer_tools_for_spec(spec)
     command = [
         node, str(spec.pi_cli),
         "--mode", "rpc",
         "--offline",
         "--provider", "mcproxy",
         "--model", str(spec.pi_model["model"]),
-        "--tools", ",".join(OBSERVER_TOOLS),
+        "--tools", ",".join(effective_tools),
         "--system-prompt", str(prompt_path),
         "--session-dir", str(session_dir),
         "--no-context-files",
@@ -405,6 +494,34 @@ class PiObserverPaths:
     models_path: Path
     system_prompt_path: Path
     log_path: Path
+    cursor_path: Path
+
+
+def _load_event_cursor(path: Path) -> int:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if isinstance(data, dict):
+        value = data.get("event_cursor")
+        if type(value) is int and value >= 0:
+            return value
+    return 0
+
+
+def _save_event_cursor(path: Path, cursor: int) -> None:
+    if type(cursor) is not int or cursor < 0:
+        return
+    payload = json.dumps({"event_cursor": cursor}, sort_keys=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        _pi._write_private(tmp, payload)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 @dataclass
@@ -463,6 +580,7 @@ def prepare_observer(environment: _pi.PiEnvironment,
         models_path=spec.state_root / "home" / ".pi" / "agent" / "models.json",
         system_prompt_path=spec.state_root / "system-prompt.txt",
         log_path=spec.state_root / "pi.log",
+        cursor_path=spec.state_root / "observer-cursor.json",
     )
     for directory in (spec.state_root, spec.workspace_root, paths.home,
                       paths.agent_dir, paths.session_dir, paths.bin_dir,
@@ -473,6 +591,12 @@ def prepare_observer(environment: _pi.PiEnvironment,
             raise PiObserverError(
                 f"Could not create observer directory {directory}: "
                 f"{exc.strerror or type(exc).__name__}") from None
+    _pi._prepare_memory_home_links(
+        paths.home,
+        spec.workspace_root / "memory" / "private",
+        spec.team_memory_root if spec.shared_memory else None,
+        team_readonly=True,
+    )
     # Bounded session retention runs before the resume decision and before any
     # Pi process can append more session data (shared pi_runner policy).
     session_retention = _pi.apply_session_retention(
@@ -482,7 +606,8 @@ def prepare_observer(environment: _pi.PiEnvironment,
     client = _pi.RpcClient(str(environment.socket_path), environment.token,
                            environment.agent_id, environment.role)
     _pi._record_session_retention(client, spec.agent_id, session_retention,
-                                  max_bytes=spec.pi_session_max_bytes)
+                                  max_bytes=spec.pi_session_max_bytes,
+                                  runtime="pi-observer")
 
     def _record_artifact_retention(payload: dict[str, Any]) -> None:
         event_kind = payload.get("event", "pi_artifact_retention")
@@ -514,23 +639,26 @@ def prepare_observer(environment: _pi.PiEnvironment,
         proxy_base_url = proxy.start()
         bridge = PiObserverBridge(client, agent_id=spec.agent_id,
                                   expected_agent_id=environment.agent_id,
-                                  socket_path=bridge_socket)
+                                  socket_path=bridge_socket,
+                                  web_enabled=spec.web_enabled)
         bridge.start()
         extension_path = _extension_path(spec)
         system_prompt = _system_prompt(spec)
+        effective_tools = observer_tools_for_spec(spec)
         # Defensively remove any stale auth/models files from older runs.
         _pi._scrub_pi_cli_auth_files(paths.agent_dir)
         _pi._write_private(paths.system_prompt_path, system_prompt)
         prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
         tools_sha256 = hashlib.sha256(
-            json.dumps({"tools": list(OBSERVER_TOOLS)},
+            json.dumps({"tools": list(effective_tools)},
                        sort_keys=True).encode("utf-8")).hexdigest()
         session_resume = session_retention.resume
         node = _pi._resolve_node()
         command = _observer_command(spec, prompt_path=paths.system_prompt_path,
                                     session_dir=paths.session_dir, node=node,
                                     resume=session_resume,
-                                    extension_path=extension_path)
+                                    extension_path=extension_path,
+                                    tools=effective_tools)
         child_env = _child_environment(home=paths.home, bin_dir=paths.bin_dir,
                                        tmp_dir=paths.tmp_dir,
                                        preload_guard=_pi._prctl_guard_path(spec))
@@ -540,6 +668,7 @@ def prepare_observer(environment: _pi.PiEnvironment,
             "bridge_socket": bridge.socket_path,
             "bridge_token": bridge.token,
             "model": _pi._pi_model_descriptor(spec, proxy_base_url),
+            "web_enabled": bool(spec.web_enabled),
         }
     except BaseException:
         if bridge is not None:
@@ -627,6 +756,18 @@ def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
         })
         if tool == "observer_report" and not record.get("isError"):
             state["reports"] = _reports(state) + 1
+        elif tool == "records_read" and not record.get("isError") and isinstance(result, dict):
+            details = result.get("details")
+            if isinstance(details, dict):
+                count = details.get("count")
+                if type(count) is int and count > 0:
+                    state["review_records_read_count"] = (
+                        int(state.get("review_records_read_count", 0)) + count
+                    )
+                next_cursor = details.get("next_cursor")
+                if type(next_cursor) is int and next_cursor > int(state.get("event_cursor", 0)):
+                    state["event_cursor"] = next_cursor
+                    _save_event_cursor(prepared.paths.cursor_path, next_cursor)
     elif record_type == "compaction_start":
         state["compaction_reason"] = record.get("reason")
     elif record_type == "compaction_end":
@@ -639,6 +780,7 @@ def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
             "result_ref": reference,
         })
     elif record_type == "agent_settled":
+        state["in_review_turn"] = False
         prepared.append_event("agent_turn", {
             "runtime": "pi-observer", "round": _turns(state),
             "reviews": _reviews(state), "reports": _reports(state),
@@ -679,11 +821,12 @@ async def _wait_for_review_trigger(prepared: PreparedPiObserver,
                                    state: dict[str, Any]) -> str:
     """Wait for an important ledger event or the review interval.
 
-    Returns ``important``, ``interval``, ``stop`` or ``exit``.  Ledger polling is
-    bounded to at most once per second and always advances the stored cursor.
+    Uses the strictly read-only ``observer.peek_updates`` RPC (never
+    ``recorder.read_events``) so idle polling never pre-marks events as seen
+    or grants artifact ACLs before the Observer model actually reads them.
     """
     deadline = time.monotonic() + prepared.spec.interval_s
-    cursor = state.get("event_cursor", 0)
+    cursor = int(state.get("event_cursor", 0))
     next_session_guard = time.monotonic() + SESSION_GUARD_SECONDS
     while True:
         if stop_event.is_set():
@@ -691,26 +834,41 @@ async def _wait_for_review_trigger(prepared: PreparedPiObserver,
         if process.returncode is not None:
             return "exit"
         try:
-            page = await prepared.client.call(
-                "recorder.read_events", {"after": cursor, "limit": 1000},
+            peek = await prepared.client.call(
+                "observer.peek_updates", {"after": cursor, "limit": 1000},
                 timeout_s=30.0)
         except asyncio.CancelledError:
             raise
         except Exception:
-            page = []
-        events, next_cursor = _event_list(page)
-        if next_cursor is not None and next_cursor >= cursor:
-            cursor = next_cursor
-        state["event_cursor"] = cursor
-        if any(_important_event(event) for event in events):
-            return "important"
+            peek = {}
+        if stop_event.is_set():
+            return "stop"
+        if isinstance(peek, dict):
+            scanned_seq = peek.get("scanned_seq")
+            latest_seq = peek.get("latest_seq")
+            next_cursor = (
+                scanned_seq if type(scanned_seq) is int
+                else latest_seq if type(latest_seq) is int else None
+            )
+            if next_cursor is not None and next_cursor > cursor:
+                cursor = next_cursor
+                state["event_cursor"] = cursor
+                _save_event_cursor(prepared.paths.cursor_path, cursor)
+            new_count = peek.get("new_events_count")
+            if type(new_count) is int and new_count > 0:
+                state["pending_new_events"] = (
+                    int(state.get("pending_new_events", 0)) + new_count
+                )
+            if bool(peek.get("important_pending")):
+                return "important"
         now = time.monotonic()
         if now >= deadline:
             return "interval"
         if now >= next_session_guard:
             next_session_guard = now + SESSION_GUARD_SECONDS
             try:
-                if _pi._check_active_session_limit(prepared, state, stop_event):
+                if _pi._check_active_session_limit(
+                        prepared, state, stop_event, runtime="pi-observer"):
                     return "stop" if stop_event.is_set() else "exit"
             except Exception:
                 pass
@@ -788,30 +946,112 @@ def _stop_result(prepared: PreparedPiObserver, state: dict[str, Any],
             "reports": _reports(state), "reason": reason}
 
 
+def _initial_prompt(prepared: PreparedPiObserver) -> str:
+    if prepared.session_rotated:
+        return ROTATED_PROMPT
+    return RESUME_PROMPT if prepared.session_resume else INITIAL_PROMPT
+
+
+def _observer_rotation_prompt(handoff: str) -> str:
+    if not handoff:
+        return ROTATED_PROMPT
+    return (
+        "The previous Pi session exceeded its retention limit and was archived, so this is "
+        "a fresh session. A handoff summary produced by the previous session follows.\n\n"
+        "--- HANDOFF SUMMARY ---\n" + handoff + "\n--- END HANDOFF SUMMARY ---\n\n"
+        "Read your durable notes in ~/memory/private and your workspace, read any new "
+        "records since your last report, and continue publishing incremental reports."
+    )
+
+
+async def _observer_command_response(prepared: PreparedPiObserver,
+                                     process: asyncio.subprocess.Process,
+                                     queue: asyncio.Queue,
+                                     state: dict[str, Any],
+                                     command: dict[str, Any],
+                                     *, timeout_s: float = 30.0) -> dict[str, Any]:
+    """Send one Pi RPC command and wait for its matching response event."""
+    stdin = process.stdin
+    if stdin is None:
+        raise PiObserverError("Pi subprocess has no stdin pipe")
+    request_id = "rotation-" + uuid.uuid4().hex
+    await _pi._send_json(stdin, {**command, "id": request_id})
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            record = await asyncio.wait_for(
+                queue.get(), timeout=min(0.5, max(0.01, deadline - time.monotonic())))
+        except asyncio.TimeoutError:
+            continue
+        if record is None:
+            raise PiObserverError("Pi exited while waiting for an RPC response")
+        if record.get("type") == "response" and record.get("id") == request_id:
+            return record
+        _handle_pi_event(prepared, record, state)
+    raise PiObserverError("timed out waiting for Pi RPC response")
+
+
 async def _abort_and_wait(prepared: PreparedPiObserver,
                           process: asyncio.subprocess.Process,
                           queue: asyncio.Queue,
                           state: dict[str, Any], reason: str) -> dict[str, Any]:
-    """Abort the active Pi review, wait briefly for Pi, then hard-stop it."""
+    """Abort the active Pi review, wait briefly for Pi, then rotate or hard-stop."""
     state["status"] = "stopping"
-    stdin = process.stdin
-    if stdin is not None:
-        try:
-            await _pi._send_json(stdin, {"type": "abort"})
-        except (BrokenPipeError, ConnectionError, RuntimeError, OSError):
-            pass
-    deadline = time.monotonic() + PI_OBSERVER_ABORT_GRACE_SECONDS
-    while time.monotonic() < deadline and process.returncode is None:
-        remaining = deadline - time.monotonic()
-        try:
-            record = await asyncio.wait_for(queue.get(),
-                                            timeout=min(0.25, max(0.01, remaining)))
-        except asyncio.TimeoutError:
-            continue
-        if record is None:
-            break
-        if record.get("type") == "agent_settled":
-            break
+    settled = False
+    if state.get("in_review_turn"):
+        stdin = process.stdin
+        if stdin is not None:
+            try:
+                await _pi._send_json(stdin, {"type": "abort"})
+            except (BrokenPipeError, ConnectionError, RuntimeError, OSError):
+                pass
+        deadline = time.monotonic() + PI_OBSERVER_ABORT_GRACE_SECONDS
+        while time.monotonic() < deadline and process.returncode is None:
+            remaining = deadline - time.monotonic()
+            try:
+                record = await asyncio.wait_for(
+                    queue.get(), timeout=min(0.25, max(0.01, remaining)))
+            except asyncio.TimeoutError:
+                continue
+            if record is None:
+                break
+            if record.get("type") == "agent_settled":
+                state["in_review_turn"] = False
+                settled = True
+                break
+    elif process.returncode is None:
+        # Observer was idle between reviews; Pi is already settled and ready
+        # for an in-place new_session rotation without waiting for abort.
+        settled = True
+    if (state.get("session_rotation_requested") and state.get("rotation_allowed")
+            and not state.get("signal_stopped") and not state.get("budget_stopped")):
+        if not settled or process.returncode is not None:
+            await _pi._close_stdin(process)
+            await _pi._terminate_process(process, PI_OBSERVER_TERMINATE_GRACE_SECONDS)
+            prepared.append_event("pi_session_rotation_failed", {
+                "runtime": "pi-observer", "reason": "rotation_abort_timeout",
+                "bytes": state.get("session_bytes"),
+                "limit_bytes": prepared.spec.pi_session_max_bytes,
+                "process_exited": process.returncode is not None,
+            })
+            return {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "pi_session_rotation_abort_timeout",
+                "turns": _turns(state), "reviews": _reviews(state),
+                "reports": _reports(state),
+                "session_bytes": state.get("session_bytes"),
+                "session_limit_bytes": prepared.spec.pi_session_max_bytes,
+            }
+        return {
+            "agent_id": prepared.spec.agent_id,
+            "status": "session_rotate",
+            "reason": "pi_session_max_bytes",
+            "turns": _turns(state), "reviews": _reviews(state),
+            "reports": _reports(state),
+            "session_bytes": state.get("session_bytes"),
+            "session_limit_bytes": prepared.spec.pi_session_max_bytes,
+        }
     await _pi._close_stdin(process)
     await _pi._terminate_process(process, PI_OBSERVER_TERMINATE_GRACE_SECONDS)
     result = _stop_result(prepared, state, reason)
@@ -842,21 +1082,34 @@ async def _session_loop(prepared: PreparedPiObserver,
                         queue: asyncio.Queue,
                         stop_event: asyncio.Event,
                         stop_wait: asyncio.Task,
-                        state: dict[str, Any]) -> dict[str, Any]:
+                        state: dict[str, Any],
+                        initial_prompt: str | None = None) -> dict[str, Any]:
     stdin = process.stdin
     if stdin is None:
         raise PiObserverError("Pi subprocess has no stdin pipe")
-    prompt_counter = 0
+    prompt_counter = _reviews(state)
+    review_reports_before = _reports(state)
+    nudged_this_review = False
 
-    async def send_prompt(message: str) -> None:
-        nonlocal prompt_counter
-        prompt_counter += 1
-        state["rounds"] = prompt_counter
-        state["reviews"] = prompt_counter
-        await _pi._send_json(stdin, {"id": f"review-{prompt_counter}",
+    async def send_prompt(message: str, *, nudge: bool = False) -> None:
+        nonlocal prompt_counter, review_reports_before, nudged_this_review
+        if not nudge:
+            prompt_counter += 1
+            state["rounds"] = prompt_counter
+            state["reviews"] = prompt_counter
+            review_reports_before = _reports(state)
+            state["review_records_read_count"] = 0
+            nudged_this_review = False
+            prompt_id = f"review-{prompt_counter}"
+        else:
+            nudged_this_review = True
+            prompt_id = f"review-{prompt_counter}-nudge"
+        state["in_review_turn"] = True
+        await _pi._send_json(stdin, {"id": prompt_id,
                                      "type": "prompt", "message": message})
 
-    await send_prompt(RESUME_PROMPT if prepared.session_resume else INITIAL_PROMPT)
+    await send_prompt(
+        initial_prompt if initial_prompt is not None else _initial_prompt(prepared))
     max_model_failures = int(
         prepared.spec.agent_config.get("max_model_failures", 5) or 5)
     max_model_failures = max(1, min(max_model_failures, 100))
@@ -914,7 +1167,7 @@ async def _session_loop(prepared: PreparedPiObserver,
                                             "prompt_rejected")
         if record.get("type") != "agent_settled":
             continue
-        # One review settled: decide whether another review is due.
+        # One review settled: decide whether to nudge or wait for the next review.
         if process.returncode is not None:
             continue  # the EOF branch classifies the exit
         try:
@@ -950,6 +1203,36 @@ async def _session_loop(prepared: PreparedPiObserver,
                       "upstream_errors": prepared.proxy.upstream_errors}
             return await _finish_terminated(prepared, process, state, result,
                                             "pi_upstream_errors")
+        # Bounded missing-report nudge (mirrors ObserverAgent.run()): if this
+        # review had new non-observer records and settled without calling
+        # observer_report, give the model one follow-up chance before moving on.
+        report_landed = _reports(state) > review_reports_before
+        if not report_landed and not nudged_this_review and not stop_event.is_set():
+            has_new_evidence = (
+                int(state.get("review_records_read_count", 0)) > 0
+                or int(state.get("pending_new_events", 0)) > 0
+            )
+            if not has_new_evidence:
+                try:
+                    peek = await prepared.client.call(
+                        "observer.peek_updates",
+                        {"after": int(state.get("event_cursor", 0)), "limit": 1000},
+                        timeout_s=30.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    peek = {}
+                if isinstance(peek, dict) and type(peek.get("new_events_count")) is int:
+                    has_new_evidence = peek["new_events_count"] > 0
+            if has_new_evidence:
+                prepared.append_event("observer_review_missing_report", {
+                    "runtime": "pi-observer",
+                    "review": prompt_counter,
+                    "through_cursor": int(state.get("event_cursor", 0)),
+                })
+                await send_prompt(MISSING_REPORT_NUDGE_PROMPT, nudge=True)
+                continue
+        state["pending_new_events"] = 0
         if prompt_counter >= prepared.spec.max_reviews:
             result = {"agent_id": prepared.spec.agent_id,
                       "status": "turns_exhausted", "turns": _turns(state),
@@ -986,8 +1269,18 @@ async def _session_loop(prepared: PreparedPiObserver,
 async def _run_prepared(prepared: PreparedPiObserver,
                         early_stop: threading.Event,
                         real_stdout: Any) -> int:
-    state: dict[str, Any] = {"status": "running", "rounds": 0,
-                             "reviews": 0, "reports": 0, "event_cursor": 0}
+    initial_cursor = _load_event_cursor(prepared.paths.cursor_path)
+    state: dict[str, Any] = {
+        "status": "running", "rounds": 0, "reviews": 0, "reports": 0,
+        "event_cursor": initial_cursor,
+        "pending_new_events": 0,
+        "review_records_read_count": 0,
+        "in_review_turn": False,
+        "session_rotations": 0,
+        "session_alerted": [],
+        "session_last_sample_at": time.monotonic(),
+        "session_last_sample_bytes": None,
+    }
     stop_event = asyncio.Event()
     _pi._install_stop_signal_handlers(stop_event, state)
     remove_zombie_reaper = install_zombie_reaper()
@@ -1014,10 +1307,13 @@ async def _run_prepared(prepared: PreparedPiObserver,
         remove_zombie_reaper()
         return 0
 
+    rotation_limit = max(
+        0, int(getattr(prepared.spec, "pi_session_rotation_limit", 0) or 0))
     log_handle = open(prepared.paths.log_path, "ab")
     process: asyncio.subprocess.Process | None = None
     heartbeat_task: asyncio.Task | None = None
     budget_task: asyncio.Task | None = None
+    guard_task: asyncio.Task | None = None
     stop_wait: asyncio.Task | None = None
     pump_task: asyncio.Task | None = None
     try:
@@ -1052,34 +1348,170 @@ async def _run_prepared(prepared: PreparedPiObserver,
         budget_task = asyncio.create_task(
             _pi._budget_watch_loop(prepared.client, stop_event, state),
             name="pi-observer-budget-watch")
-        stop_wait = asyncio.create_task(stop_event.wait(),
-                                        name="pi-observer-stop")
-        try:
-            return_value = await _session_loop(prepared, process, queue,
-                                               stop_event, stop_wait, state)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            return_value = {"agent_id": prepared.spec.agent_id,
-                            "status": "infra_failed", "turns": _turns(state),
-                            "reviews": _reviews(state), "reports": _reports(state),
-                            "error": type(exc).__name__}
-            prepared.append_event("agent_error", {
-                "runtime": "pi-observer", "error": type(exc).__name__})
-            prepared.append_event("agent_stopped", {
-                "runtime": "pi-observer", "status": "infra_failed",
-                "turns": _turns(state), "reviews": _reviews(state),
-                "reports": _reports(state)})
-        state["status"] = return_value.get("status", "infra_failed")
-        await _pi._deliver_finished(prepared.client, return_value, real_stdout,
-                                    runner_token=prepared.environment.token)
-        return 0
+        initial_prompt = _initial_prompt(prepared)
+        while True:
+            if (state.get("signal_stopped") or state.get("budget_stopped")
+                    or early_stop.is_set()):
+                state["stop_requested"] = True
+                reason = "budget_stop" if state.get("budget_stopped") else "signal"
+                return_value = await _abort_and_wait(
+                    prepared, process, queue, state, reason)
+            else:
+                stop_event.clear()
+                state["rotation_allowed"] = rotation_limit > 0
+                guard_task = asyncio.create_task(
+                    _pi._session_guard_loop(
+                        prepared, stop_event, state, runtime="pi-observer"),
+                    name="pi-observer-session-guard")
+                stop_wait = asyncio.create_task(stop_event.wait(),
+                                                name="pi-observer-stop")
+                try:
+                    return_value = await _session_loop(
+                        prepared, process, queue, stop_event, stop_wait, state,
+                        initial_prompt=initial_prompt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return_value = {"agent_id": prepared.spec.agent_id,
+                                    "status": "infra_failed", "turns": _turns(state),
+                                    "reviews": _reviews(state), "reports": _reports(state),
+                                    "error": type(exc).__name__}
+                    prepared.append_event("agent_error", {
+                        "runtime": "pi-observer", "error": type(exc).__name__})
+                    prepared.append_event("agent_stopped", {
+                        "runtime": "pi-observer", "status": "infra_failed",
+                        "turns": _turns(state), "reviews": _reviews(state),
+                        "reports": _reports(state)})
+                for task in (guard_task, stop_wait):
+                    if task is not None and not task.done():
+                        task.cancel()
+                await asyncio.gather(*[task for task in (guard_task, stop_wait)
+                                       if task is not None], return_exceptions=True)
+                guard_task = stop_wait = None
+            if (return_value.get("status") == "session_rotate"
+                    and not state.get("signal_stopped")
+                    and not state.get("budget_stopped")
+                    and not early_stop.is_set()):
+                if state["session_rotations"] < rotation_limit:
+                    old_files = [item["path"] for item in
+                                 _pi._session_files(prepared.paths.session_dir)]
+                    handoff = await asyncio.to_thread(
+                        _pi._latest_compaction_summary, prepared.paths.session_dir)
+                    old_bytes = int(state.get("session_bytes") or 0)
+                    try:
+                        response = await _observer_command_response(
+                            prepared, process, queue, state,
+                            {"type": "new_session"}, timeout_s=30.0)
+                        if not response.get("success"):
+                            raise PiObserverError(
+                                "Pi new_session rejected: " +
+                                str(response.get("error", ""))[:500])
+                        archived = []
+                        for path in old_files:
+                            if path.is_file():
+                                archived.append(_pi._archive_session_path(
+                                    path, prepared.paths.session_dir,
+                                    prepared.spec.state_root))
+                    except Exception as exc:
+                        prepared.append_event("pi_session_rotation_failed", {
+                            "runtime": "pi-observer", "reason": "new_session_failed",
+                            "error": type(exc).__name__,
+                            "bytes": old_bytes,
+                            "limit_bytes": prepared.spec.pi_session_max_bytes,
+                        })
+                        return_value = {
+                            "agent_id": prepared.spec.agent_id,
+                            "status": "infra_failed",
+                            "reason": "pi_session_rotation_failed",
+                            "error": type(exc).__name__,
+                            "turns": _turns(state), "reviews": _reviews(state),
+                            "reports": _reports(state),
+                            "session_bytes": old_bytes,
+                            "session_limit_bytes": prepared.spec.pi_session_max_bytes,
+                        }
+                        prepared.append_event("agent_stopped", {
+                            "runtime": "pi-observer", "status": "infra_failed",
+                            "reason": "pi_session_rotation_failed",
+                            "turns": _turns(state), "reviews": _reviews(state),
+                            "reports": _reports(state)})
+                    else:
+                        state["session_rotations"] += 1
+                        state["session_limit"] = False
+                        state["session_rotation_requested"] = False
+                        state["session_alerted"] = []
+                        state["session_bytes"] = 0
+                        state["session_last_sample_at"] = time.monotonic()
+                        state["session_last_sample_bytes"] = None
+                        state["status"] = "running"
+                        prepared.append_event("pi_session_rotated", {
+                            "runtime": "pi-observer",
+                            "reason": "pi_session_max_bytes",
+                            "automatic": True,
+                            "rotation": state["session_rotations"],
+                            "session_epoch": state["session_rotations"],
+                            "bytes": old_bytes,
+                            "limit_bytes": prepared.spec.pi_session_max_bytes,
+                            "archived": archived,
+                            "handoff_chars": len(handoff),
+                            "handoff_sha256": hashlib.sha256(
+                                handoff.encode("utf-8")).hexdigest(),
+                        })
+                        initial_prompt = _observer_rotation_prompt(handoff)
+                        continue
+                else:
+                    prepared.append_event("pi_session_rotation_exhausted", {
+                        "runtime": "pi-observer", "reason": "pi_session_max_bytes",
+                        "rotations": state["session_rotations"],
+                        "limit": rotation_limit,
+                        "bytes": state.get("session_bytes"),
+                        "limit_bytes": prepared.spec.pi_session_max_bytes,
+                    })
+                    return_value = {
+                        "agent_id": prepared.spec.agent_id,
+                        "status": "infra_failed",
+                        "reason": "pi_session_rotation_exhausted",
+                        "turns": _turns(state), "reviews": _reviews(state),
+                        "reports": _reports(state),
+                        "session_rotations": state["session_rotations"],
+                        "session_bytes": state.get("session_bytes"),
+                        "session_limit_bytes": prepared.spec.pi_session_max_bytes,
+                    }
+                    prepared.append_event("agent_stopped", {
+                        "runtime": "pi-observer", "status": "infra_failed",
+                        "reason": "pi_session_rotation_exhausted",
+                        "turns": _turns(state), "reviews": _reviews(state),
+                        "reports": _reports(state)})
+            elif return_value.get("status") == "session_rotate":
+                state["stop_requested"] = True
+                reason = "budget_stop" if state.get("budget_stopped") else "signal"
+                await _pi._close_stdin(process)
+                await _pi._terminate_process(
+                    process, PI_OBSERVER_TERMINATE_GRACE_SECONDS)
+                return_value = {
+                    "agent_id": prepared.spec.agent_id,
+                    "status": "stopped", "turns": _turns(state),
+                    "reviews": _reviews(state), "reports": _reports(state),
+                    "reason": reason,
+                }
+                prepared.append_event("agent_stopped", {
+                    "runtime": "pi-observer", "status": "stopped",
+                    "turns": _turns(state), "reviews": _reviews(state),
+                    "reports": _reports(state), "reason": reason})
+            state["status"] = return_value.get("status", "infra_failed")
+            return_value.setdefault("session_rotations", state["session_rotations"])
+            return_value.setdefault("event_cursor", int(state.get("event_cursor", 0)))
+            _save_event_cursor(prepared.paths.cursor_path,
+                               int(state.get("event_cursor", 0)))
+            await _pi._deliver_finished(prepared.client, return_value, real_stdout,
+                                        runner_token=prepared.environment.token)
+            return 0
     finally:
-        for task in (pump_task, heartbeat_task, budget_task, stop_wait):
+        for task in (pump_task, heartbeat_task, budget_task, guard_task, stop_wait):
             if task is not None and not task.done():
                 task.cancel()
         await asyncio.gather(*[task for task in
-                               (pump_task, heartbeat_task, budget_task, stop_wait)
+                               (pump_task, heartbeat_task, budget_task,
+                                guard_task, stop_wait)
                                if task is not None], return_exceptions=True)
         if process is not None:
             try:
@@ -1091,9 +1523,18 @@ async def _run_prepared(prepared: PreparedPiObserver,
         prepared.proxy.set_allowed_peer_pid(None)
         prepared.bridge.set_allowed_peer_pid(None)
         try:
-            _pi.apply_session_retention(
+            _save_event_cursor(prepared.paths.cursor_path,
+                               int(state.get("event_cursor", 0)))
+        except Exception:
+            pass
+        try:
+            retention = _pi.apply_session_retention(
                 prepared.paths.session_dir, max_bytes=prepared.spec.pi_session_max_bytes,
                 state_root=prepared.spec.state_root)
+            _pi._record_session_retention(
+                prepared.client, prepared.spec.agent_id, retention,
+                max_bytes=prepared.spec.pi_session_max_bytes,
+                runtime="pi-observer")
         except Exception:
             pass
         try:

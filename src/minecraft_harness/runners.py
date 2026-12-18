@@ -155,6 +155,14 @@ _PI_BUDGET_STATE_FILE = "pi-budget.sqlite3"
 _OBSERVER_EVENT_JSON_LIMIT = 8000
 _OBSERVER_FINDING_STATUSES = frozenset({
     "verified", "player_claim", "insufficient_evidence", "contradicted"})
+_OBSERVER_IMPORTANT_KINDS = frozenset({
+    "runtime_reset", "runtime_fault", "recovery_failed", "server_error",
+    "infra_failed", "execution_unknown", "success_candidate", "task_success",
+    "world_restored", "reliability_failed", "runtime_recovery_started",
+    "runtime_recovery_completed", "first_success_verified",
+    "agent_degraded", "agent_task_crashed", "agent_task_cancelled",
+    "observer_degraded", "server_unavailable", "runtime_unavailable",
+})
 _ARTIFACT_DIGEST_PATTERN = re.compile(r"[a-f0-9]{64}")
 
 
@@ -354,7 +362,7 @@ class ServiceHub:
     MEMORY_METHODS = ("memory.read", "memory.write", "memory.list", "memory.search")
     WEB_METHODS = ("web.search", "web.fetch")
     OBSERVER_METHODS = ("observer.records_read", "observer.evidence_read",
-                        "observer.report")
+                        "observer.report", "observer.peek_updates")
     PI_BUDGET_METHODS = ("pi.budget.take", "pi.budget.charge_metadata",
                          "pi.budget.snapshot")
     WORKSPACE_METHODS = ("workspace.read", "workspace.write", "workspace.remove",
@@ -425,6 +433,20 @@ class ServiceHub:
     def _require_player(role: str, surface: str) -> None:
         if role != "player":
             raise PermissionError(f"Only player runners may access {surface} RPC methods")
+
+    def _web_enabled_in_config(self) -> bool:
+        web = self.config.get("web", {}) if isinstance(self.config, dict) else {}
+        return isinstance(web, dict) and bool(web.get("enabled", False))
+
+    def _require_web_access(self, agent_id: str, role: str) -> None:
+        if role == "player":
+            return
+        if role == "observer" and agent_id == _OBSERVER_AGENT_ID:
+            if self._web_enabled_in_config():
+                return
+            raise PermissionError(
+                "Observer runner may only access web RPC methods when web.enabled is true")
+        raise PermissionError("Only authorized runners may access web RPC methods")
 
     def _grant_result_artifacts_sync(self, agent_id: str, value: Any) -> None:
         if self.artifacts is None or value is None:
@@ -579,7 +601,7 @@ class ServiceHub:
 
     async def _handle_budget_admit_web(self, agent_id, role, params):
         """Durably meter one web search/fetch call for the bound runner agent."""
-        self._require_player(role, "web")
+        self._require_web_access(agent_id, role)
         tool = params.get("tool", "web")
         if not isinstance(tool, str) or not 1 <= len(tool) <= 64:
             raise ValueError("web tool name must be a short string")
@@ -627,7 +649,7 @@ class ServiceHub:
             raise PermissionError("Runner cannot use web tools for another agent")
 
     async def _handle_web_search(self, agent_id, role, params):
-        self._require_player(role, "web")
+        self._require_web_access(agent_id, role)
         self._reject_claimed_agent(params, agent_id)
         query = params.get("query")
         if not isinstance(query, str) or not 1 <= len(query) <= 1000:
@@ -637,7 +659,7 @@ class ServiceHub:
         return result
 
     async def _handle_web_fetch(self, agent_id, role, params):
-        self._require_player(role, "web")
+        self._require_web_access(agent_id, role)
         self._reject_claimed_agent(params, agent_id)
         url = params.get("url")
         if not isinstance(url, str) or not 1 <= len(url) <= 4096:
@@ -787,6 +809,48 @@ class ServiceHub:
         return int(row[0] or 0)
 
     # -- records / evidence ---------------------------------------------
+    async def _handle_observer_peek_updates(self, agent_id, role, params):
+        """Read-only poll for Observer review triggers without marking events seen."""
+        self._require_observer(agent_id, role)
+        after = params.get("after", 0)
+        limit = params.get("limit", 1000)
+        if type(after) is not int or after < 0:
+            raise ValueError("Records cursor must be nonnegative")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Records peek limit must be between 1 and 1000")
+        return await asyncio.to_thread(self._observer_peek_updates_sync, after, limit)
+
+    def _observer_peek_updates_sync(self, after: int, limit: int) -> dict[str, Any]:
+        """Inspect new ledger events without calling _observer_mark_seen or granting artifacts."""
+        latest = int(self.recorder.latest_event_seq())
+        events = self.recorder.read_events(after=after, limit=limit)
+        scanned = int(after)
+        new_events_count = 0
+        important_kinds: set[str] = set()
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            sequence = event.get("event_seq")
+            if type(sequence) is int and sequence > scanned:
+                scanned = sequence
+            if event.get("actor_id") == _OBSERVER_AGENT_ID:
+                continue
+            new_events_count += 1
+            kind = event.get("kind")
+            if kind in _OBSERVER_IMPORTANT_KINDS:
+                important_kinds.add(str(kind))
+            elif kind in {"player_event", "bot_event"}:
+                payload = event.get("payload")
+                if isinstance(payload, dict) and payload.get("kind") in _OBSERVER_IMPORTANT_KINDS:
+                    important_kinds.add(str(payload["kind"]))
+        return {
+            "latest_seq": max(latest, scanned),
+            "scanned_seq": scanned,
+            "important_pending": bool(important_kinds),
+            "important_kinds": sorted(important_kinds),
+            "new_events_count": new_events_count,
+        }
+
     async def _handle_observer_records_read(self, agent_id, role, params):
         self._require_observer(agent_id, role)
         after = params.get("after", 0)
@@ -2262,15 +2326,29 @@ class RunnerManager:
     def _pi_host_broker_socket(self):
         return self._pi_host_broker_dir() / "socket"
 
+    def _shared_memory_enabled(self) -> bool:
+        collab = self.config.get("collaboration", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(collab, dict):
+            return True
+        return bool(collab.get("shared_memory", True))
+
+    def _web_enabled(self) -> bool:
+        web = self.config.get("web", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(web, dict):
+            return False
+        return bool(web.get("enabled", False))
+
     def _ensure_pi_roots(self, agent):
         """Create the writable Pi runtime roots before they are bind-mounted."""
         paths = [self.run_dir / "agents" / agent,
                  self._pi_host_workspace(agent),
                  self._pi_host_reference()]
+        if self._shared_memory_enabled():
+            paths.append(self._pi_host_team_memory())
         if self.roles.get(agent) != "observer":
-            # The Observer has no game client: it never gets the shared team
-            # memory or submission-broker mounts/credentials.
-            paths += [self._pi_host_team_memory(), self._pi_host_broker_dir()]
+            # The Observer has no game client: it never gets submission-broker
+            # directories, mounts, or credentials.
+            paths.append(self._pi_host_broker_dir())
         for path in paths:
             try:
                 path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2368,14 +2446,23 @@ class RunnerManager:
         if self.roles.get(agent) == "observer":
             return self._pi_observer_spec(agent)
         container = self.runner_mode == "container"
+        shared_memory = self._shared_memory_enabled()
+        web_enabled = self._web_enabled()
         public_cli_environment = self._pi_cli_public_environment(agent)
+        supplied_memory_tools = self.specs[agent].get("memory_tools_enabled", False)
         spec = {
             "runner_runtime": "pi",
             "pi_cli": str(self.pi_cli),
             "pi_context_window": self.pi_context_window,
             "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
             "reference_root": "/reference" if container else str(self._pi_host_reference()),
-            "team_memory_root": "/memory/team" if container else str(self._pi_host_team_memory()),
+            "shared_memory": shared_memory,
+            "team_memory_root": (
+                ("/memory/team" if container else str(self._pi_host_team_memory()))
+                if shared_memory else None
+            ),
+            "web_enabled": web_enabled,
+            "memory_tools_enabled": bool(supplied_memory_tools),
             "broker_socket": public_cli_environment.get("MC_RUNTIME_SOCKET"),
             "cli_environment": public_cli_environment,
             "pi_model": self._pi_model_with_forwarder(agent),
@@ -2386,6 +2473,8 @@ class RunnerManager:
     def _pi_observer_spec(self, agent):
         """Spec for ``minecraft_harness.pi_observer_runner`` (role=observer)."""
         container = self.runner_mode == "container"
+        shared_memory = self._shared_memory_enabled()
+        web_enabled = self._web_enabled()
         spec = {
             "schema_version": 1,
             "runner_runtime": "pi",
@@ -2397,6 +2486,13 @@ class RunnerManager:
             "pi_context_window": self.pi_context_window,
             "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
             "reference_root": "/reference" if container else str(self._pi_host_reference()),
+            "shared_memory": shared_memory,
+            "team_memory_root": (
+                ("/memory/team" if container else str(self._pi_host_team_memory()))
+                if shared_memory else None
+            ),
+            "team_memory_readonly": True,
+            "web_enabled": web_enabled,
             "pi_model": self._pi_model_with_forwarder(agent),
             "observer": self._pi_observer_config(agent),
         }
@@ -2420,14 +2516,16 @@ class RunnerManager:
         if runtime == "pi":
             spec.update(self._pi_spec(agent))
             if self.roles.get(agent) == "observer":
-                # The Observer runs read-only and has no game client, shell,
-                # shared-memory mount or submission-broker credentials.
+                # Paper §2.1 parity inside an isolated Observer container:
+                # shell/git/file tools + private memory + optional read-only
+                # team memory + optional web, with ZERO game client or broker.
                 spec["agent_id"] = _OBSERVER_AGENT_ID
                 spec["role"] = "observer"
-                spec["shell_enabled"] = False
+                spec["shell_enabled"] = True
                 spec["cli_environment"] = {}
                 spec["broker_socket"] = None
-                spec.pop("team_memory_root", None)
+                if not self._shared_memory_enabled():
+                    spec.pop("team_memory_root", None)
         elif isinstance(spec.get("cli_environment"), dict):
             spec["cli_environment"] = {
                 key: value for key, value in spec["cli_environment"].items()
@@ -2781,12 +2879,16 @@ class RunnerManager:
                     "--mount", f"type=bind,src={guard_so},"
                                "dst=/run/mc-runner/prctl_guard.so,readonly",
                 ]
-            if self.roles.get(agent) != "observer":
-                args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
-                                   f"dst={pi['team_memory_root']}"]
-                if pi.get("broker_socket"):
-                    args += ["--mount", f"type=bind,src={self._pi_host_broker_dir()},"
-                                       "dst=/run/mc-broker,readonly"]
+            if self._shared_memory_enabled() and pi.get("team_memory_root"):
+                if self.roles.get(agent) == "observer":
+                    args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
+                                       f"dst={pi['team_memory_root']},readonly"]
+                else:
+                    args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
+                                       f"dst={pi['team_memory_root']}"]
+            if self.roles.get(agent) != "observer" and pi.get("broker_socket"):
+                args += ["--mount", f"type=bind,src={self._pi_host_broker_dir()},"
+                                   "dst=/run/mc-broker,readonly"]
         if self.container_site_packages is not None:
             args += ["--mount", f"type=bind,src={self.container_site_packages},"
                                f"dst={self.container_site_packages},readonly"]
