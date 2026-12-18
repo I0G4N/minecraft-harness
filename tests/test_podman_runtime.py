@@ -66,11 +66,21 @@ class ContainerEngineContractTests(unittest.TestCase):
         self.assertEqual(docker.kind, "docker")
         self.assertEqual(podman.kind, "podman")
         self.assertEqual(docker.user_args(1004, 1004), ["--user", "1004:1004"])
-        self.assertEqual(podman.user_args(1004, 1004), ["--userns=keep-id"])
+        self.assertEqual(podman.user_args(1004, 1004), ["--userns=keep-id", "--user", "1004:1004"])
         self.assertEqual(docker.readonly_args(), ["--read-only"])
         self.assertEqual(podman.readonly_args(), ["--read-only", "--read-only-tmpfs=false"])
         self.assertEqual(docker.default_egress_network(), "bridge")
         self.assertEqual(podman.default_egress_network(), "podman")
+        # Explicit absolute engine.binary takes precedence over shutil.which(engine.kind).
+        with patch("minecraft_harness.container_runtime.shutil.which", return_value="/usr/bin/podman"):
+            self.assertEqual(
+                ContainerEngine("podman", "/custom/bin/podman").resolved_binary(),
+                "/custom/bin/podman",
+            )
+            self.assertEqual(
+                ContainerEngine("podman", "podman").resolved_binary(),
+                "/usr/bin/podman",
+            )
 
         dirty_env = {
             "PATH": "/usr/bin",
@@ -173,12 +183,66 @@ class Podman344NormalizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cni_dir = Path(tmp)
             conflist = cni_dir / "mc_worker1.conflist"
-            conflist.write_text(json.dumps({"cniVersion": "1.0.0", "name": "mc_worker1", "plugins": []}), encoding="utf-8")
+            # Realistic Podman 3.4.4 `network create --internal` conflist retains
+            # cniVersion 1.0.0 plus range gateway and 0.0.0.0/0 default route.
+            internal_doc = {
+                "cniVersion": "1.0.0",
+                "name": "mc_worker1",
+                "plugins": [{
+                    "type": "bridge",
+                    "bridge": "cni-podman1",
+                    "isGateway": False,
+                    "ipMasq": False,
+                    "ipam": {
+                        "type": "host-local",
+                        "routes": [{"dst": "0.0.0.0/0"}, {"dst": "::/0"}],
+                        "ranges": [[{"subnet": "10.219.98.0/24", "gateway": "10.219.98.1"}]],
+                    },
+                }],
+            }
+            conflist.write_text(json.dumps(internal_doc), encoding="utf-8")
             self.assertFalse(heal_podman_cni_conflist("mc_worker1", cni_dir=cni_dir, podman_version=(4, 5, 0)))
             self.assertEqual(json.loads(conflist.read_text())["cniVersion"], "1.0.0")
             self.assertTrue(heal_podman_cni_conflist("mc_worker1", cni_dir=cni_dir, podman_version=(3, 4, 4)))
-            self.assertEqual(json.loads(conflist.read_text())["cniVersion"], "0.4.0")
+            healed = json.loads(conflist.read_text())
+            self.assertEqual(healed["cniVersion"], "0.4.0")
+            healed_ipam = healed["plugins"][0]["ipam"]
+            self.assertNotIn("routes", healed_ipam)
+            self.assertNotIn("gateway", healed_ipam["ranges"][0][0])
+            # Healed internal conflist must pass normalize_podman_network_inspect -> Internal=True, no Gateway.
+            normalized = normalize_podman_network_inspect(healed)
+            self.assertTrue(normalized["Internal"])
+            self.assertFalse(normalized["EnableIPv6"])
+            self.assertFalse(normalized["PodmanCNI"]["default_routes"])
+            self.assertEqual(normalized["IPAM"], [{"Subnet": "10.219.98.0/24"}])
+            # Second call is idempotent.
             self.assertFalse(heal_podman_cni_conflist("mc_worker1", cni_dir=cni_dir, podman_version=(3, 4, 4)))
+
+            # Already-0.4.0 internal conflist with stale gateway/default-route is still healed.
+            stale_040 = cni_dir / "mc_worker2.conflist"
+            stale_040.write_text(json.dumps({**internal_doc, "cniVersion": "0.4.0", "name": "mc_worker2"}), encoding="utf-8")
+            self.assertTrue(heal_podman_cni_conflist("mc_worker2", cni_dir=cni_dir, podman_version=(3, 4, 4)))
+            self.assertTrue(normalize_podman_network_inspect(json.loads(stale_040.read_text()))["Internal"])
+
+            # Non-internal bridge keeps gateway and default route when upgrading cniVersion.
+            ext_net = cni_dir / "mc_ext.conflist"
+            ext_net.write_text(json.dumps({
+                "cniVersion": "1.0.0",
+                "name": "mc_ext",
+                "plugins": [{
+                    "type": "bridge", "bridge": "cni-podman9", "isGateway": True, "ipMasq": True,
+                    "ipam": {
+                        "type": "host-local",
+                        "routes": [{"dst": "0.0.0.0/0"}],
+                        "ranges": [[{"subnet": "10.219.99.0/24", "gateway": "10.219.99.1"}]],
+                    },
+                }],
+            }), encoding="utf-8")
+            self.assertTrue(heal_podman_cni_conflist("mc_ext", cni_dir=cni_dir, podman_version=(3, 4, 4)))
+            ext_healed = json.loads(ext_net.read_text())
+            self.assertEqual(ext_healed["cniVersion"], "0.4.0")
+            self.assertEqual(ext_healed["plugins"][0]["ipam"]["routes"], [{"dst": "0.0.0.0/0"}])
+            self.assertEqual(ext_healed["plugins"][0]["ipam"]["ranges"][0][0]["gateway"], "10.219.99.1")
 
             # Symlinks are never overwritten.
             target = cni_dir / "real.json"
@@ -619,8 +683,62 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
             state_dir.mkdir(parents=True, exist_ok=True)
             args = mgr._container_args("player1", spec_path, state_dir)
             self.assertIn("--userns=keep-id", args)
+            self.assertIn("--user", args)
             self.assertIn("--read-only-tmpfs=false", args)
             self.assertEqual(args[args.index("--network") + 1], "podman")
+
+    def test_supervisor_propagates_yaml_container_runtime_without_split_brain(self):
+        from minecraft_harness.agents.loop import AgentLoop
+        from minecraft_harness.observer.agent import ObserverAgent
+        from minecraft_harness.recorder import Recorder
+        from minecraft_harness.server import ServerControl
+        from minecraft_harness.supervisor import Supervisor
+        from minecraft_harness.workspaces import WorkspaceProvisioner
+
+        podman = ContainerEngine("podman", "/custom/podman")
+        with tempfile.TemporaryDirectory(prefix="mcsup-eng-", dir="/tmp") as tmp:
+            run_dir = Path(tmp) / "run"
+            run_dir.mkdir()
+            cfg = validate_config({
+                "agents": {"count": 1, "ids": ["player1"]},
+                "runtime": {"mode": "fake", "container_runtime": "podman"},
+            })
+            sup = Supervisor(cfg, run_dir)
+            with patch("minecraft_harness.container_runtime.resolve_container_engine", return_value=podman) as mock_res:
+                engine = sup._container_engine()
+            self.assertEqual(engine, podman)
+            mock_res.assert_called_once_with(sup.config)
+
+            recorder = Recorder(run_dir)
+            self.addCleanup(recorder.close)
+            srv = ServerControl(sup.config["server"], recorder, engine=engine)
+            ws_prov = WorkspaceProvisioner(sup.config["workspace"], run_dir, run_id="r1", engine=engine)
+            self.assertEqual(srv._engine(), podman)
+            self.assertEqual(ws_prov._engine(), podman)
+
+            loop = AgentLoop(
+                {"agent_id": "player1", "goal": "Observe"},
+                run_dir, recorder, None, None, None, None,
+                container_engine=engine,
+            )
+            obs = ObserverAgent(
+                {"agent_id": "observer"},
+                run_dir, recorder, None, None,
+                container_engine=engine,
+            )
+            self.assertEqual(loop.workspace._engine(), podman)
+            self.assertEqual(obs.workspace._engine(), podman)
+
+    def test_run_paper_and_container_supervisor_scripts_canonicalize_paths_and_user_flags(self):
+        run_paper = (ROOT / "run-paper.sh").read_text(encoding="utf-8")
+        self.assertIn('--userns=keep-id --user "$(id -u):$(id -g)"', run_paper)
+        self.assertIn('CONFIG="$H/$CONFIG"', run_paper)
+        self.assertIn('COMPOSE_FILE="$H/$COMPOSE_FILE"', run_paper)
+        self.assertIn("CALLER_CONTAINER_ENGINE", run_paper)
+
+        ctr_sup = (ROOT / "scripts" / "container_supervisor.sh").read_text(encoding="utf-8")
+        self.assertIn('CONFIG="$H/$CONFIG"', ctr_sup)
+        self.assertIn('COMPOSE_FILE="$H/$COMPOSE_FILE"', ctr_sup)
 
 
 if __name__ == "__main__":

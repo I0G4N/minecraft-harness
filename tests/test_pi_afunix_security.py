@@ -496,7 +496,7 @@ class StdinSecretEnvelopeAndHmacTests(unittest.TestCase):
                 return {"PATH": "/usr/bin", "XDG_RUNTIME_DIR": "/run/user/1000"}
 
             def user_args(self, uid, gid):
-                return ["--userns=keep-id"]
+                return ["--userns=keep-id", "--user", f"{uid}:{gid}"]
 
             def readonly_args(self):
                 return ["--read-only", "--read-only-tmpfs=false"]

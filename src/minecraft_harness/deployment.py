@@ -51,7 +51,7 @@ class DeploymentInspectionError(RuntimeError):
 
 
 async def _run_engine_command(engine: ContainerEngine, arguments: list[str], *, timeout_s: float = 10, max_stdout: int = 256 * 1024) -> bytes:
-    binary = shutil.which(engine.kind) or engine.binary
+    binary = engine.resolved_binary()
     process = await asyncio.create_subprocess_exec(
         binary, *arguments,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

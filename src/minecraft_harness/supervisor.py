@@ -111,6 +111,7 @@ class Supervisor:
         self._observer_outcome_recorded = False
         # Host-side model forwarder for restricted-egress Pi runner containers.
         self._model_forwarder = None
+        self._resolved_container_engine = None
         supervision = self.config.get("supervision", {})
         self.agent_failure_policy = supervision.get("agent_failure_policy", "isolate")
         self.observer_failure_policy = supervision.get("observer_failure_policy", "degrade")
@@ -125,6 +126,13 @@ class Supervisor:
         self.paused = False
         self._next_recovery_at = 0.0
         self._runtime_recovery_exhausted = False
+
+    def _container_engine(self):
+        from .container_runtime import ContainerRuntimeError, resolve_container_engine
+        try:
+            return resolve_container_engine(self.config)
+        except ContainerRuntimeError:
+            return None
 
     def _manifest(self):
         encoded = json.dumps(self.config, sort_keys=True).encode()
@@ -659,7 +667,9 @@ class Supervisor:
             self.budget = Budget(self.config["budgets"], self.recorder, max_output_tokens=self.config["model"]["max_output_tokens"])
             agents = self.config["agents"]["ids"]
             self.gateway = ExecutionGateway(self.config["runtime"], self.recorder, agents, self.run_dir)
-            server = ServerControl(self.config["server"], self.recorder)
+            engine = self._container_engine()
+            self._resolved_container_engine = engine
+            server = ServerControl(self.config["server"], self.recorder, engine=engine)
             self._observer_server = server
             collector = ServerEvidenceCollector(self.run_dir, self.recorder)
             self.evaluator = IncrementalEvaluator(self.run_dir, self.config["experiment"]["task"])
@@ -686,7 +696,7 @@ class Supervisor:
             if self.config["runtime"].get("url") or self.config["runtime"].get("urls"):
                 await self.gateway.fence_with_cleanup()
             self._sync_gateway_deadline()
-            workspaces = WorkspaceProvisioner(self.config['workspace'], self.run_dir, run_id=self.recorder.run_id)
+            workspaces = WorkspaceProvisioner(self.config['workspace'], self.run_dir, run_id=self.recorder.run_id, engine=engine)
             coding_containers = await workspaces.provision(agents + (['observer'] if self.config['observer']['mode'] == 'llm' else []))
             if coding_containers:
                 self.gateway.config['cli_broker_socket'] = str(self.run_dir / 'broker' / 'socket')
@@ -738,7 +748,7 @@ class Supervisor:
                         "leftover_policy": self.config["runtime"].get("leftover_policy", "reset"), "paper_tight_interface": self.config["agents"].get("paper_tight_interface", False)}
                     if agent in coding_containers:
                         agent_config.update(shell_enabled=True, shell_container=coding_containers[agent], shell_env=self.gateway.cli_environment(agent))
-                    loop = AgentLoop(agent_config, self.run_dir, self.recorder, self.gateway, model, self.budget, memory)
+                    loop = AgentLoop(agent_config, self.run_dir, self.recorder, self.gateway, model, self.budget, memory, container_engine=engine)
                     manifest['agent_interfaces'][agent] = {'prompt_sha256': hashlib.sha256(loop.messages[0]['content'].encode()).hexdigest(),
                         'tools_sha256': hashlib.sha256(json.dumps(loop.schemas, sort_keys=True).encode()).hexdigest()}
                     tasks.append(asyncio.create_task(loop.run(), name=agent))
@@ -752,7 +762,7 @@ class Supervisor:
                                        'lifecycle': self.config['runtime']['lifecycle']}
                     if 'observer' in coding_containers:
                         observer_config.update(shell_enabled=True, shell_container=coding_containers['observer'])
-                    observer = ObserverAgent(observer_config, self.run_dir, self.recorder, observer_model, self.budget, infra_callback=self._observer_infra_issue)
+                    observer = ObserverAgent(observer_config, self.run_dir, self.recorder, observer_model, self.budget, infra_callback=self._observer_infra_issue, container_engine=engine)
                     manifest['agent_interfaces']['observer'] = {'prompt_sha256': hashlib.sha256(observer.messages[0]['content'].encode()).hexdigest(),
                         'tools_sha256': hashlib.sha256(json.dumps(observer.schemas, sort_keys=True).encode()).hexdigest()}
                     observer_task = asyncio.create_task(observer.run(), name='observer')
@@ -1073,6 +1083,7 @@ class Supervisor:
 
         observer_enabled = self.config['observer']['mode'] == 'llm'
         identifiers = list(agents) + (['observer'] if observer_enabled else [])
+        engine = self._resolved_container_engine if self._resolved_container_engine is not None else self._container_engine()
         workspace_tools = {}
         for agent in identifiers:
             shell_container = coding_containers.get(agent)
@@ -1086,7 +1097,8 @@ class Supervisor:
                 shell_env=shell_env,
                 max_shell_output_bytes=self.config['agents']['max_shell_output_bytes'],
                 max_shell_timeout_s=self.config['agents']['max_shell_timeout_s'],
-                default_shell_timeout_s=self.config['agents']['default_shell_timeout_s'])
+                default_shell_timeout_s=self.config['agents']['default_shell_timeout_s'],
+                engine=engine)
         artifacts = ArtifactVault(self.recorder, self.run_dir)
         hub = ServiceHub(recorder=self.recorder, budget=self.budget, memory=memory,
                          gateway=self.gateway, workspaces=workspace_tools,

@@ -33,7 +33,7 @@ class AgentCore:
     def __init__(self, config: dict[str, Any], run_dir: Path, recorder: Any,
                  model: Any, budget: Any, *, role: str = "player",
                  state_root: Path | None = None, workspace: Any = None,
-                 artifact_api: Any = None):
+                 artifact_api: Any = None, container_engine: Any = None):
         self.config, self.recorder = config, recorder
         self.model, self.budget, self.role = model, budget, role
         self.run_dir = Path(run_dir)
@@ -60,7 +60,8 @@ class AgentCore:
                                             shell_env=config.get("shell_env"),
                                             max_shell_output_bytes=config.get("max_shell_output_bytes", 65536),
                                             max_shell_timeout_s=config.get("max_shell_timeout_s", 120),
-                                            default_shell_timeout_s=config.get("default_shell_timeout_s", 120))
+                                            default_shell_timeout_s=config.get("default_shell_timeout_s", 120),
+                                            engine=container_engine)
         shell_env = getattr(self.workspace, "shell_env", None) or {}
         if role == "observer" and shell_env:
             raise ValueError("Observer must not receive player submission credentials")

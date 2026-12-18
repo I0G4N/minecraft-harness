@@ -86,10 +86,23 @@ class ContainerEngine:
         return result
 
     def user_args(self, uid: int, gid: int) -> list[str]:
-        """Return container user/userns arguments preserving host bind-mount access."""
+        """Return container user/userns arguments preserving host bind-mount access.
+
+        On Rootless Podman, ``--userns=keep-id`` maps the host UID/GID into the
+        user namespace, while ``--user uid:gid`` overrides any image ``USER``
+        directive (e.g., ``USER node`` / ``1000:1000``) so the container process
+        actually executes as the mapped host UID/GID and can access ``0700``
+        host bind mounts.
+        """
         if self.kind == "podman":
-            return ["--userns=keep-id"]
+            return ["--userns=keep-id", "--user", f"{int(uid)}:{int(gid)}"]
         return ["--user", f"{int(uid)}:{int(gid)}"]
+
+    def resolved_binary(self) -> str:
+        """Prefer an explicit absolute binary path; otherwise resolve via PATH."""
+        if os.path.isabs(self.binary):
+            return self.binary
+        return shutil.which(self.binary) or shutil.which(self.kind) or self.binary
 
     def readonly_args(self) -> list[str]:
         """Return read-only rootfs arguments without Podman's extra auto-tmpfs mounts."""
@@ -262,12 +275,16 @@ def heal_podman_cni_conflist(
     podman_version: tuple[int, ...] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Self-heal Podman 3.x CNI conflist ``cniVersion: 1.0.0`` -> ``0.4.0``.
+    """Self-heal Podman 3.x CNI conflists for rootless internal networking.
 
-    Ubuntu 22.04 ships Podman 3.4.4 with containernetworking-plugins 0.9.1 whose
-    ``firewall`` plugin rejects CNI spec 1.0.0. Rewriting ``cniVersion`` to
-    ``0.4.0`` in the user's own ``~/.config/cni/net.d/<net>.conflist`` restores
-    full rootless CNI networking without sudo.
+    1. Ubuntu 22.04 ships Podman 3.4.4 with containernetworking-plugins 0.9.1
+       whose ``firewall`` plugin rejects CNI spec 1.0.0; rewrites ``cniVersion``
+       from ``1.0.0`` -> ``0.4.0``.
+    2. Podman 3.4.4 ``network create --internal`` sets ``isGateway: false`` and
+       omits ``ipMasq``, but still writes ``ipam.ranges[*].gateway`` and a
+       default ``0.0.0.0/0`` (or ``::/0``) route. Strips those gateway and
+       default-route entries on internal bridge plugins so containers get pure
+       L2 subnet isolation and pass ``deployment.py`` verification.
     """
     if not isinstance(network_name, str) or not _NETWORK_NAME_RE.fullmatch(network_name):
         raise ValueError(f"Invalid Podman network name: {network_name!r}")
@@ -281,9 +298,46 @@ def heal_podman_cni_conflist(
         document = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    if not isinstance(document, dict) or document.get("cniVersion") != "1.0.0":
+    if not isinstance(document, dict):
         return False
-    document["cniVersion"] = "0.4.0"
+    changed = False
+    if document.get("cniVersion") == "1.0.0":
+        document["cniVersion"] = "0.4.0"
+        changed = True
+    plugins = document.get("plugins")
+    if isinstance(plugins, list):
+        for plugin in plugins:
+            if not isinstance(plugin, dict) or plugin.get("type") != "bridge":
+                continue
+            if plugin.get("isGateway") is False and not plugin.get("ipMasq", False):
+                ipam = plugin.get("ipam")
+                if not isinstance(ipam, dict):
+                    continue
+                routes = ipam.get("routes")
+                if isinstance(routes, list):
+                    filtered_routes = [
+                        route for route in routes
+                        if not (
+                            isinstance(route, Mapping)
+                            and str(route.get("dst", "")).strip() in {"0.0.0.0/0", "::/0"}
+                        )
+                    ]
+                    if len(filtered_routes) != len(routes):
+                        if filtered_routes:
+                            ipam["routes"] = filtered_routes
+                        else:
+                            ipam.pop("routes", None)
+                        changed = True
+                ranges_outer = ipam.get("ranges")
+                if isinstance(ranges_outer, list):
+                    for group in ranges_outer:
+                        entries = group if isinstance(group, list) else [group]
+                        for entry in entries:
+                            if isinstance(entry, dict) and "gateway" in entry:
+                                entry.pop("gateway", None)
+                                changed = True
+    if not changed:
+        return False
     rendered = json.dumps(document, indent=2) + "\n"
     fd, temporary = tempfile.mkstemp(prefix=f".{network_name}.conflist.", dir=str(directory))
     try:

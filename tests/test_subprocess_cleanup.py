@@ -103,10 +103,15 @@ class CapturedSubprocessCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(child.returncode, 0)  # The pipe holder outlived its parent.
         descendant = int(pid_file.read_text())
         status = Path(f'/proc/{descendant}/stat')
+        def _gone_or_zombie():
+            try:
+                return status.read_text().split()[2] == 'Z'
+            except FileNotFoundError:
+                return True
         for _ in range(100):
-            if not status.exists() or status.read_text().split()[2] == 'Z':
+            if _gone_or_zombie():
                 break
             await asyncio.sleep(.005)
-        self.assertTrue(not status.exists() or status.read_text().split()[2] == 'Z')
+        self.assertTrue(_gone_or_zombie())
         for stream in (child.stdout, child.stderr):
             self.assertTrue(stream._transport.is_closing())

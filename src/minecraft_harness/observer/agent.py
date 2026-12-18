@@ -43,13 +43,14 @@ class ObserverAgent(AgentCore):
     def __init__(self, config: dict[str, Any], run_dir: Path, recorder: Any,
                  model: Any, budget: Any, infra_callback: Callable | None = None, *,
                  state_root: Path | None = None, workspace: Any = None,
-                 artifact_api: Any = None):
+                 artifact_api: Any = None, container_engine: Any = None):
         self._wake = asyncio.Event()
         self._stop = False
         self.infra_callback = infra_callback
         observer_config = {**config, "agent_id": config.get("agent_id", "observer"), "web": config.get("web", {})}
         super().__init__(observer_config, run_dir, recorder, model, budget, role="observer",
-                         state_root=state_root, workspace=workspace, artifact_api=artifact_api)
+                         state_root=state_root, workspace=workspace, artifact_api=artifact_api,
+                         container_engine=container_engine)
         requested = observer_config.get("max_review_evidence_bytes", self.DEFAULT_EVIDENCE_BYTES)
         if type(requested) is not int or not 4000 <= requested <= 256000:
             requested = self.DEFAULT_EVIDENCE_BYTES

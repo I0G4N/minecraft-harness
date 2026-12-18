@@ -223,7 +223,8 @@ class WorkspaceProvisionTests(unittest.IsolatedAsyncioTestCase):
         create = next(args for args in commands if args[0] == "run")
         self.assertIn("--userns=keep-id", create)
         self.assertIn("--read-only-tmpfs=false", create)
-        self.assertNotIn("--user", create)
+        self.assertIn("--user", create)
+        self.assertEqual(create[create.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
         info = self.existing()
         info["Image"] = "a" * 64
         info["EffectiveCaps"] = None

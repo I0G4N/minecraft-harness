@@ -26,10 +26,11 @@ class AgentLoop(AgentCore):
     def __init__(self, config: dict[str, Any], run_dir: Path, recorder: Any,
                  executor: Any, model: Any, budget: Any, memory: Any, *,
                  state_root: Path | None = None, workspace: Any = None,
-                 artifact_api: Any = None):
+                 artifact_api: Any = None, container_engine: Any = None):
         self.executor, self.memory = executor, memory
         super().__init__(config, run_dir, recorder, model, budget, role="player",
-                         state_root=state_root, workspace=workspace, artifact_api=artifact_api)
+                         state_root=state_root, workspace=workspace, artifact_api=artifact_api,
+                         container_engine=container_engine)
 
     def _prompt(self) -> str:
         return player_prompt(self.config)

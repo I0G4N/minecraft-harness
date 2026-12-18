@@ -76,7 +76,7 @@ class WorkspaceProvisioner:
 
     async def _docker(self, *args, timeout=120):
         engine = self._engine()
-        binary = shutil.which(engine.kind) or engine.binary
+        binary = engine.resolved_binary()
         process = await asyncio.create_subprocess_exec(
             binary, *args,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

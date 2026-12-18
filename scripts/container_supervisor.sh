@@ -65,6 +65,15 @@ trap 'cleanup $?' EXIT
 trap 'cleanup 130' INT
 trap 'cleanup 143' TERM
 
+case "$CONFIG" in
+  /*) ;;
+  *) CONFIG="$H/$CONFIG" ;;
+esac
+case "$COMPOSE_FILE" in
+  /*) ;;
+  *) COMPOSE_FILE="$H/$COMPOSE_FILE" ;;
+esac
+
 cd "$DEST"
 echo "START $(date -u +%FT%TZ) engine=$ENGINE run_dir=$RUN_DIR"
 

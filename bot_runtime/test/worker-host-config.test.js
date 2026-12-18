@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildContainerCreateArgs,
+  buildContainerStartArgs,
+  buildEngineGlobalArgs,
   containerEngineEnv,
   copySafeWorkerConfig,
   DEFAULT_WORKER_NPROC_LIMIT,
@@ -149,4 +151,26 @@ test('buildContainerCreateArgs emits Docker/Podman read-only, runsc, and P1-33 n
   assert.equal(normalizeSocketPath('unix:///tmp/mc-worker.sock'), '/tmp/mc-worker.sock');
   assert.equal(normalizeSocketPath('/tmp/mc-worker.sock'), '/tmp/mc-worker.sock');
   assert.throws(() => normalizeSocketPath('relative.sock'), /absolute path/);
+
+  // Podman + runsc must also prepend global --runtime / --runtime-flag=ignore-cgroups before `start`.
+  const podmanRunscStart = buildContainerStartArgs(
+    { ...baseConfig, containerEngine: 'podman', sandboxRuntime: 'runsc' },
+    { name: 'w1', existsSyncFn: p => p === '/usr/local/bin/runsc' },
+  );
+  assert.deepEqual(podmanRunscStart, [
+    '--runtime', '/usr/local/bin/runsc', '--runtime-flag=ignore-cgroups',
+    'start', '--attach', '--interactive', 'w1',
+  ]);
+  assert.deepEqual(
+    buildEngineGlobalArgs({ ...baseConfig, containerEngine: 'docker', sandboxRuntime: 'runsc' }),
+    [],
+  );
+  assert.deepEqual(
+    buildContainerStartArgs({ ...baseConfig, containerEngine: 'docker', sandboxRuntime: 'runsc' }, { name: 'w1' }),
+    ['start', '--attach', '--interactive', 'w1'],
+  );
+  assert.deepEqual(
+    buildContainerStartArgs({ ...baseConfig, containerEngine: 'podman', sandboxRuntime: '' }, { name: 'w1' }),
+    ['start', '--attach', '--interactive', 'w1'],
+  );
 });

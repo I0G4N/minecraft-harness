@@ -439,6 +439,7 @@ esac
 
   const log = readFileSync(logFile, 'utf8');
   assert.match(log, /ARGS:--runtime .* --runtime-flag=ignore-cgroups create .* --read-only --read-only-tmpfs=false .* --ulimit nproc=192:192/);
+  assert.match(log, /ARGS:--runtime .* --runtime-flag=ignore-cgroups start --attach --interactive mc-worker-host-podman-1-/);
   assert.match(log, /ENV_XDG=\/run\/user\/1004/);
   assert.ok(!log.includes('--pids-limit'), 'runsc must omit --pids-limit and use --ulimit nproc instead');
 
@@ -464,7 +465,7 @@ esac
   await delay(350);
   rmSync(inspectDelayFile, { force: true });
   const raceLog = readFileSync(logFile, 'utf8').slice(logBeforeRace);
-  assert.ok(!raceLog.includes('ARGS:start --attach'), `start must not spawn if socket disconnected during inspect:\n${raceLog}`);
+  assert.ok(!raceLog.includes('start --attach'), `start must not spawn if socket disconnected during inspect:\n${raceLog}`);
 
   // Verify status/stop remain available during closing while start is rejected.
   const closingWorker = createRemoteWorker({

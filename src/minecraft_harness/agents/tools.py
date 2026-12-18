@@ -355,7 +355,7 @@ class WorkspaceTools:
             self._shell_container_stopped = False
         # Never pass the harness environment/model keys into the container.
         engine = self._engine()
-        binary = shutil.which(engine.kind) or engine.binary
+        binary = engine.resolved_binary()
         environment = engine.env()
         job = "/tmp/harness-shell-" + uuid.uuid4().hex
         nonce = uuid.uuid4().hex
@@ -513,7 +513,7 @@ class WorkspaceTools:
 
     async def _workspace_container_command(self, command: str) -> str:
         engine = self._engine()
-        binary = shutil.which(engine.kind) or engine.binary
+        binary = engine.resolved_binary()
         environment = engine.env()
         arguments = [binary, command, self.shell_container]
         if command == "inspect":

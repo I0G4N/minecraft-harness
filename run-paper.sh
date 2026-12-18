@@ -37,6 +37,10 @@ BACKUP_DIR="${PAPER_BACKUP_DIR:-$DEST/server-data-backups}"
 mkdir -p "$RUN_DIR" "$(dirname "$LOG")" "$BACKUP_DIR"
 cd "$H"
 CONFIG="${PAPER_CONFIG:-configs/minecraft-paper-runner-20261022.yaml}"
+case "$CONFIG" in
+  /*) ;;
+  *) CONFIG="$H/$CONFIG" ;;
+esac
 
 # Host wrapper Python: prefer explicit override, then user data-disk venv, then repo venv, then python3.
 PYTHON_BIN="${HARNESS_PYTHON:-}"
@@ -96,10 +100,15 @@ load_dotenv_file() {
   done < "$file"
 }
 
+# Preserve any explicit caller CONTAINER_ENGINE so .env files cannot override it,
+# while allowing ENV_FILE to configure CONTAINER_ENGINE when the caller did not.
+CALLER_CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
+
 # Load optional podman-wt-env worktree file first (without overwriting shell env).
 if [ -f "$H/.env.worktree" ]; then
   load_dotenv_file "$H/.env.worktree" 0
 fi
+WORKTREE_CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
 
 resolve_engine() {
   local explicit="${CONTAINER_ENGINE:-}"
@@ -189,7 +198,17 @@ if [ -z "$ENV_FILE" ] && [[ "$SERVER_CONTAINER" == *-server ]]; then
   done
 fi
 if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+  if [ -z "$CALLER_CONTAINER_ENGINE" ]; then
+    CONTAINER_ENGINE="$WORKTREE_CONTAINER_ENGINE"
+  fi
   load_dotenv_file "$ENV_FILE" 1
+  if [ -n "$CALLER_CONTAINER_ENGINE" ]; then
+    export CONTAINER_ENGINE="$CALLER_CONTAINER_ENGINE"
+  else
+    ENGINE="$(resolve_engine)"
+    export CONTAINER_ENGINE="$ENGINE"
+    CTR_BIN="$(command -v "$ENGINE")"
+  fi
 fi
 
 STACK_PROJECT="${PAPER_STACK_PROJECT:-}"
@@ -204,6 +223,10 @@ fi
 STACK_PROJECT="${STACK_PROJECT:-minecraft-paper}"
 
 COMPOSE_FILE="${PAPER_COMPOSE_FILE:-$H/infra/compose.paper.yaml}"
+case "$COMPOSE_FILE" in
+  /*) ;;
+  *) COMPOSE_FILE="$H/$COMPOSE_FILE" ;;
+esac
 STACK_START_TIMEOUT_S="${PAPER_STACK_START_TIMEOUT_S:-300}"
 
 fail() {
@@ -301,7 +324,7 @@ probe_runner_image() {
   fi
   local user_flags=() ro_flags=(--read-only)
   if [ "$ENGINE" = podman ]; then
-    user_flags=(--userns=keep-id)
+    user_flags=(--userns=keep-id --user "$(id -u):$(id -g)")
     ro_flags=(--read-only --read-only-tmpfs=false)
   else
     user_flags=(--user "$(id -u):$(id -g)")

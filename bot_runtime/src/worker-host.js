@@ -61,14 +61,28 @@ export function resolveSandboxRuntime(engine, sandboxRuntime, existsSyncFn = exi
   return sandboxRuntime;
 }
 
-export function buildContainerCreateArgs(config, { name, label, safeWorker, existsSyncFn = existsSync }) {
+export function buildEngineGlobalArgs(config, existsSyncFn = existsSync) {
   const engine = config.containerEngine ?? 'docker';
   const runtimePath = resolveSandboxRuntime(engine, config.sandboxRuntime, existsSyncFn);
   // On Rootless Podman 3.4.4, `--runtime` and `--runtime-flag=ignore-cgroups`
-  // are global flags placed BEFORE `create`.
-  const globalArgs = engine === 'podman' && runtimePath
+  // are global flags placed BEFORE both `create` and `start` (Podman 3.4.4
+  // does not persist `--runtime-flag=ignore-cgroups` across create -> start).
+  return engine === 'podman' && runtimePath
     ? ['--runtime', runtimePath, '--runtime-flag=ignore-cgroups']
     : [];
+}
+
+export function buildContainerStartArgs(config, { name, existsSyncFn = existsSync }) {
+  return [
+    ...buildEngineGlobalArgs(config, existsSyncFn),
+    'start', '--attach', '--interactive', name,
+  ];
+}
+
+export function buildContainerCreateArgs(config, { name, label, safeWorker, existsSyncFn = existsSync }) {
+  const engine = config.containerEngine ?? 'docker';
+  const runtimePath = resolveSandboxRuntime(engine, config.sandboxRuntime, existsSyncFn);
+  const globalArgs = buildEngineGlobalArgs(config, existsSyncFn);
   const dockerRuntimeArgs = engine !== 'podman' && runtimePath
     ? ['--runtime', runtimePath]
     : [];
@@ -314,7 +328,8 @@ export async function startWorkerHost(options = {}) {
         if (record.stopping || socket.destroyed || closing) { await stop(record, 'control_lost_during_inspect'); return; }
         const rawImageId = inspected.stdout.trim();
         const imageId = /^[a-f0-9]{64}$/i.test(rawImageId) ? `sha256:${rawImageId}` : rawImageId;
-        const proc = spawn(config.containerEngine, ['start', '--attach', '--interactive', name], { stdio: ['pipe', 'pipe', 'pipe'], env: engineEnv });
+        const startArgs = buildContainerStartArgs(config, { name });
+        const proc = spawn(config.containerEngine, startArgs, { stdio: ['pipe', 'pipe', 'pipe'], env: engineEnv });
         record.proc = proc;
         record.lastPulse = performance.now();
         socket.setTimeout(Math.max(15000, watchdog * 2));

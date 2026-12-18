@@ -32,7 +32,7 @@ class ServerControl:
 
     async def _docker(self, *arguments, timeout_s=None):
         engine = self._engine()
-        binary = shutil.which(engine.kind) or engine.binary
+        binary = engine.resolved_binary()
         process = await asyncio.create_subprocess_exec(
             binary, *arguments,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
