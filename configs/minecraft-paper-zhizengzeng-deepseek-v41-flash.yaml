@@ -58,7 +58,7 @@ runtime:
   # Both players and the independent Observer run on the pinned Pi coding-agent
   # runtime (RPC mode) with model_only egress via the host model forwarder.
   runner_runtime: pi
-  pi_context_window: 64000
+  pi_context_window: 128000
   runner_restart_limit: 5
   runner_startup_timeout_s: 120
   runner_heartbeat_timeout_s: 180
@@ -100,7 +100,7 @@ workspace:
   network: none
 observer:
   mode: llm
-  interval_s: 60
+  interval_s: 300
   max_reviews: 100000
   allow_infra_requests: true
 web:

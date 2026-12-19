@@ -794,6 +794,37 @@ def _create_bootstrap_fd(payload: Mapping[str, Any]) -> int:
     return read_fd
 
 
+def _pi_compaction_settings(context_window: int) -> dict[str, Any]:
+    """Scale Pi compaction bounds with context_window to prevent max_tokens=1 loops.
+
+    Pi clamps max_tokens down to 1 once estimated tokens reach contextWindow - 4096.
+    Keeping reserveTokens >= 20% (capped at 24576) and keepRecentTokens <= 12.5%
+    (capped at 16000) guarantees compaction triggers well before clamping and
+    shrinks context with ample headroom even under dense Chinese/JSON/code text.
+    """
+    window = max(1024, int(context_window))
+    reserve = min(24576, max(1024, min(window // 5, window - 512)))
+    keep_recent = min(16000, max(512, min(window // 8, max(512, (window - reserve) // 3))))
+    return {
+        "compaction": {
+            "enabled": True,
+            "reserveTokens": reserve,
+            "keepRecentTokens": keep_recent,
+        }
+    }
+
+
+def _write_pi_settings_file(agent_dir: Path, context_window: int) -> Path:
+    """Write secret-free compaction settings into PI_CODING_AGENT_DIR/settings.json."""
+    settings_path = agent_dir / "settings.json"
+    _write_private(
+        settings_path,
+        json.dumps(_pi_compaction_settings(context_window), indent=2, sort_keys=True) + "\n",
+        mode=0o600,
+    )
+    return settings_path
+
+
 def _scrub_pi_cli_auth_files(agent_dir: Path) -> None:
     """Remove Pi config files that may carry the loopback apiKey.
 
@@ -1526,6 +1557,7 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
         system_prompt = _system_prompt(spec)
         # Defensively remove any stale auth/models files from older runs.
         _scrub_pi_cli_auth_files(paths.agent_dir)
+        _write_pi_settings_file(paths.agent_dir, spec.pi_context_window)
         _write_private(paths.system_prompt_path, system_prompt)
         merged_cli_secrets = dict(_cli_environment_secrets(spec.cli_environment))
         merged_cli_secrets.update(environment.cli_secrets)

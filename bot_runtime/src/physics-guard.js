@@ -170,6 +170,9 @@ export function installPhysicsGuard(bot, options = {}) {
   let lastPreventedAt = null;
   let lastBadFields = [];
   let stallCount = 0;
+  let deadSinceDeathEvent = false;
+
+  const isDead = () => deadSinceDeathEvent || bot?.isAlive === false;
 
   const nowFn = typeof options.now === 'function' ? options.now : Date.now;
 
@@ -204,6 +207,7 @@ export function installPhysicsGuard(bot, options = {}) {
     const at = safeDateNow(nowFn);
     lastPhysicsTickAt = at;
     stalled = false;
+    if (isDead()) return;
     const state = currentState();
     if (repairedThisTick) {
       repairedThisTick = false;
@@ -267,7 +271,7 @@ export function installPhysicsGuard(bot, options = {}) {
   };
 
   const guardSimulate = function guardedSimulatePlayer(input, world) {
-    if (uninstalled) return originalSimulate.apply(this, [input, world]);
+    if (uninstalled || isDead()) return originalSimulate.apply(this, [input, world]);
     let before = null;
     try { before = currentState(); } catch { before = null; }
     const output = originalSimulate.apply(this, [input, world]);
@@ -351,12 +355,29 @@ export function installPhysicsGuard(bot, options = {}) {
     } catch { /* never throw from a bot listener */ }
   };
 
+  const onDeath = () => {
+    deadSinceDeathEvent = true;
+    repairedThisTick = false;
+    repairedState = null;
+  };
+
+  const onRespawn = () => {
+    deadSinceDeathEvent = false;
+    repairedThisTick = false;
+    repairedState = null;
+  };
+
   const onSpawn = () => {
     try {
+      deadSinceDeathEvent = false;
       spawnedAt = safeDateNow(nowFn);
       lastPhysicsTickAt = spawnedAt;
       repairedThisTick = false;
       repairedState = null;
+      consecutiveBad = 0;
+      badTickTimes = [];
+      repeatedFired = false;
+      lastBadFields = [];
       rememberGoodState();
     } catch { /* best effort */ }
   };
@@ -408,6 +429,8 @@ export function installPhysicsGuard(bot, options = {}) {
     if (bot && typeof bot.on === 'function') {
       bot.on('physicsTick', onPhysicsTick);
       bot.on('spawn', onSpawn);
+      bot.on('death', onDeath);
+      bot.on('respawn', onRespawn);
     }
   } catch { /* listeners are best effort */ }
 
@@ -431,6 +454,8 @@ export function installPhysicsGuard(bot, options = {}) {
         if (bot && typeof bot.removeListener === 'function') {
           bot.removeListener('physicsTick', onPhysicsTick);
           bot.removeListener('spawn', onSpawn);
+          bot.removeListener('death', onDeath);
+          bot.removeListener('respawn', onRespawn);
         }
       } catch { /* ignore */ }
       try {

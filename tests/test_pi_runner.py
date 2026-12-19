@@ -721,6 +721,28 @@ class PrctlGuardTests(unittest.TestCase):
             s1.close()
             s2.close()
 
+    def test_pi_compaction_settings_scale_with_context_window(self):
+        import stat
+        import tempfile
+        from minecraft_harness.pi_runner import _pi_compaction_settings, _write_pi_settings_file
+
+        s64 = _pi_compaction_settings(64000)["compaction"]
+        self.assertTrue(s64["enabled"])
+        self.assertEqual(s64["reserveTokens"], 12800)
+        self.assertEqual(s64["keepRecentTokens"], 8000)
+
+        s128 = _pi_compaction_settings(128000)["compaction"]
+        self.assertTrue(s128["enabled"])
+        self.assertEqual(s128["reserveTokens"], 24576)
+        self.assertEqual(s128["keepRecentTokens"], 16000)
+        self.assertLess(128000 - s128["reserveTokens"], 128000 - 4096 - 4096)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_pi_settings_file(Path(tmp), 128000)
+            self.assertEqual(path.name, "settings.json")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["compaction"], s128)
+
 
 if __name__ == "__main__":
     unittest.main()

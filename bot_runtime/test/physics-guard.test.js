@@ -350,3 +350,45 @@ test('rateLimitDecision allows 6 resets per 600 s and then refuses', () => {
   assert.equal(afterWindow.allowed, true);
   assert.equal(afterWindow.used, 0);
 });
+
+test('death/respawn transition ignores nonfinite state ticks and resets stale episodes on spawn', t => {
+  const bot = makeBot({ position: [Number.NaN, 64, Number.NaN] });
+  const repeated = [];
+  const prevented = [];
+  const guard = installPhysicsGuard(bot, {
+    intervalMs: 10000,
+    stallMs: 60000,
+    onPrevented: payload => prevented.push(payload),
+    onRepeated: stats => repeated.push(stats),
+  });
+  t.after(() => guard.uninstall());
+
+  // Repeated nonfinite ticks while dead (isAlive === false) must not escalate or rate-limit.
+  bot.emit('death');
+  bot.isAlive = false;
+  bot.__nextState = () => badState(bot);
+  for (let i = 0; i < 10; i += 1) {
+    bot.physics.simulatePlayer({}, {});
+    bot.emit('physicsTick');
+  }
+  assert.equal(prevented.length, 0);
+  assert.equal(repeated.length, 0);
+
+  // Even if death event fired slightly before isAlive flips, stay suppressed until spawn/respawn.
+  bot.isAlive = true;
+  bot.physics.simulatePlayer({}, {});
+  assert.equal(repeated.length, 0);
+
+  // Respawn with valid finite position clears suppression; genuine live NaN still escalates.
+  bot.entity.position = new FakeVec3(1, 64, 1);
+  bot.entity.velocity = new FakeVec3(0, 0, 0);
+  bot.emit('respawn');
+  bot.emit('spawn');
+  for (let i = 0; i < CONSECUTIVE_BAD_LIMIT; i += 1) {
+    const out = bot.physics.simulatePlayer({}, {});
+    out.apply(bot);
+    bot.emit('physicsTick');
+  }
+  assert.equal(repeated.length, 1);
+  assert.equal(repeated[0].reason, 'nonfinite_bot_state');
+});
