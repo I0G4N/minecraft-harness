@@ -21,6 +21,8 @@ import stat
 import threading
 import time
 
+from .usage import estimate_cost
+
 _LOCK = threading.RLock()
 _CACHE = OrderedDict()
 _INFLIGHT = {}
@@ -298,7 +300,22 @@ def _num(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
 
 
-def _usage_groups(connection):
+def normalize_display_prices(rates):
+    if rates is None:
+        return None
+    if not isinstance(rates, dict) or not all(key in rates for key in ('input', 'output')):
+        raise ValueError('display prices_per_million requires input and output rates')
+    cleaned = {}
+    for key in ('input', 'output', 'cached_input', 'reasoning'):
+        if key in rates:
+            value = rates[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f'display prices_per_million.{key} must be a non-negative finite number')
+            cleaned[key] = float(value)
+    return cleaned
+
+
+def _usage_groups(connection, *, display_prices=None):
     # model_usage is the durable settlement event; admission/response copies
     # are deliberately excluded so usage is never billed twice.
     fields = ['input_tokens', 'output_tokens', 'cached_input_tokens', 'noncached_input_tokens', 'reasoning_tokens']
@@ -325,19 +342,73 @@ def _usage_groups(connection):
         groups.append(item)
     unknown = sum(item['unknown_cost_calls'] for item in groups)
     known = sum(item['known_cost_usd'] for item in groups)
-    return {'groups': groups, 'cost_usd': known if groups and not unknown else None,
-            'known_cost_usd': known, 'unknown_cost_calls': unknown,
-            'scope': 'durable_model_usage_settlements_only'}
+    cost_source = 'ledger'
+    if display_prices is not None and unknown > 0:
+        # Read-only reference-rate estimation: fills only unpriced model_usage rows
+        # without mutating the ledger or replacing any ledger-settled cost.
+        by_group = {(item['actor_id'], item['role'], item['purpose']): item for item in groups}
+        for item in groups:
+            item['known_cost_usd'] = 0.0
+            item['unknown_cost_calls'] = 0
+        raw_query = ("SELECT actor_id,COALESCE(json_extract(payload_json,'$.role'),CASE WHEN actor_id='observer' THEN 'observer' ELSE 'player' END) AS role,"
+                     "COALESCE(json_extract(payload_json,'$.purpose'),'unknown') AS purpose,payload_json "
+                     "FROM events WHERE kind='model_usage' AND source!='agent_claim'")
+        for row in connection.execute(raw_query):
+            item = by_group.get((row['actor_id'], row['role'], row['purpose']))
+            if item is None:
+                continue
+            payload = _json(row['payload_json'], {})
+            if not isinstance(payload, dict):
+                item['unknown_cost_calls'] += 1
+                continue
+            settled = _num((payload.get('cost') or {}).get('cost_usd'))
+            if settled is None:
+                settled = _num((payload.get('usage') or {}).get('cost_usd'))
+            if settled is not None:
+                item['known_cost_usd'] += settled
+                continue
+            raw_usage = payload.get('normalized_usage')
+            if not isinstance(raw_usage, dict):
+                raw_usage = payload.get('usage')
+            estimated = estimate_cost(raw_usage if isinstance(raw_usage, dict) else {}, display_prices)
+            est_cost = _num(estimated.get('cost_usd'))
+            if est_cost is not None:
+                item['known_cost_usd'] += est_cost
+            else:
+                item['unknown_cost_calls'] += 1
+        for item in groups:
+            item['cost_usd'] = item['known_cost_usd'] if not item['unknown_cost_calls'] else None
+        unknown = sum(item['unknown_cost_calls'] for item in groups)
+        known = sum(item['known_cost_usd'] for item in groups)
+        cost_source = 'display_prices'
+    result = {'groups': groups, 'cost_usd': known if groups and not unknown else None,
+              'known_cost_usd': known, 'unknown_cost_calls': unknown,
+              'cost_source': cost_source,
+              'scope': 'durable_model_usage_settlements_only'}
+    if cost_source == 'display_prices':
+        result['display_prices'] = dict(display_prices)
+    return result
 
 
-def overview(run_dir):
+def overview(run_dir, *, display_prices=None):
+    rates = normalize_display_prices(display_prices)
+    cache_name = 'overview'
+    if rates is not None:
+        digest = hashlib.sha256(json.dumps(rates, sort_keys=True).encode()).hexdigest()[:12]
+        cache_name = f'overview:display_prices:{digest}'
     def compute():
+        manifest = {}
+        try: manifest = _json(_small_file(run_dir, 'manifest.json').decode(), {})
+        except (ValueError, OSError): pass
+        config = manifest.get('config', {}) if isinstance(manifest, dict) else {}
+        ledger_pricing_configured = bool((config.get('budgets') or {}).get('prices_per_million') or config.get('pricing') or manifest.get('pricing'))
+        effective_display_prices = rates if (rates is not None and not ledger_pricing_configured) else None
         with _connection(run_dir) as connection:
             state = _state(connection, ['status', 'budget', 'resources', 'storage', 'evaluation', 'first_success',
                 'first_verified_success', 'world_epoch', 'runtime_epoch', 'observer_outcome', 'observer_degraded', 'active_wall_seconds'])
             counts = dict(connection.execute('SELECT kind,COUNT(*) FROM events GROUP BY kind'))
             actors = [dict(row) for row in connection.execute('SELECT actor_id,COUNT(*) AS event_count,MAX(received_at) AS last_activity FROM events GROUP BY actor_id ORDER BY actor_id')]
-            costs = _usage_groups(connection)
+            costs = _usage_groups(connection, display_prices=effective_display_prices)
             recent = [_event(row) for row in connection.execute('SELECT ' + _SELECT + ' FROM events ORDER BY event_seq DESC LIMIT 8')]
             scope = _scope(connection, selection='all_ledger_aggregates', sampled_at=datetime.now(timezone.utc).isoformat())
             gaps = {key: value for key, value in counts.items() if any(word in key for word in ('evidence_gap', 'log_gap', 'truncated', 'log_unavailable', 'collection_failed'))}
@@ -349,10 +420,6 @@ def overview(run_dir):
             first = connection.execute("SELECT received_at,payload_json FROM events WHERE kind='run_started' ORDER BY event_seq LIMIT 1").fetchone()
             finished = connection.execute("SELECT json_extract(payload_json,'$.evaluation') FROM events WHERE kind='run_finished' AND source!='agent_claim' ORDER BY event_seq DESC LIMIT 1").fetchone()
             final_evaluation = _json(finished[0]) if finished and finished[0] and len(finished[0]) <= 64000 else None
-        manifest = {}
-        try: manifest = _json(_small_file(run_dir, 'manifest.json').decode(), {})
-        except (ValueError, OSError): pass
-        config = manifest.get('config', {}) if isinstance(manifest, dict) else {}
         experiment = config.get('experiment', {})
         name = Path(run_dir).name
         report = {}
@@ -393,10 +460,12 @@ def overview(run_dir):
                              'report_through_event_count': report.get('event_count'),
                              'claim': 'No gaps in event names is not proof that evidence is complete.'},
                 'scope': scope, 'completeness': {'aggregate_scope': 'all_ledger', 'cost_complete': costs['cost_usd'] is not None,
-                                                'pricing_configured': bool((config.get('budgets') or {}).get('prices_per_million') or config.get('pricing') or manifest.get('pricing')),
+                                                'pricing_configured': bool(ledger_pricing_configured or costs.get('cost_source') == 'display_prices'),
+                                                'ledger_pricing_configured': ledger_pricing_configured,
+                                                'display_prices_active': costs.get('cost_source') == 'display_prices',
                                                 'report_stale': bool(state.get('status') == 'running' and report),
                                                 'success_source': 'persisted_deterministic_evaluation_only'}}
-    return _cached(run_dir, 'overview', compute)
+    return _cached(run_dir, cache_name, compute)
 
 
 def _record_item(record, actor, rowid):

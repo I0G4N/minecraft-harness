@@ -361,3 +361,47 @@ class WorldImageCacheTests(unittest.TestCase):
         self.assertNotIn('number(value) > 0', source)
         self.assertIn('(num(value) || 0) > 0', source)
         self.assertIn("frame.setAttribute('sandbox'", source)
+
+    def test_display_prices_cli_loader_and_overview_endpoint(self):
+        import urllib.request
+        from minecraft_harness.cli import _load_display_prices
+        from minecraft_harness.dashboard import create_dashboard
+        from minecraft_harness.recorder import Recorder
+        cfg_path = Path(__file__).resolve().parents[1] / 'configs' / 'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml'
+        rates = _load_display_prices(cfg_path)
+        self.assertEqual(rates, {'input': 0.30, 'cached_input': 0.006, 'output': 1.20})
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / 'run'
+            rec = Recorder(run)
+            (run / 'manifest.json').write_text(json.dumps({'config': {'experiment': {'name': 'dp-test'}, 'budgets': {'wall_time_minutes': 1}}}), encoding='utf-8')
+            rec.append('model_usage', {
+                'normalized_usage': {
+                    'usage_version': 'usage-v2',
+                    'input_tokens': 1_000_000,
+                    'reported_input_tokens': 1_000_000,
+                    'cached_input_tokens': 0,
+                    'noncached_input_tokens': 1_000_000,
+                    'cached_input_included': True,
+                    'output_tokens': 0,
+                    'reported_output_tokens': 0,
+                    'reasoning_tokens': 0,
+                    'visible_output_tokens': 0,
+                    'reasoning_included_in_output': True,
+                },
+                'cost': {'cost_usd': None, 'complete': False},
+            }, actor_id='player1')
+            rec.close()
+            server = create_dashboard(run, 0, lambda p: {'status': 'running'}, lambda p, c: 'id', display_prices=rates)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/api/overview', timeout=5) as resp:
+                    payload = json.loads(resp.read().decode('utf-8'))
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+            self.assertTrue(payload['completeness']['pricing_configured'])
+            self.assertTrue(payload['completeness']['display_prices_active'])
+            self.assertEqual(payload['costs']['cost_source'], 'display_prices')
+            self.assertAlmostEqual(payload['costs']['cost_usd'], 0.30, places=9)

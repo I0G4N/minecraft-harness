@@ -480,7 +480,9 @@ class _DashboardServer(ThreadingHTTPServer):
             self._connections.release()
 
 
-def create_dashboard(run_dir, port, status_reader, control_writer):
+def create_dashboard(run_dir, port, status_reader, control_writer, *, display_prices=None):
+    from .dashboard_data import normalize_display_prices
+    normalized_display_prices = normalize_display_prices(display_prices)
     catalog = RunCatalog(run_dir)
     token = secrets.token_urlsafe(32)
     static_cache_lock = threading.Lock()
@@ -808,7 +810,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
                     elif re.fullmatch(r'/api/event/[1-9][0-9]*', parsed.path):
                         result = data.event_detail(path, int(parsed.path.rsplit('/', 1)[1]), offset=integer('offset', 0), limit=integer('limit', 32000))
                     elif parsed.path == '/api/overview':
-                        result = data.overview(path)
+                        result = data.overview(path, display_prices=normalized_display_prices)
                     elif parsed.path == '/api/programs':
                         result = data.programs_page(path, cursor=value('cursor'), limit=integer('limit', 50), actor=value('actor'), status=value('status'), q=value('q'))
                     elif parsed.path.startswith('/api/programs/'):
@@ -883,8 +885,8 @@ def create_dashboard(run_dir, port, status_reader, control_writer):
     return _DashboardServer(('127.0.0.1', port), Handler)
 
 
-def serve_dashboard(run_dir, port, status_reader, control_writer):
-    server = create_dashboard(run_dir, port, status_reader, control_writer)
+def serve_dashboard(run_dir, port, status_reader, control_writer, *, display_prices=None):
+    server = create_dashboard(run_dir, port, status_reader, control_writer, display_prices=display_prices)
     try:
         print(f'Operator dashboard: http://127.0.0.1:{server.server_port}', flush=True)
         server.serve_forever()

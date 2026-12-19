@@ -84,6 +84,16 @@
     return '未知';
   };
   const pricingMissing = () => state.overview.completeness?.pricing_configured === false;
+  const displayPricesActive = () => state.overview.completeness?.display_prices_active === true;
+  const displayRateText = () => {
+    const r = obj(state.overview.costs?.display_prices);
+    const parts = [];
+    if (num(r.input) !== null) parts.push('in ' + r.input);
+    if (num(r.cached_input) !== null) parts.push('hit ' + r.cached_input);
+    if (num(r.output) !== null) parts.push('out ' + r.output);
+    if (num(r.reasoning) !== null) parts.push('reason ' + r.reasoning);
+    return parts.length ? parts.join(' / ') + ' USD/1M' : '参考价';
+  };
   const costDisplay = (value, {fallback = '未知'} = {}) => num(value) !== null ? money(value) : (pricingMissing() ? '未配价格表' : fallback);
   const money = value => num(value) === null ? '未知' : '$' + value.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 4});
   const short = (value, length = 120) => value == null ? '未知' : String(value).slice(0, length) + (String(value).length > length ? '…' : '');
@@ -237,8 +247,8 @@
     set('hud-status', label(status), tone(status));
     set('hud-time', duration(overview.active_wall_seconds ?? state.status.active_wall_seconds ?? state.report?.metrics?.wall_time_s));
     set('hud-programs', number(counts.programs) + ' 次提交');
-    const calls = num(budget.calls), cost = num(costs.cost_usd) ?? (pricingMissing() ? null : num(budget.cost_usd));
-    const modelTail = cost !== null ? money(cost) : (pricingMissing() && (num(budget.input_tokens) !== null || num(budget.output_tokens) !== null) ? compactTokens(budget.input_tokens) + '/' + compactTokens(budget.output_tokens) + ' tok' : costDisplay(cost));
+    const calls = num(budget.calls), cost = num(costs.cost_usd) ?? (pricingMissing() || displayPricesActive() ? null : num(budget.cost_usd));
+    const modelTail = cost !== null ? money(cost) + (displayPricesActive() ? ' (估)' : '') : (pricingMissing() && (num(budget.input_tokens) !== null || num(budget.output_tokens) !== null) ? compactTokens(budget.input_tokens) + '/' + compactTokens(budget.output_tokens) + ' tok' : costDisplay(cost));
     set('hud-model', number(calls) + ' 次 · ' + modelTail);
     const observerText = observer.degraded ? '已降级' : counts.observer_reports ? number(counts.observer_reports) + ' 份报告' : (observer.outcome?.status ? label(observer.outcome.status) : '等待审阅');
     set('hud-observer', observerText, observer.degraded ? 'bad' : counts.observer_reports ? 'good' : null);
@@ -278,8 +288,8 @@
     metric(metrics, '实验运行时长', duration(elapsed), '', '实际运行时间 · 停服时间单独记录', true);
     metric(metrics, '程序提交', number(counts.programs), '次', '以持久提交账本为准');
     const budget = obj(o.budget || state.status.budget);
-    const costFoot = num(costs.cost_usd) !== null ? '玩家、Observer 与交接调用合计' : pricingMissing() ? '未配置价格表 · 累计 ' + compactTokens(budget.input_tokens) + ' 输入 / ' + compactTokens(budget.output_tokens) + ' 输出 tok' : '已知部分 ' + money(costs.known_cost_usd) + ' · 总额仍未知';
-    metric(metrics, '已结算模型费用', costDisplay(costs.cost_usd), '', costFoot);
+    const costFoot = displayPricesActive() ? ('按参考价估算（非账本结算） · ' + displayRateText() + (costs.unknown_cost_calls ? ' · ' + number(costs.unknown_cost_calls) + ' 次未知' : '')) : num(costs.cost_usd) !== null ? '玩家、Observer 与交接调用合计' : pricingMissing() ? '未配置价格表 · 累计 ' + compactTokens(budget.input_tokens) + ' 输入 / ' + compactTokens(budget.output_tokens) + ' 输出 tok' : '已知部分 ' + money(costs.known_cost_usd) + ' · 总额仍未知';
+    metric(metrics, displayPricesActive() ? '估算模型费用（参考价）' : '已结算模型费用', costDisplay(costs.cost_usd), '', costFoot);
     metric(metrics, '已记录事件', number(counts.events ?? state.status.event_count), '条', '全账本统计 · 列表按需分页');
     const health = $('health-items'); health.replaceChildren();
     const observer = obj(o.observer), active = state.status.supervisor_active;
@@ -638,14 +648,14 @@
     const metrics = $('resource-metrics'); metrics.replaceChildren();
     metric(metrics, 'Python 内存', bytes(resources.python_rss_bytes), '', resources.sampled_at ? '最近采样 ' + time(resources.sampled_at) : '尚无当前采样', true);
     metric(metrics, '模型调用', number(budget.calls), '次', '包括玩家、Observer 与上下文交接');
-    metric(metrics, '已结算费用', costDisplay(costs.cost_usd), '', pricingMissing() ? '当前模型未配置价格表，仅统计 token 用量' : (costs.unknown_cost_calls ? number(costs.unknown_cost_calls) + ' 次调用费用未知' : '按冻结价格表与实际 usage 结算'));
+    metric(metrics, displayPricesActive() ? '估算费用（参考价）' : '已结算费用', costDisplay(costs.cost_usd), '', displayPricesActive() ? ('只读参考价估算，未改动账本 · ' + displayRateText() + (costs.unknown_cost_calls ? ' · ' + number(costs.unknown_cost_calls) + ' 次未知' : '')) : pricingMissing() ? '当前模型未配置价格表，仅统计 token 用量' : (costs.unknown_cost_calls ? number(costs.unknown_cost_calls) + ' 次调用费用未知' : '按冻结价格表与实际 usage 结算'));
     const pending = budget.pending && typeof budget.pending === 'object' ? Object.values(budget.pending) : null;
     const reserved = pending && pending.every(item => num(item.reserved_cost) !== null) ? pending.reduce((total, item) => total + item.reserved_cost, 0) : null;
-    metric(metrics, '并发预留', number(pending ? pending.length : null), '次', pricingMissing() ? '未配置价格表' : '预留金额 ' + money(reserved));
+    metric(metrics, '并发预留', number(pending ? pending.length : null), '次', displayPricesActive() ? '仅显示参考价估算（无预留）' : pricingMissing() ? '未配置价格表' : '预留金额 ' + money(reserved));
     const bars = $('budget-bars'); bars.replaceChildren();
     const limits = obj(o.budget_limits || budget.limits || state.status.budget_limits);
     budgetBar(bars, '模型调用', budget.calls, limits.total_model_calls, '次', undefined, Object.prototype.hasOwnProperty.call(limits, 'total_model_calls') && limits.total_model_calls === null);
-    budgetBar(bars, '已知费用', pricingMissing() ? null : costs.known_cost_usd, limits.max_cost_usd, 'USD', pricingMissing() ? '未配置价格表；仅统计 token 用量。' : '未知费用不视为零；预留与已结算分开。', Object.prototype.hasOwnProperty.call(limits, 'max_cost_usd') && limits.max_cost_usd === null);
+    budgetBar(bars, displayPricesActive() ? '估算费用（参考价）' : '已知费用', pricingMissing() ? null : costs.known_cost_usd, limits.max_cost_usd, 'USD', displayPricesActive() ? '按参考价估算（非账本结算）；未知费用不视为零。' : pricingMissing() ? '未配置价格表；仅统计 token 用量。' : '未知费用不视为零；预留与已结算分开。', Object.prototype.hasOwnProperty.call(limits, 'max_cost_usd') && limits.max_cost_usd === null);
     budgetBar(bars, '有效运行时长', o.active_wall_seconds, num(limits.wall_time_minutes) === null ? null : limits.wall_time_minutes * 60, '秒', undefined, Object.prototype.hasOwnProperty.call(limits, 'wall_time_minutes') && limits.wall_time_minutes === null);
     const unknown = num(budget.unknown_usage_calls);
     bars.append(node('p', '用量未知的调用：' + number(unknown) + ' 次。' + (Object.keys(limits).length ? '' : '当前接口未提供预算上限，页面不会推断剩余额度。'), 'data-hint'));

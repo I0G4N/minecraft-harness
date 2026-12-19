@@ -228,9 +228,23 @@ def doctor(config):
     return result
 
 
-def serve(run_dir, port):
+def _load_display_prices(path: Path | None):
+    if path is None:
+        return None
+    import yaml
+    from .dashboard_data import normalize_display_prices
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("budgets"), dict) and "prices_per_million" in raw["budgets"]:
+        rates = raw["budgets"]["prices_per_million"]
+    else:
+        rates = raw
+    return normalize_display_prices(rates)
+
+
+def serve(run_dir, port, *, display_prices=None):
     from .dashboard import serve_dashboard
-    serve_dashboard(run_dir, port, lambda path: run_status(path, dashboard=True), request_control)
+    serve_dashboard(run_dir, port, lambda path: run_status(path, dashboard=True), request_control,
+                    display_prices=display_prices)
 
 
 def main(argv=None):
@@ -251,6 +265,8 @@ def main(argv=None):
             p.add_argument("--freeze-world", action="store_true")
         if name == "serve":
             p.add_argument("--port", type=int, default=8899)
+            p.add_argument("--display-prices", type=Path, default=None,
+                           help="Optional YAML/JSON file with budgets.prices_per_million (or direct rates) for read-only display estimates when a run has no frozen pricing")
             p.description = "Serve one run or a runs folder as the local experiment dashboard"
         if name == "restore":
             p.add_argument("--checkpoint-id", required=True)
@@ -341,7 +357,7 @@ def main(argv=None):
             manifest = json.loads((args.run_dir / "manifest.json").read_text())
             print(json.dumps(write_report(args.run_dir, task_config=manifest["config"]["experiment"]["task"]), ensure_ascii=False, indent=2))
         elif args.command == "serve":
-            serve(args.run_dir, args.port)
+            serve(args.run_dir, args.port, display_prices=_load_display_prices(args.display_prices))
         elif args.command == "resume" and not is_active(args.run_dir):
             manifest = json.loads((args.run_dir / "manifest.json").read_text())
             result = asyncio.run(_run_with_signals(Supervisor(manifest["config"], args.run_dir, resume=True)))

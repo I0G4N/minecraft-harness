@@ -123,6 +123,54 @@ class DashboardDataTests(unittest.TestCase):
         self.append('model_usage', {'normalized_usage': {'input_tokens': 1000, 'output_tokens': 100}, 'cost': {'cost_usd': 0.00042}})
         value = data.overview(self.path)
         self.assertTrue(value['completeness']['pricing_configured'])
+        self.assertTrue(value['completeness']['ledger_pricing_configured'])
+        self.assertFalse(value['completeness']['display_prices_active'])
+
+    def test_display_prices_estimates_without_mutating_ledger_and_keeps_unknown(self):
+        self.append('model_usage', {
+            'normalized_usage': {
+                'usage_version': 'usage-v2',
+                'input_tokens': 1_000_000,
+                'reported_input_tokens': 1_000_000,
+                'cached_input_tokens': 800_000,
+                'noncached_input_tokens': 200_000,
+                'cached_input_included': True,
+                'output_tokens': 100_000,
+                'reported_output_tokens': 100_000,
+                'reasoning_tokens': 0,
+                'visible_output_tokens': 100_000,
+                'reasoning_included_in_output': True,
+            },
+            'cost': {'cost_usd': None, 'complete': False},
+        })
+        self.append('model_usage', {'normalized_usage': {'input_tokens': None, 'output_tokens': None}, 'cost': {'cost_usd': None}})
+        after_append = (self.path / 'events.sqlite3').read_bytes()
+        rates = {'input': 0.30, 'cached_input': 0.006, 'output': 1.20}
+        plain = data.overview(self.path)
+        self.assertFalse(plain['completeness']['pricing_configured'])
+        self.assertIsNone(plain['costs']['cost_usd'])
+        estimated = data.overview(self.path, display_prices=rates)
+        self.assertTrue(estimated['completeness']['pricing_configured'])
+        self.assertFalse(estimated['completeness']['ledger_pricing_configured'])
+        self.assertTrue(estimated['completeness']['display_prices_active'])
+        self.assertEqual(estimated['costs']['cost_source'], 'display_prices')
+        expected = 0.2 * 0.30 + 0.8 * 0.006 + 0.1 * 1.20
+        self.assertAlmostEqual(estimated['costs']['known_cost_usd'], expected, places=9)
+        self.assertEqual(estimated['costs']['unknown_cost_calls'], 1)
+        self.assertIsNone(estimated['costs']['cost_usd'])
+        self.assertEqual((self.path / 'events.sqlite3').read_bytes(), after_append)
+        # Once manifest freezes ledger pricing, display_prices must not override it.
+        manifest_path = self.path / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['config'] = {'budgets': {'prices_per_million': {'input': 1.0, 'output': 2.0}}}
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        data._CACHE.clear()
+        self.append('model_usage', {'normalized_usage': {'input_tokens': 1000, 'output_tokens': 100}, 'cost': {'cost_usd': 0.0012}})
+        overridden = data.overview(self.path, display_prices=rates)
+        self.assertEqual(overridden['costs']['cost_source'], 'ledger')
+        self.assertTrue(overridden['completeness']['ledger_pricing_configured'])
+        self.assertFalse(overridden['completeness']['display_prices_active'])
+        self.assertAlmostEqual(overridden['costs']['known_cost_usd'], 0.0012, places=9)
 
     def test_resumed_run_unfreezes_live_duration_and_flags_stale_saved_report(self):
         from minecraft_harness.observer.report import build_report
