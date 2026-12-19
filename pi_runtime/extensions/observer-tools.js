@@ -52,10 +52,15 @@ const TOOL_SPECS = [
 		name: "records_read",
 		label: "Records Read",
 		description:
-			"Read a page of the experiment records. Returns the events on the page and a cursor for the next page. Cite an event by its event_seq in evidence_refs.",
+			"Read a page of the experiment records. Returns the events on the page and a cursor for the next page. Cite an event by its event_seq in evidence_refs. Use view='digest' for routine reviews (skips high-volume telemetry noise); use view='all' only for targeted drill-down around a specific event_seq.",
 		parameters: Type.Object({
 			after: Type.Optional(Type.Number({ description: "Cursor to read after (default 0)." })),
-			limit: Type.Optional(Type.Number({ description: "Maximum number of records (default 50)." })),
+			limit: Type.Optional(Type.Number({ description: "Maximum number of records (default 50, max 100)." })),
+			view: Type.Optional(
+				Type.Union([Type.Literal("digest"), Type.Literal("all")], {
+					description: "Filter mode: 'digest' skips routine telemetry noise (recommended), 'all' returns every event.",
+				}),
+			),
 		}),
 	},
 	{

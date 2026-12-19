@@ -172,6 +172,24 @@ _OBSERVER_RUNNER_EVENT_KINDS = _SHARED_RUNNER_EVENT_KINDS | frozenset({
 # the observer, typed evidence reads, and advisory-only report publication.
 _OBSERVER_AGENT_ID = "observer"
 _OBSERVER_PAGE_BYTES = 32000
+_OBSERVER_DIGEST_EXCLUDED_KINDS = frozenset({
+    "program_log",
+    "execution_accepted",
+    "execution_running",
+    "execution_submitted",
+    "execution_finished",
+    "execution_succeeded",
+    "tool_intent",
+    "tool_result",
+    "model_admitted",
+    "model_request",
+    "model_usage",
+    "model_response",
+    "resource_sample",
+    "pi_session_sample",
+    "agent_turn",
+    "player_event",
+})
 # Trusted Pi artifact-budget accounting. The SQLite authority lives under the
 # run directory (never bind-mounted into a runner container) so a model-writable
 # /state marker cannot reset restart-safe usage; both caps are enforced here.
@@ -882,14 +900,34 @@ class ServiceHub:
         self._require_observer(agent_id, role)
         after = params.get("after", 0)
         limit = params.get("limit", 50)
+        view = params.get("view", "all")
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Records cursor must be nonnegative, limit between 1 and 100")
-        return await asyncio.to_thread(self._observer_records_page, after, limit)
+        if view not in ("all", "digest"):
+            raise ValueError("Records view must be 'all' or 'digest'")
+        return await asyncio.to_thread(self._observer_records_page, after, limit, view=view)
 
-    def _observer_records_page(self, after, limit):
+    def _observer_records_page(self, after, limit, *, view="all"):
         artifacts = self._observer_artifacts()
         latest = int(self.recorder.latest_event_seq())
-        events = self.recorder.read_events(after=after, limit=limit)
+        if view == "digest":
+            try:
+                events = self.recorder.read_events(
+                    after=after,
+                    limit=limit,
+                    exclude_kinds=_OBSERVER_DIGEST_EXCLUDED_KINDS,
+                    exclude_actor=_OBSERVER_AGENT_ID,
+                )
+            except TypeError:
+                raw_events = self.recorder.read_events(after=after, limit=min(limit * 20, 1000))
+                events = [
+                    ev for ev in raw_events
+                    if isinstance(ev, dict)
+                    and ev.get("actor_id") != _OBSERVER_AGENT_ID
+                    and ev.get("kind") not in _OBSERVER_DIGEST_EXCLUDED_KINDS
+                ][:limit]
+        else:
+            events = self.recorder.read_events(after=after, limit=limit)
         selected, size, cursor = [], 0, int(after)
         truncated = len(events) >= limit
         for event in events:
@@ -931,10 +969,15 @@ class ServiceHub:
                                                original.get("payload"), artifacts)
             cursor = sequence
             size += len(encoded)
+        if view == "digest" and not truncated:
+            cursor = max(cursor, latest)
         # Persist exactly what the model was shown so reports can prove "viewed".
         self._observer_mark_seen(event.get("event_seq") for event in selected)
-        return {"events": selected, "next_cursor": cursor,
-                "latest_event_seq": latest, "truncated": truncated}
+        result = {"events": selected, "next_cursor": cursor,
+                  "latest_event_seq": latest, "truncated": truncated}
+        if view == "digest":
+            result["view"] = "digest"
+        return result
 
     def _grant_observer_artifacts(self, actor_id, value, artifacts):
         """Deliver only event-actor-owned or control-plane artifact digests.
@@ -2528,9 +2571,11 @@ class RunnerManager:
         if isinstance(observer_config.get("interval_s"), (int, float)) and not isinstance(
                 observer_config.get("interval_s"), bool):
             spec["interval_s"] = observer_config["interval_s"]
-        for key in ("max_reviews", "max_turns"):
+        for key in ("max_reviews", "max_turns", "max_review_tool_calls"):
             if type(observer_config.get(key)) is int:
                 spec[key] = observer_config[key]
+        if type(observer_config.get("fresh_session_per_review")) is bool:
+            spec["fresh_session_per_review"] = observer_config["fresh_session_per_review"]
         return spec
 
     def _runner_spec(self, agent):

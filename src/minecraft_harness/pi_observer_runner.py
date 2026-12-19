@@ -94,25 +94,34 @@ MIN_INTERVAL_S = 0.05
 MAX_INTERVAL_S = 86_400.0
 DEFAULT_MAX_REVIEWS = 100_000
 MAX_REVIEWS = 100_000
+DEFAULT_MAX_REVIEW_TOOL_CALLS = 24
+MAX_REVIEW_TOOL_CALLS = 500
+PI_OBSERVER_POST_REPORT_TOOL_LIMIT = 2
+PI_OBSERVER_NUDGE_TOOL_LIMIT = 4
 
 INITIAL_PROMPT = (
-    "Begin the review. Read the experiment records from the beginning, check the "
-    "players' claims against those records, and publish a first report with a "
-    "summary of progress, the verified events and your infrastructure findings."
+    "Begin the review. Call records_read(after=0, limit=100, view=\"digest\") to scan "
+    "high-signal experiment records (only use view=\"all\" for targeted drill-down around "
+    "a specific event_seq). Keep concise notes in ~/memory/private (do not transcribe raw "
+    "pages). Publish ONE observer_report covering progress, verified events, and "
+    "infrastructure findings, then stop immediately with no further tool calls."
 )
 RESUME_PROMPT = (
-    "Resume the review after a restart. Re-read the records and your workspace notes, "
-    "re-verify anything uncertain, then publish an updated report."
+    "Resume the review after a restart. Check your concise workspace notes, call "
+    "records_read(after=..., limit=100, view=\"digest\") for new high-signal records, "
+    "publish ONE updated observer_report, and stop immediately."
 )
 ROTATED_PROMPT = (
     "The previous Pi session exceeded its retention limit and was archived, so this is "
-    "a fresh session. Re-read your durable workspace notes and ~/memory/private, read "
-    "any new records since your last report, and publish an updated report."
+    "a fresh session. Re-read your durable workspace notes and ~/memory/private, call "
+    "records_read with view=\"digest\" for new records since your last report, publish "
+    "ONE updated observer_report, and stop immediately."
 )
 REVIEW_PROMPT = (
-    "A new review is due. Read the new records since your last report, check claims and "
-    "important events against the record, verify artifacts where needed, and publish an "
-    "updated report. Keep useful notes in your workspace."
+    "A new review is due. Call records_read(limit=100, view=\"digest\") for new high-signal "
+    "records since your last report (use view=\"all\" only for targeted drill-down), "
+    "verify claims and artifacts where needed, keep concise notes (never transcribe raw "
+    "pages), publish ONE updated observer_report, and stop immediately."
 )
 MISSING_REPORT_NUDGE_PROMPT = (
     "Review checkpoint: new experiment records are present for this review, but no "
@@ -169,6 +178,8 @@ class PiObserverSpec:
     team_memory_root: Path | None = None
     shared_memory: bool = False
     web_enabled: bool = False
+    fresh_session_per_review: bool = False
+    max_review_tool_calls: int = DEFAULT_MAX_REVIEW_TOOL_CALLS
 
 
 def observer_tools_for_spec(spec: PiObserverSpec) -> tuple[str, ...]:
@@ -342,6 +353,18 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
                                                                  DEFAULT_MAX_REVIEWS)))
     if type(max_reviews) is not int or not 1 <= max_reviews <= MAX_REVIEWS:
         raise PiObserverError("Observer max_reviews is out of range")
+    raw_fresh = document.get(
+        "fresh_session_per_review",
+        agent_config.get("fresh_session_per_review", False),
+    )
+    if not isinstance(raw_fresh, bool):
+        raise PiObserverError("Observer fresh_session_per_review must be a boolean")
+    max_review_tool_calls = document.get(
+        "max_review_tool_calls",
+        agent_config.get("max_review_tool_calls", DEFAULT_MAX_REVIEW_TOOL_CALLS),
+    )
+    if type(max_review_tool_calls) is not int or not 1 <= max_review_tool_calls <= MAX_REVIEW_TOOL_CALLS:
+        raise PiObserverError("Observer max_review_tool_calls is out of range")
     return PiObserverSpec(
         run_id=run_id, agent_id=environment.agent_id, role=role,
         state_root=state_root, workspace_root=workspace_root,
@@ -355,6 +378,8 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
         team_memory_root=team_memory_root,
         shared_memory=shared_memory,
         web_enabled=web_enabled,
+        fresh_session_per_review=raw_fresh,
+        max_review_tool_calls=max_review_tool_calls,
     )
 
 
@@ -379,8 +404,13 @@ def _observer_appendix(spec: PiObserverSpec) -> str:
     lines.extend([
         "- You are an independent witness: you do not play, you have no `mc` game client "
         "or game broker access, and you have no write access to player workspaces or the ledger.",
-        "- records_read returns experiment records page by page; cite an event by its "
-        "event_seq. evidence_read reads one referenced artifact; cite its SHA256 hash.",
+        "- records_read returns experiment records page by page; pass view=\"digest\" for "
+        "routine reviews (skips high-volume telemetry noise) and reserve view=\"all\" for "
+        "targeted drill-down around a specific event_seq. Cite an event by its event_seq. "
+        "evidence_read reads one referenced artifact; cite its SHA256 hash.",
+        "- Keep ~/memory/private notes concise (key facts and latest cursor only; never "
+        "transcribe raw pages). After calling observer_report once for the current review, "
+        "stop immediately so the runner can wait for the next interval.",
         "- observer_report publishes your advisory report: progress_summary, "
         "verified_events (claim and evidence_refs), infrastructure_findings and findings "
         "(verified, player_claim, insufficient_evidence, contradicted). Cite records or "
@@ -497,22 +527,34 @@ class PiObserverPaths:
     cursor_path: Path
 
 
-def _load_event_cursor(path: Path) -> int:
+def _load_cursors(path: Path) -> tuple[int, int]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return 0
-    if isinstance(data, dict):
-        value = data.get("event_cursor")
-        if type(value) is int and value >= 0:
-            return value
-    return 0
+        return 0, 0
+    if not isinstance(data, dict):
+        return 0, 0
+    raw_event = data.get("event_cursor")
+    event_cursor = raw_event if type(raw_event) is int and raw_event >= 0 else 0
+    raw_read = data.get("read_cursor")
+    read_cursor = raw_read if type(raw_read) is int and raw_read >= 0 else event_cursor
+    return event_cursor, read_cursor
 
 
-def _save_event_cursor(path: Path, cursor: int) -> None:
-    if type(cursor) is not int or cursor < 0:
+def _load_event_cursor(path: Path) -> int:
+    event_cursor, _read_cursor = _load_cursors(path)
+    return event_cursor
+
+
+def _save_cursors(path: Path, event_cursor: int, read_cursor: int) -> None:
+    if type(event_cursor) is not int or event_cursor < 0:
         return
-    payload = json.dumps({"event_cursor": cursor}, sort_keys=True)
+    if type(read_cursor) is not int or read_cursor < 0:
+        return
+    payload = json.dumps(
+        {"event_cursor": event_cursor, "read_cursor": read_cursor},
+        sort_keys=True,
+    )
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         _pi._write_private(tmp, payload)
@@ -522,6 +564,10 @@ def _save_event_cursor(path: Path, cursor: int) -> None:
             tmp.unlink()
         except OSError:
             pass
+
+
+def _save_event_cursor(path: Path, cursor: int) -> None:
+    _save_cursors(path, cursor, cursor)
 
 
 @dataclass
@@ -739,6 +785,9 @@ def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
         })
     elif record_type == "tool_execution_start":
         tool = str(record.get("toolName", ""))[:100]
+        state["review_tool_calls"] = int(state.get("review_tool_calls", 0)) + 1
+        if state.get("review_report_landed"):
+            state["post_report_tool_calls"] = int(state.get("post_report_tool_calls", 0)) + 1
         prepared.append_event("tool_intent", {
             "tool": tool,
             "call_id": str(record.get("toolCallId", ""))[:200],
@@ -761,6 +810,7 @@ def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
         })
         if tool == "observer_report" and not record.get("isError"):
             state["reports"] = _reports(state) + 1
+            state["review_report_landed"] = True
         elif tool == "records_read" and not record.get("isError") and isinstance(result, dict):
             details = result.get("details")
             if isinstance(details, dict):
@@ -770,9 +820,15 @@ def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
                         int(state.get("review_records_read_count", 0)) + count
                     )
                 next_cursor = details.get("next_cursor")
-                if type(next_cursor) is int and next_cursor > int(state.get("event_cursor", 0)):
-                    state["event_cursor"] = next_cursor
-                    _save_event_cursor(prepared.paths.cursor_path, next_cursor)
+                if type(next_cursor) is int:
+                    cur_read = int(state.get("read_cursor", 0))
+                    cur_event = int(state.get("event_cursor", 0))
+                    new_read = max(cur_read, next_cursor)
+                    new_event = max(cur_event, next_cursor)
+                    if new_read != cur_read or new_event != cur_event:
+                        state["read_cursor"] = new_read
+                        state["event_cursor"] = new_event
+                        _save_cursors(prepared.paths.cursor_path, new_event, new_read)
     elif record_type == "compaction_start":
         state["compaction_reason"] = record.get("reason")
     elif record_type == "compaction_end":
@@ -858,7 +914,7 @@ async def _wait_for_review_trigger(prepared: PreparedPiObserver,
             if next_cursor is not None and next_cursor > cursor:
                 cursor = next_cursor
                 state["event_cursor"] = cursor
-                _save_event_cursor(prepared.paths.cursor_path, cursor)
+                _save_cursors(prepared.paths.cursor_path, cursor, int(state.get("read_cursor", 0)))
             new_count = peek.get("new_events_count")
             if type(new_count) is int and new_count > 0:
                 state["pending_new_events"] = (
@@ -949,6 +1005,21 @@ def _stop_result(prepared: PreparedPiObserver, state: dict[str, Any],
     return {"agent_id": prepared.spec.agent_id, "status": "stopped",
             "turns": _turns(state), "reviews": _reviews(state),
             "reports": _reports(state), "reason": reason}
+
+
+def _review_prompt(read_cursor: int, *, fresh_session: bool = False) -> str:
+    prefix = (
+        "This is a fresh review session. Check your concise notes in ~/memory/private if needed, "
+        if fresh_session else
+        "A new review is due. "
+    )
+    return (
+        f"{prefix}Call records_read(after={int(read_cursor)}, limit=100, view=\"digest\") to scan "
+        "new high-signal records since your last report (only use view=\"all\" for targeted "
+        "drill-down around a specific event_seq). Verify claims and artifacts where needed, "
+        "keep ~/memory/private notes concise (never transcribe raw pages), publish ONE updated "
+        "observer_report, and stop immediately with no further tool calls."
+    )
 
 
 def _initial_prompt(prepared: PreparedPiObserver) -> str:
@@ -1109,6 +1180,10 @@ async def _session_loop(prepared: PreparedPiObserver,
         else:
             nudged_this_review = True
             prompt_id = f"review-{prompt_counter}-nudge"
+        state["review_tool_calls"] = 0
+        state["post_report_tool_calls"] = 0
+        state["review_report_landed"] = False
+        state["review_cap_aborted"] = False
         state["in_review_turn"] = True
         await _pi._send_json(stdin, {"id": prompt_id,
                                      "type": "prompt", "message": message})
@@ -1160,6 +1235,34 @@ async def _session_loop(prepared: PreparedPiObserver,
             })
             return result
         _handle_pi_event(prepared, record, state)
+        if record.get("type") == "tool_execution_end" and not state.get("review_cap_aborted"):
+            report_now = bool(state.get("review_report_landed"))
+            tool_calls = int(state.get("review_tool_calls", 0))
+            post_calls = int(state.get("post_report_tool_calls", 0))
+            cap_reason = None
+            if report_now and post_calls >= PI_OBSERVER_POST_REPORT_TOOL_LIMIT:
+                cap_reason = "post_report_tool_cap"
+            elif not report_now:
+                limit = (
+                    PI_OBSERVER_NUDGE_TOOL_LIMIT
+                    if nudged_this_review
+                    else prepared.spec.max_review_tool_calls
+                )
+                if tool_calls >= limit:
+                    cap_reason = "nudge_tool_cap" if nudged_this_review else "max_review_tool_calls"
+            if cap_reason is not None:
+                state["review_cap_aborted"] = True
+                prepared.append_event("observer_review_bounded", {
+                    "runtime": "pi-observer",
+                    "review": prompt_counter,
+                    "reason": cap_reason,
+                    "tool_calls": tool_calls,
+                    "post_report_tool_calls": post_calls,
+                })
+                try:
+                    await _pi._send_json(stdin, {"type": "abort"})
+                except (BrokenPipeError, ConnectionError, RuntimeError, OSError):
+                    pass
         if record.get("type") == "response" and record.get("command") == "prompt" \
                 and record.get("success") is False:
             prepared.append_event("agent_error", {
@@ -1264,7 +1367,35 @@ async def _session_loop(prepared: PreparedPiObserver,
                 "reports": _reports(state), "reason": "pi_exited",
             })
             return result
-        await send_prompt(REVIEW_PROMPT)
+        fresh_started = False
+        if prepared.spec.fresh_session_per_review and process.returncode is None:
+            old_files = [item["path"] for item in _pi._session_files(prepared.paths.session_dir)]
+            try:
+                response = await _observer_command_response(
+                    prepared, process, queue, state, {"type": "new_session"}, timeout_s=30.0)
+                if not response.get("success"):
+                    raise PiObserverError(
+                        "Pi new_session rejected: " + str(response.get("error", ""))[:500])
+                archived = []
+                for path in old_files:
+                    if path.is_file():
+                        archived.append(_pi._archive_session_path(
+                            path, prepared.paths.session_dir, prepared.spec.state_root))
+                fresh_started = True
+                prepared.append_event("observer_review_session_reset", {
+                    "runtime": "pi-observer",
+                    "review": prompt_counter + 1,
+                    "read_cursor": int(state.get("read_cursor", 0)),
+                    "archived_count": len(archived),
+                })
+            except Exception as exc:
+                prepared.append_event("observer_review_session_reset_failed", {
+                    "runtime": "pi-observer",
+                    "review": prompt_counter + 1,
+                    "error": type(exc).__name__,
+                })
+        await send_prompt(
+            _review_prompt(int(state.get("read_cursor", 0)), fresh_session=fresh_started))
 
 
 # ---------------------------------------------------------------------------
@@ -1274,12 +1405,17 @@ async def _session_loop(prepared: PreparedPiObserver,
 async def _run_prepared(prepared: PreparedPiObserver,
                         early_stop: threading.Event,
                         real_stdout: Any) -> int:
-    initial_cursor = _load_event_cursor(prepared.paths.cursor_path)
+    initial_event_cursor, initial_read_cursor = _load_cursors(prepared.paths.cursor_path)
     state: dict[str, Any] = {
         "status": "running", "rounds": 0, "reviews": 0, "reports": 0,
-        "event_cursor": initial_cursor,
+        "event_cursor": initial_event_cursor,
+        "read_cursor": initial_read_cursor,
         "pending_new_events": 0,
         "review_records_read_count": 0,
+        "review_tool_calls": 0,
+        "post_report_tool_calls": 0,
+        "review_report_landed": False,
+        "review_cap_aborted": False,
         "in_review_turn": False,
         "session_rotations": 0,
         "session_alerted": [],

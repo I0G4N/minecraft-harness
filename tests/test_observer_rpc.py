@@ -194,6 +194,26 @@ class ObserverRpcTestCase(unittest.IsolatedAsyncioTestCase):
                                       findings=[{"status": "verified", "claim": "x",
                                                  "evidence_refs": [2]}]))
 
+    async def test_records_read_digest_filters_noise_and_advances_cursor(self):
+        self.recorder.add(1, "program_log", {"text": "noisy"})
+        self.recorder.add(2, "server_log_segment", {"text": "advancement"})
+        self.recorder.add(3, "bot_chat", {"text": "hello"})
+        self.recorder.add(4, "execution_failed", {"error": "boom"})
+        self.recorder.add(5, "runtime_reset", {"reason": "crash"})
+        self.recorder.add(6, "observer_report", {"findings": []}, actor_id="observer")
+        self.recorder.add(7, "model_usage", {"tokens": 10})
+        self.recorder.add(8, "resource_sample", {"rss": 1})
+        page = await self.hub.handle("observer", "observer", "observer.records_read",
+                                     {"after": 0, "limit": 10, "view": "digest"})
+        self.assertEqual(page["view"], "digest")
+        self.assertEqual([ev["event_seq"] for ev in page["events"]], [2, 3, 4, 5])
+        self.assertEqual(page["latest_event_seq"], 8)
+        self.assertEqual(page["next_cursor"], 8)
+        self.assertFalse(page["truncated"])
+        with self.assertRaises(ValueError):
+            await self.hub.handle("observer", "observer", "observer.records_read",
+                                  {"after": 0, "limit": 10, "view": "bogus"})
+
     async def test_records_read_redacts_operator_only_records(self):
         digest = self.artifact("operator secret reference")
         self.artifacts.grant("supervisor", digest)

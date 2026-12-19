@@ -113,12 +113,23 @@ class Recorder:
         value.update(schema_version=1, run_id=self.run_id)
         return value
 
-    def read_events(self, after=0, limit=1000):
+    def read_events(self, after=0, limit=1000, *, exclude_kinds=None, exclude_actor=None):
         if type(after) is not int or after < 0 or type(limit) is not int or limit < 1:
             raise ValueError('positive page size and nonnegative cursor required')
+        clauses = ['event_seq>?']
+        params = [after]
+        if exclude_actor is not None:
+            clauses.append('actor_id!=?')
+            params.append(exclude_actor)
+        if exclude_kinds:
+            kinds = tuple(sorted(set(exclude_kinds)))
+            clauses.append('kind NOT IN (' + ','.join('?' for _ in kinds) + ')')
+            params.extend(kinds)
+        params.append(min(limit, 10000))
+        query = 'SELECT * FROM events WHERE ' + ' AND '.join(clauses) + ' ORDER BY event_seq LIMIT ?'
         with self.lock:
             result, size = [], 0
-            for row in self.db.execute('SELECT * FROM events WHERE event_seq>? ORDER BY event_seq LIMIT ?', (after,min(limit,10000))):
+            for row in self.db.execute(query, params):
                 encoded_size = len(row['payload_json'].encode())
                 if result and size + encoded_size > 8*1024**2:
                     break

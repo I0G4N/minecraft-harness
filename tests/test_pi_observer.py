@@ -526,11 +526,18 @@ class PiObserverBridgeTests(unittest.TestCase):
 
     def test_records_read_rejects_bad_bounds(self):
         for arguments in ({"after": -1}, {"limit": 0}, {"limit": 101},
-                          {"after": True}, {"unexpected": 1}):
+                          {"after": True}, {"unexpected": 1}, {"view": "bogus"}):
             with self.subTest(arguments=arguments):
                 status, payload = self.post("records_read", arguments)
                 self.assertEqual(status, 400)
                 self.assertFalse(payload["ok"])
+
+    def test_records_read_forwards_digest_view(self):
+        status, payload = self.post("records_read", {"after": 4, "limit": 10, "view": "digest"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.rpc.calls[-1],
+                         ("observer.records_read", {"after": 4, "limit": 10, "view": "digest"}))
 
     def test_evidence_read_validates_hash_and_forwards(self):
         digest = "a" * 64
@@ -1194,6 +1201,61 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         preload = environment.get("LD_PRELOAD", "")
         self.assertIn("prctl_guard.so", preload)
         self.assertIn("/tmp/unrelated-preload.so", preload)
+
+    async def test_fresh_session_per_review_resets_session_and_keeps_read_cursor(self):
+        spec_path = self.make_spec(
+            interval_s=0.2,
+            max_reviews=2,
+            max_turns=2,
+            extra={"fresh_session_per_review": True, "max_review_tool_calls": 10},
+        )
+        # First review reads records (next_cursor=1) and reports; peek reports seq 9.
+        # Second review must reset to a fresh session and prompt with after=1 (read_cursor), NOT after=9!
+        self.hub.trigger_event = {"event_seq": 9, "kind": "runtime_reset",
+                                  "actor_id": "supervisor", "payload": {}}
+        self.upstream.set_script(
+            sse_response(tool_call_delta("records_read", json.dumps({"after": 0, "limit": 10, "view": "digest"}), "r1"),
+                         finish_reason="tool_calls"),
+            *self.report_script(),
+            *self.report_script(),
+        )
+        process = await self.spawn(spec_path)
+        await asyncio.wait_for(self.hub.ready_event.wait(), 60)
+        await asyncio.wait_for(self.hub.finished_event.wait(), 120)
+        await self.communicate(process)
+        self.assertEqual(process.returncode, 0)
+        resets = self.hub.events_of("observer_review_session_reset")
+        self.assertEqual(len(resets), 1)
+        self.assertEqual(resets[0]["payload"]["read_cursor"], 1)
+        archived = list((self.root / "state" / "pi-sessions-archive").rglob("*.jsonl"))
+        self.assertTrue(archived)
+        last_body = json.dumps(self.upstream.request_bodies()[-1])
+        self.assertIn("after=1", last_body)
+        self.assertNotIn("after=9", last_body)
+
+    async def test_max_review_tool_calls_bounds_runaway_review(self):
+        spec_path = self.make_spec(
+            interval_s=60.0,
+            max_reviews=1,
+            max_turns=1,
+            extra={"max_review_tool_calls": 2},
+        )
+        self.upstream.set_script(
+            sse_response(tool_call_delta("records_read", json.dumps({"after": 0, "limit": 10}), "c1"),
+                         finish_reason="tool_calls"),
+            sse_response(tool_call_delta("records_read", json.dumps({"after": 1, "limit": 10}), "c2"),
+                         finish_reason="tool_calls"),
+            sse_response(tool_call_delta("records_read", json.dumps({"after": 2, "limit": 10}), "c3"),
+                         finish_reason="tool_calls"),
+            *self.report_script(),
+        )
+        process = await self.spawn(spec_path)
+        await asyncio.wait_for(self.hub.ready_event.wait(), 60)
+        await asyncio.wait_for(self.hub.finished_event.wait(), 120)
+        await self.communicate(process)
+        self.assertEqual(process.returncode, 0)
+        bounded = self.hub.events_of("observer_review_bounded")
+        self.assertTrue(any(ev["payload"].get("reason") == "max_review_tool_calls" for ev in bounded), bounded)
 
 
 if __name__ == "__main__":

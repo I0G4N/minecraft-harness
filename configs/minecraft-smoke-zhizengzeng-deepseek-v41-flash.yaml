@@ -94,6 +94,8 @@ observer:
   interval_s: 60
   max_reviews: 8
   allow_infra_requests: true
+  fresh_session_per_review: true
+  max_review_tool_calls: 20
 web:
   enabled: false
   allowed_hosts:

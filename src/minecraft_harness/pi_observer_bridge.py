@@ -399,11 +399,17 @@ class PiObserverBridge:
     # -- validation -----------------------------------------------------
     def _validate(self, tool: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if tool == "records_read":
-            self._require_keys(arguments, {"after", "limit"})
+            self._require_keys(arguments, {"after", "limit", "view"})
             after = self._optional_int(arguments, "after", default=0, minimum=0)
             limit = self._optional_int(arguments, "limit", default=50,
                                        minimum=1, maximum=MAX_RECORDS_LIMIT)
-            return _RPC_METHODS[tool], {"after": after, "limit": limit}
+            params: dict[str, Any] = {"after": after, "limit": limit}
+            if "view" in arguments:
+                view = arguments.get("view")
+                if not isinstance(view, str) or view not in {"all", "digest"}:
+                    raise ObserverBridgeError("view must be 'all' or 'digest'")
+                params["view"] = view
+            return _RPC_METHODS[tool], params
         if tool == "evidence_read":
             self._require_keys(arguments, {"hash", "offset", "limit"})
             digest = arguments.get("hash")

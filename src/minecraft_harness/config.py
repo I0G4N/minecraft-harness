@@ -347,6 +347,10 @@ def validate_config(raw: dict) -> dict:
     _number(result["observer"]["interval_s"], "observer.interval_s", maximum=86400)
     if type(result["observer"]["allow_infra_requests"]) is not bool:
         raise ValueError("observer.allow_infra_requests must be boolean")
+    if "fresh_session_per_review" in result["observer"] and type(result["observer"]["fresh_session_per_review"]) is not bool:
+        raise ValueError("observer.fresh_session_per_review must be boolean")
+    if "max_review_tool_calls" in result["observer"]:
+        _integer(result["observer"]["max_review_tool_calls"], "observer.max_review_tool_calls", minimum=1, maximum=500)
     observer_context = result["observer"].get("context_chars")
     if observer_context is not None:
         _integer(observer_context, "observer.context_chars", minimum=4000)
