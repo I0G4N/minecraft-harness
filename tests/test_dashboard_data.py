@@ -115,6 +115,15 @@ class DashboardDataTests(unittest.TestCase):
         self.assertFalse(value['completeness']['pricing_configured'])
         self.assertFalse(value['completeness']['report_stale'])
 
+    def test_pricing_configured_detects_budgets_prices_per_million(self):
+        manifest_path = self.path / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['config'] = {'budgets': {'prices_per_million': {'input': 0.3, 'cached_input': 0.006, 'output': 1.2}}}
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.append('model_usage', {'normalized_usage': {'input_tokens': 1000, 'output_tokens': 100}, 'cost': {'cost_usd': 0.00042}})
+        value = data.overview(self.path)
+        self.assertTrue(value['completeness']['pricing_configured'])
+
     def test_resumed_run_unfreezes_live_duration_and_flags_stale_saved_report(self):
         from minecraft_harness.observer.report import build_report
         rows = [

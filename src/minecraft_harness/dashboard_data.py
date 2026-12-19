@@ -393,7 +393,7 @@ def overview(run_dir):
                              'report_through_event_count': report.get('event_count'),
                              'claim': 'No gaps in event names is not proof that evidence is complete.'},
                 'scope': scope, 'completeness': {'aggregate_scope': 'all_ledger', 'cost_complete': costs['cost_usd'] is not None,
-                                                'pricing_configured': bool(config.get('pricing') or manifest.get('pricing')),
+                                                'pricing_configured': bool((config.get('budgets') or {}).get('prices_per_million') or config.get('pricing') or manifest.get('pricing')),
                                                 'report_stale': bool(state.get('status') == 'running' and report),
                                                 'success_source': 'persisted_deterministic_evaluation_only'}}
     return _cached(run_dir, 'overview', compute)

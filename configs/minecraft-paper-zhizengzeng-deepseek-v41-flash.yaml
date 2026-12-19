@@ -132,3 +132,10 @@ budgets:
   total_model_calls: 10000000
   max_cost_usd: null
   max_web_calls: null
+  # Official DeepSeek-V4.1-Flash peak USD / 1M tokens (conservative estimate,
+  # matching configs/deepseek-api-smoke.yaml; off-peak is half: input 0.15,
+  # cached_input 0.003, output 0.60). Zhizengzeng relay billing may differ.
+  prices_per_million:
+    input: 0.30
+    cached_input: 0.006
+    output: 1.20

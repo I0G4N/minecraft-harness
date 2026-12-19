@@ -99,7 +99,11 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertIsNone(zcfg['budgets']['max_cost_usd'])
                 self.assertIsNone(zcfg['budgets']['max_web_calls'])
                 self.assertNotIn('max_input_tokens', zcfg['budgets'])
-                self.assertNotIn('prices_per_million', zcfg['budgets'])
+                self.assertEqual(zcfg['budgets']['prices_per_million'], {
+                    'input': 0.30,
+                    'cached_input': 0.006,
+                    'output': 1.20,
+                })
                 self.assertEqual(zcfg['agents']['max_turns'], expected_turns)
                 self.assertEqual(zcfg['observer']['max_reviews'], expected_reviews)
                 self.assertLessEqual(zcfg['observer']['max_reviews'], 100000)
