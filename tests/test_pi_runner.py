@@ -743,6 +743,12 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertEqual(s256_16k["keepRecentTokens"], 16000)
         self.assertLess(256000 - s256_16k["reserveTokens"], 256000 - 16384 - 4096)
 
+        s256_64k = _pi_compaction_settings(256000, max_output_tokens=65536)["compaction"]
+        self.assertTrue(s256_64k["enabled"])
+        self.assertEqual(s256_64k["reserveTokens"], 85333)
+        self.assertEqual(s256_64k["keepRecentTokens"], 16000)
+        self.assertLess(256000 - s256_64k["reserveTokens"], 256000 - 65536 - 4096)
+
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_pi_settings_file(Path(tmp), 128000)
             self.assertEqual(path.name, "settings.json")
@@ -751,6 +757,42 @@ class PrctlGuardTests(unittest.TestCase):
             path2 = _write_pi_settings_file(Path(tmp), 256000, max_output_tokens=16384)
             self.assertEqual(stat.S_IMODE(path2.stat().st_mode), 0o600)
             self.assertEqual(json.loads(path2.read_text(encoding="utf-8"))["compaction"], s256_16k)
+
+    def test_pi_model_descriptor_thinking_flags(self):
+        from types import SimpleNamespace
+        from minecraft_harness.pi_runner import _pi_model_descriptor
+
+        disabled_spec = SimpleNamespace(
+            pi_context_window=256000,
+            pi_model={
+                "model": "deepseek-v4.1-flash-1214",
+                "max_output_tokens": 16384,
+                "extra_body": {"thinking": {"type": "disabled"}},
+            },
+        )
+        d_off = _pi_model_descriptor(disabled_spec)
+        self.assertFalse(d_off["reasoning"])
+        self.assertFalse(d_off["compat"]["supportsReasoningEffort"])
+        self.assertNotIn("requiresReasoningContentOnAssistantMessages", d_off["compat"])
+        self.assertEqual(d_off["samplingParams"], {"thinking": {"type": "disabled"}})
+
+        enabled_spec = SimpleNamespace(
+            pi_context_window=256000,
+            pi_model={
+                "model": "deepseek-v4.1-flash-1214",
+                "max_output_tokens": 65536,
+                "extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
+            },
+        )
+        d_on = _pi_model_descriptor(enabled_spec)
+        self.assertTrue(d_on["reasoning"])
+        self.assertFalse(d_on["compat"]["supportsReasoningEffort"])
+        self.assertTrue(d_on["compat"]["requiresReasoningContentOnAssistantMessages"])
+        self.assertEqual(d_on["maxTokens"], 65536)
+        self.assertEqual(
+            d_on["samplingParams"],
+            {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
+        )
 
 
 if __name__ == "__main__":

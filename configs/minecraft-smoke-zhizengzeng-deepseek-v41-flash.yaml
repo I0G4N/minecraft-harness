@@ -31,14 +31,15 @@ model:
   model: deepseek-v4.1-flash-1214
   api_key_env: ZHIZENGZENG_API_KEY
   # Pi cumulative compaction summaries reuse max_output_tokens and fail with null
-  # on length truncation; 16384 gives ample headroom while keeping thinking off.
-  max_output_tokens: 16384
+  # on length truncation; 65536 gives ample headroom for max thinking tokens.
+  max_output_tokens: 65536
   max_request_bytes: 8000000
   max_retries: 0
   extra_body:
     thinking:
-      type: disabled
-  timeout_s: 180
+      type: enabled
+    reasoning_effort: max
+  timeout_s: 300
 collaboration:
   game_chat: true
   shared_memory: true
@@ -97,7 +98,15 @@ observer:
   fresh_session_per_review: true
   max_review_tool_calls: 20
 web:
-  enabled: false
+  enabled: true
+  provider: deepseek
+  search_url: https://api.deepseek.com/v1/tools/search
+  fetch_url: https://api.deepseek.com/v1/tools/fetch
+  api_key_env: DEEPSEEK_API_KEY
+  count: 10
+  need_content: false
+  timeout_s: 30
+  max_response_bytes: 128000
   allowed_hosts:
   - github.com
   - prismarinejs.github.io

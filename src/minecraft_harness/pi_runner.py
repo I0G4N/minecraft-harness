@@ -696,29 +696,38 @@ def _pi_model_descriptor(spec: Any, proxy_base_url: str = "http://mcproxy.invali
         return float(value)
 
     model_id = str(spec.pi_model["model"])
+    extra_body = spec.pi_model.get("extra_body")
+    thinking_cfg = extra_body.get("thinking") if isinstance(extra_body, dict) else None
+    effort = extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else None
+    thinking_enabled = (
+        (isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "enabled")
+        or (isinstance(effort, str) and effort.strip().lower() not in {"", "none", "off"})
+    )
+    compat: dict[str, Any] = {
+        "supportsStore": False,
+        "supportsDeveloperRole": False,
+        "supportsReasoningEffort": False,
+        "maxTokensField": "max_tokens",
+    }
+    if thinking_enabled:
+        compat["requiresReasoningContentOnAssistantMessages"] = True
     model: dict[str, Any] = {
         "id": model_id,
         "name": str(spec.pi_model.get("name") or model_id),
         "api": "openai-completions",
         "provider": "mcproxy",
         "baseUrl": proxy_base_url,
-        "reasoning": False,
+        "reasoning": bool(thinking_enabled),
         "input": ["text"],
         "cost": {"input": price("input"), "output": price("output"),
                  "cacheRead": price("cacheRead"), "cacheWrite": price("cacheWrite")},
         "contextWindow": spec.pi_context_window,
         "maxTokens": spec.pi_model["max_output_tokens"],
         # Pin the compatibility flags the upstream API needs and forward the
-        # operator's extra_body (for example DeepSeek thinking disabled) as
+        # operator's extra_body (for example DeepSeek thinking mode) as
         # samplingParams, which Pi merges into every OpenAI-compatible request.
-        "compat": {
-            "supportsStore": False,
-            "supportsDeveloperRole": False,
-            "supportsReasoningEffort": False,
-            "maxTokensField": "max_tokens",
-        },
+        "compat": compat,
     }
-    extra_body = spec.pi_model.get("extra_body")
     if isinstance(extra_body, dict) and extra_body:
         try:
             model["samplingParams"] = json.loads(json.dumps(extra_body, allow_nan=False))

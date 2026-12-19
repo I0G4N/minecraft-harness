@@ -88,12 +88,28 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(zcfg['model']['base_url'], 'https://api.zhizengzeng.com/v1')
                 self.assertEqual(zcfg['model']['api_key_env'], 'ZHIZENGZENG_API_KEY')
                 self.assertEqual(zcfg['model']['model'], 'deepseek-v4.1-flash-1214')
-                self.assertEqual(zcfg['model']['extra_body'], {'thinking': {'type': 'disabled'}})
+                self.assertEqual(
+                    zcfg['model']['extra_body'],
+                    {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'max'},
+                )
+                self.assertEqual(zcfg['model']['timeout_s'], 300)
                 self.assertEqual(zcfg['runtime']['container_runtime'], 'podman')
                 self.assertEqual(zcfg['runtime']['runner_mode'], 'container')
                 self.assertEqual(zcfg['runtime']['runner_runtime'], 'pi')
                 self.assertEqual(zcfg['runtime']['viewer_ports'], {})
-                self.assertFalse(zcfg['web']['enabled'])
+                self.assertTrue(zcfg['web']['enabled'])
+                self.assertEqual(zcfg['web']['provider'], 'deepseek')
+                self.assertEqual(zcfg['web']['search_url'], 'https://api.deepseek.com/v1/tools/search')
+                self.assertEqual(zcfg['web']['fetch_url'], 'https://api.deepseek.com/v1/tools/fetch')
+                self.assertEqual(zcfg['web']['api_key_env'], 'DEEPSEEK_API_KEY')
+                self.assertEqual(zcfg['web']['count'], 10)
+                self.assertFalse(zcfg['web']['need_content'])
+                self.assertEqual(zcfg['web']['timeout_s'], 30)
+                self.assertEqual(zcfg['web']['max_response_bytes'], 128000)
+                self.assertEqual(
+                    zcfg['web']['allowed_hosts'],
+                    ['github.com', 'prismarinejs.github.io', 'nodejs.org', 'minecraft.wiki', 'minecraft.fandom.com'],
+                )
                 self.assertEqual(zcfg['budgets']['wall_time_minutes'], expected_wall)
                 self.assertEqual(zcfg['budgets']['total_model_calls'], expected_calls)
                 self.assertIsNone(zcfg['budgets']['max_cost_usd'])
@@ -106,7 +122,7 @@ class LongRunConfigurationTests(unittest.TestCase):
                 })
                 self.assertEqual(zcfg['agents']['max_turns'], expected_turns)
                 self.assertEqual(zcfg['model']['max_request_bytes'], 8_000_000)
-                self.assertEqual(zcfg['model']['max_output_tokens'], 16384)
+                self.assertEqual(zcfg['model']['max_output_tokens'], 65536)
                 self.assertEqual(zcfg['runtime']['pi_context_window'], 256000)
                 self.assertEqual(zcfg['observer']['interval_s'], 600 if 'paper' in name else 60)
                 self.assertTrue(zcfg['observer']['fresh_session_per_review'])

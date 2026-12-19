@@ -165,7 +165,9 @@ _PLAYER_RUNNER_EVENT_KINDS = _SHARED_RUNNER_EVENT_KINDS | frozenset({
 _OBSERVER_RUNNER_EVENT_KINDS = _SHARED_RUNNER_EVENT_KINDS | frozenset({
     "observer_report", "observer_infra_issue",
     "observer_infra_issue_delivery_unknown", "observer_model_error",
-    "observer_review_missing_report", "observer_error", "observer_stopped",
+    "observer_review_bounded", "observer_review_missing_report",
+    "observer_review_session_reset", "observer_review_session_reset_failed",
+    "observer_error", "observer_stopped",
 })
 # Observer RPC (Pi observer runner). Mirrors ObserverAgent review semantics: a
 # bounded, redacting ledger page whose embedded artifact digests are granted to
