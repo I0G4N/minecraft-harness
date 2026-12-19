@@ -794,16 +794,19 @@ def _create_bootstrap_fd(payload: Mapping[str, Any]) -> int:
     return read_fd
 
 
-def _pi_compaction_settings(context_window: int) -> dict[str, Any]:
-    """Scale Pi compaction bounds with context_window to prevent max_tokens=1 loops.
+def _pi_compaction_settings(context_window: int, max_output_tokens: int = 4096) -> dict[str, Any]:
+    """Scale Pi compaction bounds with context_window and output limit.
 
-    Pi clamps max_tokens down to 1 once estimated tokens reach contextWindow - 4096.
-    Keeping reserveTokens >= 20% (capped at 24576) and keepRecentTokens <= 12.5%
-    (capped at 16000) guarantees compaction triggers well before clamping and
-    shrinks context with ample headroom even under dense Chinese/JSON/code text.
+    Pi clamps max_tokens down to 1 once estimated tokens reach contextWindow - 4096,
+    and cumulative compaction summaries reuse max_output_tokens (failing with null
+    on length truncation). Keeping reserveTokens at min(24576, 20%) plus any
+    output headroom above 4096 (capped at window // 3) guarantees compaction runs
+    well before clamping while shrinking context cleanly.
     """
     window = max(1024, int(context_window))
-    reserve = min(24576, max(1024, min(window // 5, window - 512)))
+    extra_output = max(0, int(max_output_tokens) - 4096)
+    target_reserve = min(24576, window // 5) + extra_output
+    reserve = max(1024, min(target_reserve, window // 3, window - 512))
     keep_recent = min(16000, max(512, min(window // 8, max(512, (window - reserve) // 3))))
     return {
         "compaction": {
@@ -814,12 +817,21 @@ def _pi_compaction_settings(context_window: int) -> dict[str, Any]:
     }
 
 
-def _write_pi_settings_file(agent_dir: Path, context_window: int) -> Path:
+def _write_pi_settings_file(
+    agent_dir: Path,
+    context_window: int,
+    *,
+    max_output_tokens: int = 4096,
+) -> Path:
     """Write secret-free compaction settings into PI_CODING_AGENT_DIR/settings.json."""
     settings_path = agent_dir / "settings.json"
     _write_private(
         settings_path,
-        json.dumps(_pi_compaction_settings(context_window), indent=2, sort_keys=True) + "\n",
+        json.dumps(
+            _pi_compaction_settings(context_window, max_output_tokens=max_output_tokens),
+            indent=2,
+            sort_keys=True,
+        ) + "\n",
         mode=0o600,
     )
     return settings_path
@@ -1557,7 +1569,11 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
         system_prompt = _system_prompt(spec)
         # Defensively remove any stale auth/models files from older runs.
         _scrub_pi_cli_auth_files(paths.agent_dir)
-        _write_pi_settings_file(paths.agent_dir, spec.pi_context_window)
+        _write_pi_settings_file(
+            paths.agent_dir,
+            spec.pi_context_window,
+            max_output_tokens=int(spec.pi_model.get("max_output_tokens", 4096)),
+        )
         _write_private(paths.system_prompt_path, system_prompt)
         merged_cli_secrets = dict(_cli_environment_secrets(spec.cli_environment))
         merged_cli_secrets.update(environment.cli_secrets)

@@ -32,7 +32,9 @@ model:
   base_url: https://api.zhizengzeng.com/v1
   model: deepseek-v4.1-flash-1214
   api_key_env: ZHIZENGZENG_API_KEY
-  max_output_tokens: 4096
+  # Pi cumulative compaction summaries reuse max_output_tokens and fail with null
+  # on length truncation; 16384 gives ample headroom while keeping thinking off.
+  max_output_tokens: 16384
   # 8 MB covers up to 256K-token context payloads (verified on Zhizengzeng)
   # including dense UTF-8/JSON encoding without rejecting pre-compaction turns.
   max_request_bytes: 8000000

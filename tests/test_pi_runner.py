@@ -737,11 +737,20 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertEqual(s128["keepRecentTokens"], 16000)
         self.assertLess(128000 - s128["reserveTokens"], 128000 - 4096 - 4096)
 
+        s256_16k = _pi_compaction_settings(256000, max_output_tokens=16384)["compaction"]
+        self.assertTrue(s256_16k["enabled"])
+        self.assertEqual(s256_16k["reserveTokens"], 36864)
+        self.assertEqual(s256_16k["keepRecentTokens"], 16000)
+        self.assertLess(256000 - s256_16k["reserveTokens"], 256000 - 16384 - 4096)
+
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_pi_settings_file(Path(tmp), 128000)
             self.assertEqual(path.name, "settings.json")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["compaction"], s128)
+            path2 = _write_pi_settings_file(Path(tmp), 256000, max_output_tokens=16384)
+            self.assertEqual(stat.S_IMODE(path2.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(path2.read_text(encoding="utf-8"))["compaction"], s256_16k)
 
 
 if __name__ == "__main__":

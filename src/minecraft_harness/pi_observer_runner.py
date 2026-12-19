@@ -647,7 +647,11 @@ def prepare_observer(environment: _pi.PiEnvironment,
         effective_tools = observer_tools_for_spec(spec)
         # Defensively remove any stale auth/models files from older runs.
         _pi._scrub_pi_cli_auth_files(paths.agent_dir)
-        _pi._write_pi_settings_file(paths.agent_dir, spec.pi_context_window)
+        _pi._write_pi_settings_file(
+            paths.agent_dir,
+            spec.pi_context_window,
+            max_output_tokens=int(spec.pi_model.get("max_output_tokens", 4096)),
+        )
         _pi._write_private(paths.system_prompt_path, system_prompt)
         prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
         tools_sha256 = hashlib.sha256(
