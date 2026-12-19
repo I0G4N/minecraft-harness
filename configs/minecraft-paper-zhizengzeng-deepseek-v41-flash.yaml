@@ -33,9 +33,9 @@ model:
   model: deepseek-v4.1-flash-1214
   api_key_env: ZHIZENGZENG_API_KEY
   max_output_tokens: 4096
-  # 4 MB carries the 224k-character context in the worst-case UTF-8/JSON
-  # encoding; the old 1 MB default could fail at the first long compaction.
-  max_request_bytes: 4000000
+  # 8 MB covers up to 256K-token context payloads (verified on Zhizengzeng)
+  # including dense UTF-8/JSON encoding without rejecting pre-compaction turns.
+  max_request_bytes: 8000000
   max_retries: 0
   extra_body:
     thinking:
@@ -58,7 +58,7 @@ runtime:
   # Both players and the independent Observer run on the pinned Pi coding-agent
   # runtime (RPC mode) with model_only egress via the host model forwarder.
   runner_runtime: pi
-  pi_context_window: 128000
+  pi_context_window: 256000
   runner_restart_limit: 5
   runner_startup_timeout_s: 120
   runner_heartbeat_timeout_s: 180
@@ -100,7 +100,7 @@ workspace:
   network: none
 observer:
   mode: llm
-  interval_s: 300
+  interval_s: 600
   max_reviews: 100000
   allow_infra_requests: true
 web:

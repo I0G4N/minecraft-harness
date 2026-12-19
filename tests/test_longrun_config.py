@@ -105,6 +105,9 @@ class LongRunConfigurationTests(unittest.TestCase):
                     'output': 1.20,
                 })
                 self.assertEqual(zcfg['agents']['max_turns'], expected_turns)
+                self.assertEqual(zcfg['model']['max_request_bytes'], 8_000_000)
+                self.assertEqual(zcfg['runtime']['pi_context_window'], 256000)
+                self.assertEqual(zcfg['observer']['interval_s'], 600 if 'paper' in name else 60)
                 self.assertEqual(zcfg['observer']['max_reviews'], expected_reviews)
                 self.assertLessEqual(zcfg['observer']['max_reviews'], 100000)
                 self.assertEqual(zcfg['server']['save_interval_s'], 300)
