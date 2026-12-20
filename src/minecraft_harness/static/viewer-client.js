@@ -41,12 +41,35 @@
     netherite_helmet: 3, netherite_chestplate: 8, netherite_leggings: 6, netherite_boots: 3,
   };
 
-  const AVATAR_MAP = {
-    player1: '/figure-assets/avatar_0.png',
-    player2: '/figure-assets/avatar_1.png',
-    player3: '/figure-assets/avatar_2.png',
-    player4: '/figure-assets/avatar_3.png',
-  };
+  const PLAYER_PROFILES = [
+    { avatar: '/figure-assets/avatar_0.png', skin: '/viewer-assets/textures/1.20.1/entity/player/wide/steve.png', skinName: 'Steve', color: '#4d8ce8' },
+    { avatar: '/figure-assets/avatar_1.png', skin: '/viewer-assets/textures/1.20.1/entity/player/wide/alex.png', skinName: 'Alex', color: '#e08238' },
+    { avatar: '/figure-assets/avatar_2.png', skin: '/viewer-assets/textures/1.20.1/entity/player/wide/ari.png', skinName: 'Ari', color: '#53b848' },
+    { avatar: '/figure-assets/avatar_3.png', skin: '/viewer-assets/textures/1.20.1/entity/player/wide/kai.png', skinName: 'Kai', color: '#ba55d3' },
+  ];
+  const EXTRA_SKINS = ['efe', 'makena', 'noor', 'sunny', 'zuri'];
+  const EXTRA_COLORS = ['#4db6ac', '#f06292', '#ffd54f', '#90a4ae', '#a1887f'];
+  function playerProfile(name) {
+    const s = String(name || '');
+    const m = s.match(/^player(\d+)$/i);
+    const idx = m ? Math.max(0, Number(m[1]) - 1) : ([...s].reduce((acc, ch) => acc + ch.charCodeAt(0), 0) % 4);
+    if (idx < PLAYER_PROFILES.length) return PLAYER_PROFILES[idx];
+    const ex = (idx - PLAYER_PROFILES.length) % EXTRA_SKINS.length;
+    const skinId = EXTRA_SKINS[ex];
+    return {
+      avatar: `/figure-assets/avatar_${idx % 4}.png`,
+      skin: `/viewer-assets/textures/1.20.1/entity/player/wide/${skinId}.png`,
+      skinName: skinId.charAt(0).toUpperCase() + skinId.slice(1),
+      color: EXTRA_COLORS[ex],
+    };
+  }
+  const myProfile = playerProfile(agentId);
+  const vAvatarEl = $('v-avatar');
+  if (vAvatarEl) {
+    vAvatarEl.src = myProfile.avatar;
+    vAvatarEl.title = `${agentId} · ${myProfile.skinName}`;
+    vAvatarEl.style.borderColor = myProfile.color;
+  }
 
   const state = {
     cameraMode: params.get('mode') === 'third' ? 'third' : 'first',
@@ -330,10 +353,16 @@
     const doll = document.createElement('div');
     doll.className = 'mc-mojang-doll';
     const av = document.createElement('img');
-    av.src = AVATAR_MAP[agentId] || '/figure-assets/avatar_0.png';
+    av.src = myProfile.avatar;
+    av.alt = `${agentId} · ${myProfile.skinName}`;
+    av.style.borderColor = myProfile.color;
+    const nameEl = document.createElement('strong');
+    nameEl.className = 'mc-doll-name';
+    nameEl.textContent = `${agentId} · ${myProfile.skinName}`;
+    nameEl.style.color = myProfile.color;
     const stText = document.createElement('span');
     stText.textContent = `HP ${hud.health ?? '?'} · ${hud.dimension || 'overworld'}`;
-    doll.append(av, stText);
+    doll.append(av, nameEl, stText);
     invBox.append(doll);
 
     const placeSlot = (item, slotNum, x, y, opts = {}) => {
@@ -499,6 +528,77 @@
     let latestPitch = 0;
     let lastOrbitTarget = null;
     const pendingEntities = new Map();
+    const knownEntityUsernames = new Map();
+    const skinTextureCache = new Map();
+
+    function getSkinTexture(url) {
+      if (!skinTextureCache.has(url)) {
+        const tex = new THREE.TextureLoader().load(url);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.flipY = false;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        skinTextureCache.set(url, tex);
+      }
+      return skinTextureCache.get(url);
+    }
+
+    function buildNameTagSprite(username, accentColor, height) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 60;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'rgba(14, 16, 22, 0.80)';
+      ctx.fillRect(0, 0, 256, 60);
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(2, 2, 252, 56);
+      ctx.fillStyle = accentColor || '#4d8ce8';
+      ctx.fillRect(4, 4, 10, 52);
+      ctx.font = 'bold 26px "Minecraft Pixel", ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#000000';
+      ctx.fillText(String(username), 135, 32);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(String(username), 133, 30);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.LinearFilter;
+      tex.needsUpdate = true;
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.y = (height || 1.8) + 0.48;
+      sprite.scale.set(1.35, 0.32, 1);
+      sprite.renderOrder = 950;
+      return sprite;
+    }
+
+    function applyPlayerSkinAndTag(rootObj, username, height = 1.8) {
+      if (!rootObj || !username) return;
+      rootObj.userData = rootObj.userData || {};
+      if (rootObj.userData.mcSkinApplied === username) return;
+      rootObj.userData.mcSkinApplied = username;
+      const prof = playerProfile(username);
+      const skinTex = getSkinTexture(prof.skin);
+      for (const child of [...rootObj.children]) {
+        if (child.isSprite) {
+          if (child.material && child.material.map && child.material.map.dispose) child.material.map.dispose();
+          if (child.material && child.material.dispose) child.material.dispose();
+          rootObj.remove(child);
+        } else if (child.isSkinnedMesh || child.isMesh) {
+          // Replace material outright to avoid async race with Entity.js default steve.png load
+          child.material = new THREE.MeshLambertMaterial({
+            map: skinTex,
+            transparent: true,
+            skinning: Boolean(child.isSkinnedMesh),
+            alphaTest: 0.1,
+          });
+        }
+      }
+      rootObj.add(buildNameTagSprite(username, prof.color, height));
+    }
 
     // First-person 3D held item quad attached to camera
     const handGroup = new THREE.Group();
@@ -553,6 +653,7 @@
         botMesh = new Entity('1.16.4', 'player', viewer.scene).mesh;
         viewer.scene.add(botMesh);
       }
+      applyPlayerSkinAndTag(botMesh, agentId, 1.8);
       return botMesh;
     }
 
@@ -625,6 +726,7 @@
 
     socket.on('version', (version) => {
       if (!viewer.setVersion(version)) return false;
+      knownEntityUsernames.clear();
       // Listen to chunks & blockUpdates directly; coalesce noisy entity updates per rendered frame!
       socket.off('loadChunk');
       socket.off('unloadChunk');
@@ -637,6 +739,8 @@
       socket.on('primitive', (p) => viewer.updatePrimitive(p));
       socket.on('entity', (e) => {
         if (e && e.id !== undefined) {
+          if (e.delete) knownEntityUsernames.delete(e.id);
+          else if (e.username) knownEntityUsernames.set(e.id, e.username);
           const prev = pendingEntities.get(e.id);
           pendingEntities.set(e.id, (prev && !e.delete) ? { ...prev, ...e } : e);
         }
@@ -696,7 +800,15 @@
 
       // Flush coalesced entity packets once per frame
       if (pendingEntities.size) {
-        for (const ent of pendingEntities.values()) viewer.updateEntity(ent);
+        for (const ent of pendingEntities.values()) {
+          viewer.updateEntity(ent);
+          if (!ent.delete) {
+            const uname = ent.username || knownEntityUsernames.get(ent.id);
+            if (uname && viewer.entities && viewer.entities.entities && viewer.entities.entities[ent.id]) {
+              applyPlayerSkinAndTag(viewer.entities.entities[ent.id], uname, ent.height || 1.8);
+            }
+          }
+        }
         pendingEntities.clear();
       }
 

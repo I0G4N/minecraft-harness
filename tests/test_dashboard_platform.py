@@ -474,8 +474,16 @@ class WorldImageCacheTests(unittest.TestCase):
                 txc, _, txbody = req('/viewer-assets/textures/1.20.1.png')
                 self.assertEqual(txc, 200)
                 self.assertTrue(txbody.startswith(b'\x89PNG'))
+                for skin in ('steve', 'alex', 'ari', 'kai'):
+                    sc, _, sbody = req(f'/viewer-assets/textures/1.20.1/entity/player/wide/{skin}.png')
+                    self.assertEqual(sc, 200)
+                    self.assertTrue(sbody.startswith(b'\x89PNG'))
                 pc, _, _ = req('/viewer-proxy/player1/blocksStates/1.20.1.json', headers={'Accept-Encoding': 'gzip'})
                 self.assertEqual(pc, 200)
+            vc_js, _, vc_js_body = req('/viewer-client.js')
+            self.assertEqual(vc_js, 200)
+            self.assertIn(b'applyPlayerSkinAndTag', vc_js_body)
+            self.assertIn(b'entity/player/wide/kai.png', vc_js_body)
             self.assertIn(req('/viewer-assets/../dashboard.py')[0], (400, 404))
 
             # Mojang 1.20.1 texture route & traversal guard
