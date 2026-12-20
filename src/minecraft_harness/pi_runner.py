@@ -646,13 +646,17 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "these files; keep both private and shared notes compact (well under read "
             "truncation limits), organize shared notes by topic or per-topic/per-player files, "
             "and update shared files cleanly (for example via temp-file replace) rather than "
-            "appending unbounded logs or concurrently overwriting one monolithic file."
+            "appending unbounded logs or concurrently overwriting one monolithic file; "
+            "keep notes phase-scoped by pruning or updating outdated cautions and workarounds "
+            "when conditions change rather than carrying stale restrictions across phases."
         )
     else:
         memory_line = (
             f"- Persistent memory: private notes live under ~/memory/private ({private_dir}). "
             "Use read, write, edit, or bash to manage these files; keep notes compact and "
-            "update current state in place rather than appending unbounded logs."
+            "update current state in place rather than appending unbounded logs; "
+            "keep notes phase-scoped by pruning or updating outdated cautions and workarounds "
+            "when conditions change rather than carrying stale restrictions across phases."
         )
     if leftover_allowed:
         shell_line = (
@@ -682,9 +686,16 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
         "them to `globalThis`/`global` or assembling one file before calling `mc exec`. "
         "Do not call the game any other way.",
         shell_line,
+        "- Self-contained execution: prefer multi-step programs (typically 20-60s) that "
+        "observe, act, handle retries, and verify in one `mc exec` run rather than 1-5s "
+        "probe-only or chat-only calls; reuse persistent helpers or event listeners on "
+        "`globalThis` across runs.",
         "- Workspace and chat hygiene: overwrite/reuse scratch script paths rather than "
         "accumulating thousands of one-off files, and keep game chat brief and "
-        "high-signal since teammates receive it in their next program output.",
+        "high-signal since teammates receive it in their next program output—reserve chat "
+        "for major milestones, role handoffs, or urgent warnings (one short message under "
+        "~150 chars), put routine coordinates or state in shared memory files, and avoid "
+        "polling teammates for status replies.",
     ])
     known_tools = set(PI_BUILTIN_TOOLS) | set(PI_MEMORY_TOOLS) | set(PI_WEB_TOOLS)
     extra_tools = [tool for tool in pi_tools_for_spec(spec) if tool not in known_tools]

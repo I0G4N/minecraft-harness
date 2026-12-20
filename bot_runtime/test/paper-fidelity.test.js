@@ -608,3 +608,30 @@ test('program_output chat delivery suppresses self-chat echo, collapses repeats,
   const aliceNext = await f.wait(aliceBase, (await f.submit(aliceBase, `return 'ok';`)).execution_id);
   assert.equal((aliceNext.logs || []).filter(l => l.message.startsWith('[chat]')).length, 0);
 });
+
+test('agent-facing bot.chat clips overlong messages to 200 chars with a warning and preserves short messages', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    chatDelivery: 'program_output',
+  });
+  const { base: aliceBase } = await f.createSession('alice');
+  const { base: bobBase } = await f.createSession('bob');
+
+  const res = await f.wait(aliceBase, (await f.submit(aliceBase, `
+    bot.chat('short hello\\nworld');
+    bot.chat('x'.repeat(260));
+    return 'ok';
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  const warnLogs = (res.logs || []).filter(l => l.level === 'warn').map(l => l.message);
+  assert.ok(warnLogs.some(m => m.includes('[chat] message clipped from 260 to 200')), JSON.stringify(warnLogs));
+  await delay(50);
+
+  const bobRun = await f.wait(bobBase, (await f.submit(bobBase, `return 'ok';`)).execution_id);
+  const bobChats = (bobRun.logs || []).map(l => l.message).filter(m => m.startsWith('[chat] alice:'));
+  assert.equal(bobChats.length, 2, JSON.stringify(bobChats));
+  assert.equal(bobChats[0], '[chat] alice: short hello world');
+  assert.equal(bobChats[1], '[chat] alice: ' + 'x'.repeat(197) + '...');
+});

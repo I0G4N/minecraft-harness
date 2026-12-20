@@ -42,10 +42,10 @@ model:
   extra_body:
     thinking:
       type: enabled
-    # Calibrated from s6 (max caused ~1,827 reasoning tokens/call, 11x paper §6's
-    # ~167/call, and P90 latency 28-38s) and live probe (medium: 1.95s, 62 tokens,
-    # valid tool call; high: 3.48s, 299 tokens).
-    reasoning_effort: medium
+    # Calibrated from s6 (max: ~1,827 reasoning tokens/call, P90 28-38s) and s8
+    # (medium: avg 1,139 reasoning tokens/call, P90 26.9s vs paper §6 ~167/call);
+    # live probe confirmed low = 1.86s, 39 reasoning tokens, valid tool call.
+    reasoning_effort: low
   timeout_s: 300
 collaboration:
   game_chat: true

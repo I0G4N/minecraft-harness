@@ -577,6 +577,8 @@ function makeAgentFacingBot(getReal) {
   // object while the underlying Mineflayer client is replaced underneath.
   let pathfinderTarget = null;
   let pathfinderProxy = null;
+  const chatWarnLogger = scopedLogger();
+  const MAX_OUTGOING_CHAT_CHARS = 200;
   const hidden = new Set(['_client', 'client', 'creative', '_events', '_socket', 'physics']);
   const readonly = new Set(['physicsEnabled']);
   const snapshotProps = new Set(['entity', 'entities', 'players']);
@@ -629,6 +631,16 @@ function makeAgentFacingBot(getReal) {
       if (prop === 'lookAt') return (point, force) => {
         if (!finitePoint(point)) throw new TypeError('lookAt requires a finite point');
         return real.lookAt(point, force);
+      };
+      if (prop === 'chat' && typeof real.chat === 'function') return (message) => {
+        const text = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
+        if (!text) return;
+        if (text.length > MAX_OUTGOING_CHAT_CHARS) {
+          const clipped = text.slice(0, MAX_OUTGOING_CHAT_CHARS - 3) + '...';
+          chatWarnLogger.warn(`[chat] message clipped from ${text.length} to ${MAX_OUTGOING_CHAT_CHARS} chars; keep chat brief and store detailed state in shared memory files`);
+          return real.chat(clipped);
+        }
+        return real.chat(text);
       };
       if (prop === 'pathfinder' && real.pathfinder) {
         return getPathfinderProxy(real);
