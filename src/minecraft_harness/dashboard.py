@@ -242,7 +242,7 @@ def _patched_prismarine_index_js() -> bytes:
         ('t.parent?i[t.parent].add(i[t.name]):o.push(i[t.name])', 't.parent&&i[t.parent]?i[t.parent].add(i[t.name]):o.push(i[t.name])'),
         ('const n=r.textures[e];if(!n)continue;', 'const n=r.textures[e]||Object.values(r.textures||{})[0];if(!n)continue;'),
         ('const h=(n.uv[0]+o(a[3]?p:c,n.size))/r,f=(n.uv[1]+o(a[4]?m:d,n.size))/s', 'const h=(((n.uv&&n.uv[0])||0)+o(a[3]?p:c,n.size))/r,f=(((n.uv&&n.uv[1])||0)+o(a[4]?m:d,n.size))/s'),
-        ('const r=new n.MeshBasicMaterial({color:16711935});return new n.Mesh(i,r)', 'const r=new n.MeshLambertMaterial({color:14208960,transparent:!0,opacity:.65});const a=new n.Mesh(i,r);a.userData={mcFallbackEntity:t.name||"unknown"};return a'),
+        ('const r=new n.MeshBasicMaterial({color:16711935});return new n.Mesh(i,r)', 'const r=new n.MeshLambertMaterial({color:14208960,transparent:!0,opacity:.65});return Object.assign(new n.Mesh(i,r),{userData:{mcFallbackEntity:t.name||"unknown"}})'),
     ]
     for old, new in patches:
         if raw.count(old) != 1:

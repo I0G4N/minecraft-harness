@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -473,7 +475,47 @@ class WorldImageCacheTests(unittest.TestCase):
                 self.assertIn(b't.parent&&i[t.parent]', ibody)
                 self.assertIn(b'Object.values(r.textures||{})[0]', ibody)
                 self.assertIn(b'mcFallbackEntity', ibody)
+                self.assertNotIn(b'const a=new n.Mesh', ibody)
+                self.assertIn(b'Object.assign(new n.Mesh(i,r),{userData:{mcFallbackEntity:', ibody)
                 self.assertNotIn(b'color:16711935', ibody)
+                node_bin = shutil.which('node')
+                if node_bin:
+                    m8773 = re.search(rb'8773:\(t,e,i\)=>\{(.*?)\},823:', ibody)
+                    self.assertIsNotNone(m8773, 'module 8773 not found in patched index.js')
+                    mod_body = m8773.group(1).decode('utf-8')
+                    script = (
+                        'const mod = { exports: {} };\n'
+                        'const req = (id) => {\n'
+                        '  if (id === 8964) return {\n'
+                        '    BoxGeometry: class { translate() {} },\n'
+                        '    MeshBasicMaterial: class { constructor(o) { Object.assign(this, o); } },\n'
+                        '    MeshLambertMaterial: class { constructor(o) { Object.assign(this, o); } },\n'
+                        '    Mesh: class { constructor(g, m) { this.geometry = g; this.material = m; } },\n'
+                        '    Texture: class {}, SpriteMaterial: class {}, Sprite: class { constructor() { this.position = { y: 0 }; } },\n'
+                        '  };\n'
+                        '  if (id === 484) return { Tween: class { to() { return this; } start() {} } };\n'
+                        '  if (id === 823) return function MockEntity(ver, name) {\n'
+                        '    if (name === "item") throw new Error("Unknown entity item");\n'
+                        '    this.mesh = { kind: "real_entity", ver, name, children: [], add(c) { this.children.push(c); } };\n'
+                        '  };\n'
+                        '  if (id === 9505) return { dispose3() {} };\n'
+                        '  if (id === 7793) return { createCanvas: () => ({ getContext: () => ({ fillText() {} }) }) };\n'
+                        '  throw new Error("unexpected require " + id);\n'
+                        '};\n'
+                        f'((t,e,i)=>{{{mod_body}}})(mod, mod.exports, req);\n'
+                        'const scene = { items: [], add(x) { this.items.push(x); }, remove() {} };\n'
+                        'const ents = new mod.exports.Entities(scene);\n'
+                        'ents.update({ id: 1, name: "husk", width: 0.6, height: 1.95 });\n'
+                        'ents.update({ id: 2, name: "item", width: 0.25, height: 0.25 });\n'
+                        'console.log(JSON.stringify({ e1: ents.entities[1], e2Fallback: ents.entities[2]?.userData?.mcFallbackEntity }));\n'
+                    )
+                    res = subprocess.run([node_bin, '-e', script], capture_output=True, text=True, check=True)
+                    out = json.loads(res.stdout.strip().splitlines()[-1])
+                    self.assertEqual(out['e1']['kind'], 'real_entity')
+                    self.assertEqual(out['e1']['ver'], '1.16.4')
+                    self.assertEqual(out['e1']['name'], 'husk')
+                    self.assertNotIn('userData', out['e1'])
+                    self.assertEqual(out['e2Fallback'], 'item')
                 wc, whdrs, wbody = req('/viewer-assets/worker.js', headers={'Accept-Encoding': 'gzip'})
                 self.assertEqual(wc, 200)
                 self.assertEqual(whdrs.get('Content-Encoding'), 'gzip')
