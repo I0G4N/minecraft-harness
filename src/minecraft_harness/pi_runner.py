@@ -297,6 +297,7 @@ class PiSpec:
     shared_memory: bool = True
     web_enabled: bool = False
     memory_tools_enabled: bool = False
+    pi_compaction_trigger_tokens: int | None = None
 
 
 def pi_tools_for_spec(spec: PiSpec) -> tuple[str, ...]:
@@ -445,6 +446,12 @@ def _validate_spec(document: Any, environment: PiEnvironment) -> PiSpec:
             or not isinstance(context_window, int)
             or not MIN_PI_CONTEXT_WINDOW <= context_window <= MAX_PI_CONTEXT_WINDOW):
         raise PiRunnerError("Runner spec pi_context_window is out of range")
+    compaction_trigger = document.get("pi_compaction_trigger_tokens")
+    if compaction_trigger is not None:
+        if (isinstance(compaction_trigger, bool)
+                or not isinstance(compaction_trigger, int)
+                or not 2048 <= compaction_trigger <= int(context_window) - 1024):
+            raise PiRunnerError("Runner spec pi_compaction_trigger_tokens is out of range")
     pi_session_max_bytes = document.get("pi_session_max_bytes",
                                         DEFAULT_PI_SESSION_MAX_BYTES)
     if (type(pi_session_max_bytes) is not int
@@ -477,6 +484,7 @@ def _validate_spec(document: Any, environment: PiEnvironment) -> PiSpec:
         heartbeat_s=heartbeat_s, agent_config=agent_config, pi_model=pi_model,
         shared_memory=shared_memory, web_enabled=web_enabled,
         memory_tools_enabled=memory_tools_enabled,
+        pi_compaction_trigger_tokens=compaction_trigger,
     )
 
 
@@ -579,14 +587,19 @@ def _ensure_memory_symlink(link_path: Path, target: Path) -> None:
 def _prepare_memory_home_links(home: Path, private_dir: Path,
                                team_dir: Path | None, *,
                                team_readonly: bool = False) -> None:
-    """Expose unified filesystem memory at ``~/memory/private`` and ``~/memory/team``.
+    """Expose unified filesystem memory at ``~/memory/private``, ``~/memory/team``,
+    and ``<workspace>/memory/team``.
 
-    Paper Fig. 5 cites ``~/memory/team/world.md`` verbatim. Symlinking
-    ``$HOME/memory/private`` -> ``<workspace>/memory/private`` and
-    ``$HOME/memory/team`` -> ``<team_memory_root>`` ensures both ``~/memory/...``
-    and canonical mounted paths resolve to the exact same directory. When
-    ``team_dir`` is ``None`` (``collaboration.shared_memory=False``), any stale
-    ``~/memory/team`` symlink is removed so team memory cannot leak.
+    Paper Fig. 5 cites ``~/memory/team/world.md`` verbatim, while agents running
+    with ``cwd=/workspace`` also access relative ``memory/team/world.md``.
+    Symlinking ``$HOME/memory/private`` -> ``<workspace>/memory/private``,
+    ``$HOME/memory/team`` -> ``<team_memory_root>``, and
+    ``<workspace>/memory/team`` -> ``<team_memory_root>`` (when distinct) ensures
+    both ``~/memory/...`` and relative ``memory/...`` paths resolve to the exact
+    same shared directory without split-brain copies. When ``team_dir`` is
+    ``None`` (``collaboration.shared_memory=False``), stale ``team`` symlinks
+    under both ``$HOME/memory`` and ``<workspace>/memory`` are removed so team
+    memory cannot leak.
     """
     try:
         private_dir.mkdir(parents=True, exist_ok=True)
@@ -604,13 +617,18 @@ def _prepare_memory_home_links(home: Path, private_dir: Path,
         return
     _ensure_memory_symlink(memory_root / "private", private_dir)
     team_link = memory_root / "team"
+    workspace_team_link = private_dir.parent / "team"
     if team_dir is not None:
         _ensure_memory_symlink(team_link, team_dir)
-    elif team_link.is_symlink():
-        try:
-            team_link.unlink()
-        except OSError:
-            pass
+        if os.path.abspath(str(workspace_team_link)) != os.path.abspath(str(team_dir)):
+            _ensure_memory_symlink(workspace_team_link, team_dir)
+    else:
+        for stale_link in (team_link, workspace_team_link):
+            if stale_link.is_symlink():
+                try:
+                    stale_link.unlink()
+                except OSError:
+                    pass
 
 
 def _pi_environment_appendix(spec: PiSpec) -> str:
@@ -803,19 +821,29 @@ def _create_bootstrap_fd(payload: Mapping[str, Any]) -> int:
     return read_fd
 
 
-def _pi_compaction_settings(context_window: int, max_output_tokens: int = 4096) -> dict[str, Any]:
-    """Scale Pi compaction bounds with context_window and output limit.
+def _pi_compaction_settings(
+    context_window: int,
+    max_output_tokens: int = 4096,
+    compaction_trigger_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Scale Pi compaction bounds with context_window, output limit, and trigger.
 
     Pi clamps max_tokens down to 1 once estimated tokens reach contextWindow - 4096,
     and cumulative compaction summaries reuse max_output_tokens (failing with null
-    on length truncation). Keeping reserveTokens at min(24576, 20%) plus any
+    on length truncation). Keeping reserveTokens at least min(24576, 20%) plus any
     output headroom above 4096 (capped at window // 3) guarantees compaction runs
-    well before clamping while shrinking context cleanly.
+    well before clamping; an optional ``compaction_trigger_tokens`` lowers the
+    compaction threshold further without shrinking the model's context ceiling.
     """
     window = max(1024, int(context_window))
     extra_output = max(0, int(max_output_tokens) - 4096)
     target_reserve = min(24576, window // 5) + extra_output
-    reserve = max(1024, min(target_reserve, window // 3, window - 512))
+    base_reserve = max(1024, min(target_reserve, window // 3, window - 512))
+    if compaction_trigger_tokens is not None:
+        effective_trigger = max(2048, min(int(compaction_trigger_tokens), window - base_reserve))
+        reserve = max(base_reserve, window - effective_trigger)
+    else:
+        reserve = base_reserve
     keep_recent = min(16000, max(512, min(window // 8, max(512, (window - reserve) // 3))))
     return {
         "compaction": {
@@ -831,13 +859,18 @@ def _write_pi_settings_file(
     context_window: int,
     *,
     max_output_tokens: int = 4096,
+    compaction_trigger_tokens: int | None = None,
 ) -> Path:
     """Write secret-free compaction settings into PI_CODING_AGENT_DIR/settings.json."""
     settings_path = agent_dir / "settings.json"
     _write_private(
         settings_path,
         json.dumps(
-            _pi_compaction_settings(context_window, max_output_tokens=max_output_tokens),
+            _pi_compaction_settings(
+                context_window,
+                max_output_tokens=max_output_tokens,
+                compaction_trigger_tokens=compaction_trigger_tokens,
+            ),
             indent=2,
             sort_keys=True,
         ) + "\n",
@@ -1582,6 +1615,7 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
             paths.agent_dir,
             spec.pi_context_window,
             max_output_tokens=int(spec.pi_model.get("max_output_tokens", 4096)),
+            compaction_trigger_tokens=spec.pi_compaction_trigger_tokens,
         )
         _write_private(paths.system_prompt_path, system_prompt)
         merged_cli_secrets = dict(_cli_environment_secrets(spec.cli_environment))

@@ -1734,6 +1734,16 @@ class RunnerManager:
         if not 1024 <= self.pi_context_window <= 4_000_000:
             raise RunnerControlError(
                 "runtime.pi_context_window must be between 1024 and 4000000")
+        raw_trigger = runtime.get("pi_compaction_trigger_tokens")
+        if raw_trigger is None:
+            self.pi_compaction_trigger_tokens: int | None = None
+        else:
+            if isinstance(raw_trigger, bool) or not isinstance(raw_trigger, int):
+                raise RunnerControlError("runtime.pi_compaction_trigger_tokens must be an integer")
+            if not 2048 <= raw_trigger <= self.pi_context_window - 1024:
+                raise RunnerControlError(
+                    "runtime.pi_compaction_trigger_tokens must be between 2048 and pi_context_window - 1024")
+            self.pi_compaction_trigger_tokens = raw_trigger
         if self.runner_egress == _RUNNER_EGRESS_MODEL_ONLY:
             if self.runner_mode != "container":
                 raise RunnerControlError(
@@ -2526,6 +2536,7 @@ class RunnerManager:
             "runner_runtime": "pi",
             "pi_cli": str(self.pi_cli),
             "pi_context_window": self.pi_context_window,
+            "pi_compaction_trigger_tokens": self.pi_compaction_trigger_tokens,
             "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
             "reference_root": "/reference" if container else str(self._pi_host_reference()),
             "shared_memory": shared_memory,
@@ -2556,6 +2567,7 @@ class RunnerManager:
             "state_root": "/state" if container else str(self.run_dir / "agents" / agent),
             "pi_cli": str(self.pi_cli),
             "pi_context_window": self.pi_context_window,
+            "pi_compaction_trigger_tokens": self.pi_compaction_trigger_tokens,
             "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
             "reference_root": "/reference" if container else str(self._pi_host_reference()),
             "shared_memory": shared_memory,

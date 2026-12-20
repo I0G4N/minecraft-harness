@@ -53,6 +53,9 @@ runtime:
   runner_mode: container
   runner_runtime: pi
   pi_context_window: 256000
+  # Keep working context ~20K-112K (~55K-65K avg, aligned with paper §6 56.25K avg)
+  # while retaining 144K headroom above trigger against max_tokens clamping.
+  pi_compaction_trigger_tokens: 112000
   runner_restart_limit: 5
   runner_startup_timeout_s: 120
   runner_heartbeat_timeout_s: 180

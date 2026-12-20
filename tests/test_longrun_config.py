@@ -124,6 +124,7 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(zcfg['model']['max_request_bytes'], 8_000_000)
                 self.assertEqual(zcfg['model']['max_output_tokens'], 65536)
                 self.assertEqual(zcfg['runtime']['pi_context_window'], 256000)
+                self.assertEqual(zcfg['runtime']['pi_compaction_trigger_tokens'], 112000)
                 self.assertEqual(zcfg['observer']['interval_s'], 600 if 'paper' in name else 60)
                 self.assertTrue(zcfg['observer']['fresh_session_per_review'])
                 self.assertEqual(zcfg['observer']['max_review_tool_calls'], 20)
@@ -157,6 +158,9 @@ class LongRunConfigurationTests(unittest.TestCase):
 
     def test_pi_alignment_limits_fail_before_start(self):
         invalid = [
+            {'runtime': {'pi_context_window': 64000, 'pi_compaction_trigger_tokens': 1024}},
+            {'runtime': {'pi_context_window': 64000, 'pi_compaction_trigger_tokens': 64000}},
+            {'runtime': {'pi_context_window': 64000, 'pi_compaction_trigger_tokens': 63500}},
             {'supervision': {'agent_failure_policy': 'continue'}},
             {'supervision': {'observer_failure_policy': 'ignore'}},
             {'budgets': {'max_web_calls': -1}},

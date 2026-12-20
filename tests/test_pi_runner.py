@@ -749,6 +749,19 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertEqual(s256_64k["keepRecentTokens"], 16000)
         self.assertLess(256000 - s256_64k["reserveTokens"], 256000 - 65536 - 4096)
 
+        s256_trig = _pi_compaction_settings(
+            256000, max_output_tokens=65536, compaction_trigger_tokens=112000
+        )["compaction"]
+        self.assertTrue(s256_trig["enabled"])
+        self.assertEqual(s256_trig["reserveTokens"], 144000)
+        self.assertEqual(s256_trig["keepRecentTokens"], 16000)
+
+        s256_high_trig = _pi_compaction_settings(
+            256000, max_output_tokens=65536, compaction_trigger_tokens=200000
+        )["compaction"]
+        self.assertEqual(s256_high_trig["reserveTokens"], 85333)
+        self.assertEqual(s256_high_trig["keepRecentTokens"], 16000)
+
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_pi_settings_file(Path(tmp), 128000)
             self.assertEqual(path.name, "settings.json")
@@ -757,6 +770,48 @@ class PrctlGuardTests(unittest.TestCase):
             path2 = _write_pi_settings_file(Path(tmp), 256000, max_output_tokens=16384)
             self.assertEqual(stat.S_IMODE(path2.stat().st_mode), 0o600)
             self.assertEqual(json.loads(path2.read_text(encoding="utf-8"))["compaction"], s256_16k)
+            path3 = _write_pi_settings_file(
+                Path(tmp), 256000, max_output_tokens=65536, compaction_trigger_tokens=112000
+            )
+            self.assertEqual(stat.S_IMODE(path3.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(path3.read_text(encoding="utf-8"))["compaction"], s256_trig)
+
+    def test_prepare_memory_home_links_prevents_workspace_split_brain(self):
+        import tempfile
+        from minecraft_harness.pi_runner import _prepare_memory_home_links
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            workspace = root / "workspace"
+            private_dir = workspace / "memory" / "private"
+            team_dir = root / "shared_team"
+
+            # Distinct team_dir: both ~/memory/team and <workspace>/memory/team point to it.
+            _prepare_memory_home_links(home, private_dir, team_dir)
+            home_team = home / "memory" / "team"
+            ws_team = workspace / "memory" / "team"
+            self.assertTrue(home_team.is_symlink())
+            self.assertTrue(ws_team.is_symlink())
+            self.assertEqual(os.readlink(home_team), str(team_dir))
+            self.assertEqual(os.readlink(ws_team), str(team_dir))
+            (ws_team / "world.md").write_text("shared", encoding="utf-8")
+            self.assertEqual((home_team / "world.md").read_text(encoding="utf-8"), "shared")
+
+            # Fallback team_dir == <workspace>/memory/team: must not create a self-symlink.
+            fallback_home = root / "fallback_home"
+            fallback_ws = root / "fallback_workspace"
+            fallback_priv = fallback_ws / "memory" / "private"
+            fallback_team = fallback_ws / "memory" / "team"
+            _prepare_memory_home_links(fallback_home, fallback_priv, fallback_team)
+            self.assertTrue((fallback_home / "memory" / "team").is_symlink())
+            self.assertFalse(fallback_team.is_symlink())
+            self.assertTrue(fallback_team.is_dir())
+
+            # shared_memory=False (team_dir=None): both stale symlinks must be removed.
+            _prepare_memory_home_links(home, private_dir, None)
+            self.assertFalse(home_team.is_symlink())
+            self.assertFalse(ws_team.is_symlink())
 
     def test_pi_model_descriptor_thinking_flags(self):
         from types import SimpleNamespace

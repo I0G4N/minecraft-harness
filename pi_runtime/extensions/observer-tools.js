@@ -17,6 +17,7 @@
 
 import { Type } from "@earendil-works/pi-ai";
 
+import { registerCompactionHygiene } from "./compaction-hygiene.js";
 import { callBridge, getBootstrap, registerProxyProvider } from "./mc-ipc.js";
 
 // Read and close HARNESS_PI_BOOTSTRAP_FD eagerly on module evaluation so no
@@ -151,6 +152,7 @@ const WEB_TOOL_SPECS = [
 export default function observerToolsExtension(pi) {
 	const bootstrap = getBootstrap();
 	registerProxyProvider(pi);
+	registerCompactionHygiene(pi);
 	const webEnabled = Boolean(bootstrap && bootstrap.web_enabled === true);
 	const specs = webEnabled ? [...TOOL_SPECS, ...WEB_TOOL_SPECS] : TOOL_SPECS;
 	for (const spec of specs) {

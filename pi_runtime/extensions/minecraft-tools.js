@@ -16,6 +16,7 @@
 
 import { Type } from "@earendil-works/pi-ai";
 
+import { registerCompactionHygiene } from "./compaction-hygiene.js";
 import { callBridge, getBootstrap, registerProxyProvider } from "./mc-ipc.js";
 
 // Read and close HARNESS_PI_BOOTSTRAP_FD eagerly on module evaluation so no
@@ -117,6 +118,7 @@ const TOOL_SPECS = [
 export default function minecraftToolsExtension(pi) {
 	const bootstrap = getBootstrap();
 	registerProxyProvider(pi);
+	registerCompactionHygiene(pi);
 	const memoryEnabled = Boolean(bootstrap && bootstrap.memory_tools_enabled === true);
 	const webEnabled = Boolean(bootstrap && bootstrap.web_enabled === true);
 	for (const spec of TOOL_SPECS) {

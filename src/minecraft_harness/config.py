@@ -59,6 +59,7 @@ DEFAULTS = {
                 "runner_runtime": "python",
                 "pi_cli": "pi_runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
                 "pi_context_window": 64000,
+                "pi_compaction_trigger_tokens": None,
                 # Durable RPC calls must not wait forever when a runner process
                 # dies mid-request; the Supervisor retries/reconciles instead.
                 "runner_rpc_timeout_s": 120},
@@ -178,6 +179,9 @@ def validate_config(raw: dict) -> dict:
     rt["pi_cli"] = str(pi_cli_path.resolve())
     _integer(rt["pi_context_window"], "runtime.pi_context_window",
              minimum=1024, maximum=4_000_000)
+    if rt.get("pi_compaction_trigger_tokens") is not None:
+        _integer(rt["pi_compaction_trigger_tokens"], "runtime.pi_compaction_trigger_tokens",
+                 minimum=2048, maximum=rt["pi_context_window"] - 1024)
     _integer(rt["runner_restart_limit"], "runtime.runner_restart_limit", maximum=100)
     _number(rt["runner_startup_timeout_s"], "runtime.runner_startup_timeout_s", maximum=3600)
     _number(rt["runner_heartbeat_timeout_s"], "runtime.runner_heartbeat_timeout_s", minimum=5, maximum=86400)

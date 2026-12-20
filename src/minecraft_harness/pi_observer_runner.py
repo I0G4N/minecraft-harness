@@ -180,6 +180,7 @@ class PiObserverSpec:
     web_enabled: bool = False
     fresh_session_per_review: bool = False
     max_review_tool_calls: int = DEFAULT_MAX_REVIEW_TOOL_CALLS
+    pi_compaction_trigger_tokens: int | None = None
 
 
 def observer_tools_for_spec(spec: PiObserverSpec) -> tuple[str, ...]:
@@ -290,6 +291,12 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
             or not isinstance(context_window, int)
             or not _pi.MIN_PI_CONTEXT_WINDOW <= context_window <= _pi.MAX_PI_CONTEXT_WINDOW):
         raise PiObserverError("Runner spec pi_context_window is out of range")
+    compaction_trigger = document.get("pi_compaction_trigger_tokens")
+    if compaction_trigger is not None:
+        if (isinstance(compaction_trigger, bool)
+                or not isinstance(compaction_trigger, int)
+                or not 2048 <= compaction_trigger <= int(context_window) - 1024):
+            raise PiObserverError("Runner spec pi_compaction_trigger_tokens is out of range")
     pi_session_max_bytes = document.get("pi_session_max_bytes",
                                         _pi.DEFAULT_PI_SESSION_MAX_BYTES)
     if (type(pi_session_max_bytes) is not int
@@ -380,6 +387,7 @@ def _validate_spec(document: Any, environment: _pi.PiEnvironment) -> PiObserverS
         web_enabled=web_enabled,
         fresh_session_per_review=raw_fresh,
         max_review_tool_calls=max_review_tool_calls,
+        pi_compaction_trigger_tokens=compaction_trigger,
     )
 
 
@@ -697,6 +705,7 @@ def prepare_observer(environment: _pi.PiEnvironment,
             paths.agent_dir,
             spec.pi_context_window,
             max_output_tokens=int(spec.pi_model.get("max_output_tokens", 4096)),
+            compaction_trigger_tokens=spec.pi_compaction_trigger_tokens,
         )
         _pi._write_private(paths.system_prompt_path, system_prompt)
         prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
