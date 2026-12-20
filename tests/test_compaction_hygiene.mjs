@@ -89,7 +89,7 @@ test("strips file-tag blocks, caps 60KB summary preserving head/tail, and is ide
 
 	const prep = {
 		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-		messagesToSummarize: [],
+		messagesToSummarize: [{ role: "user", content: "next" }],
 		turnPrefixMessages: [],
 		previousSummary: raw,
 	};
@@ -145,7 +145,7 @@ test("registerCompactionHygiene hooks session_before_compact and returns undefin
 			written: new Set(),
 			edited: new Set(),
 		},
-		messagesToSummarize: [],
+		messagesToSummarize: [{ role: "user", content: "next" }],
 		previousSummary: "## Goal\nWin.\n\n<read-files>\n/workspace/old.js\n</read-files>",
 	};
 	const result = handler({ preparation: prep });
@@ -153,4 +153,87 @@ test("registerCompactionHygiene hooks session_before_compact and returns undefin
 	assert.equal(prep.fileOps.read.size, 0);
 	assert.ok(!prep.previousSummary.includes("<read-files>"));
 	assert.ok(prep.previousSummary.includes(HYGIENE_MARKER));
+});
+
+test("split-turn without messagesToSummarize omits hygiene instruction and never eats trailing Turn Context", () => {
+	const prior = [
+		"## Goal\nDefeat the Ender Dragon.",
+		"<read-files>\n/workspace/stale.js\n</read-files>",
+		"<!-- compaction-hygiene -->\nKeep the updated summary concise (under ~8,000 characters): old instruction.",
+		"---\n\n**Turn Context (split turn):**\n\nKeep exploring portal.",
+	].join("\n\n");
+	const prep = {
+		isSplitTurn: true,
+		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+		messagesToSummarize: [],
+		turnPrefixMessages: [{ role: "user", content: "long turn" }],
+		previousSummary: prior,
+	};
+	sanitizeCompactionPreparation(prep);
+	assert.ok(!prep.previousSummary.includes(HYGIENE_MARKER));
+	assert.ok(!prep.previousSummary.includes("<!-- compaction-hygiene -->"));
+	assert.ok(!prep.previousSummary.includes("<read-files>"));
+	assert.ok(prep.previousSummary.includes("**Turn Context (split turn):**"));
+	assert.ok(prep.previousSummary.includes("Keep exploring portal."));
+
+	// Also verify bounded start/end block removal preserves trailing Turn Context.
+	const priorBounded = [
+		"## Goal\nDefeat the Ender Dragon.",
+		`${HYGIENE_MARKER}\nBounded instruction line 1.\nBounded instruction line 2.\n<!-- compaction-hygiene:end -->`,
+		"---\n\n**Turn Context (split turn):**\n\nResume staircase.",
+	].join("\n\n");
+	const prep2 = {
+		isSplitTurn: true,
+		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+		messagesToSummarize: [],
+		turnPrefixMessages: [{ role: "user", content: "long turn 2" }],
+		previousSummary: priorBounded,
+	};
+	sanitizeCompactionPreparation(prep2);
+	assert.ok(!prep2.previousSummary.includes(HYGIENE_MARKER));
+	assert.ok(!prep2.previousSummary.includes("Bounded instruction line"));
+	assert.ok(prep2.previousSummary.includes("**Turn Context (split turn):**"));
+	assert.ok(prep2.previousSummary.includes("Resume staircase."));
+});
+
+test("real Pi 1.4.0 compaction module honors shouldCompact(112K) and in-place preparation mutation", async () => {
+	const { shouldCompact } = await import(
+		"../pi_runtime/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js"
+	);
+	const { computeFileLists, formatFileOperations } = await import(
+		"../pi_runtime/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/utils.js"
+	);
+
+	const settings = { enabled: true, reserveTokens: 144000, keepRecentTokens: 16000 };
+	assert.equal(shouldCompact(112000, 256000, settings), false);
+	assert.equal(shouldCompact(112001, 256000, settings), true);
+
+	const read = new Set(["/memory/team/world.md"]);
+	const written = new Set();
+	const edited = new Set();
+	for (let i = 0; i < 60; i += 1) {
+		read.add(`/workspace/old_read_${i}.js`);
+		written.add(`/workspace/old_write_${i}.js`);
+	}
+	const prep = {
+		fileOps: { read, written, edited },
+		messagesToSummarize: [
+			assistantToolCalls([
+				{ name: "read", path: "/workspace/recent_read.js" },
+				{ name: "edit", path: "/workspace/recent_edit.js" },
+			]),
+		],
+		turnPrefixMessages: [],
+		previousSummary: "## Goal\nWin.",
+	};
+	sanitizeCompactionPreparation(prep);
+	const { readFiles, modifiedFiles } = computeFileLists(prep.fileOps);
+	const formatted = formatFileOperations(readFiles, modifiedFiles);
+	assert.ok(readFiles.length <= MAX_READ_FILES);
+	assert.ok(modifiedFiles.length <= MAX_MODIFIED_FILES);
+	assert.ok(readFiles.includes("/memory/team/world.md"));
+	assert.ok(readFiles.includes("/workspace/recent_read.js"));
+	assert.ok(modifiedFiles.includes("/workspace/recent_edit.js"));
+	assert.ok(!formatted.includes("old_read_0.js"));
+	assert.ok(!formatted.includes("old_write_0.js"));
 });

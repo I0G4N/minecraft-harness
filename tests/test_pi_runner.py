@@ -870,7 +870,8 @@ class PrctlGuardTests(unittest.TestCase):
         )
         prompt = _system_prompt(spec)
         lowered = prompt.lower()
-        self.assertIn("keep shared notes concise and organized by topic", lowered)
+        self.assertIn("keep both private and shared notes compact", lowered)
+        self.assertIn("temp-file replace", lowered)
         self.assertIn("overwrite/reuse scratch script paths", lowered)
         self.assertIn("keep game chat brief and high-signal", lowered)
         for term in HARNESS_TERMS:

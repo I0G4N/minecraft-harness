@@ -643,13 +643,16 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             f"- Persistent memory: private notes live under ~/memory/private ({private_dir}) "
             f"and team-shared notes live under ~/memory/team ({spec.team_memory_root}, "
             "for example ~/memory/team/world.md). Use read, write, edit, or bash to manage "
-            "these files; keep shared notes concise and organized by topic (update current "
-            "state in place or split by topic rather than appending unbounded logs to one file)."
+            "these files; keep both private and shared notes compact (well under read "
+            "truncation limits), organize shared notes by topic or per-topic/per-player files, "
+            "and update shared files cleanly (for example via temp-file replace) rather than "
+            "appending unbounded logs or concurrently overwriting one monolithic file."
         )
     else:
         memory_line = (
             f"- Persistent memory: private notes live under ~/memory/private ({private_dir}). "
-            "Use read, write, edit, or bash to manage these files."
+            "Use read, write, edit, or bash to manage these files; keep notes compact and "
+            "update current state in place rather than appending unbounded logs."
         )
     if leftover_allowed:
         shell_line = (

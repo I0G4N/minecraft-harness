@@ -420,9 +420,11 @@ def _observer_appendix(spec: PiObserverSpec) -> str:
         "routine reviews (skips high-volume telemetry noise) and reserve view=\"all\" for "
         "targeted drill-down around a specific event_seq. Cite an event by its event_seq. "
         "evidence_read reads one referenced artifact; cite its SHA256 hash.",
-        "- Keep ~/memory/private notes concise (key facts and latest cursor only; never "
-        "transcribe raw pages). After calling observer_report once for the current review, "
-        "stop immediately so the runner can wait for the next interval.",
+        "- Keep ~/memory/private notes compact in ONE rolling file (for example "
+        "~/memory/private/notes.md, overwriting/updating key facts and the latest cursor "
+        "in place rather than appending across reviews or creating duplicate note files, "
+        "staying well under read truncation limits). After calling observer_report once "
+        "for the current review, stop immediately so the runner can wait for the next interval.",
         "- observer_report publishes your advisory report: progress_summary, "
         "verified_events (claim and evidence_refs), infrastructure_findings and findings "
         "(verified, player_claim, insufficient_evidence, contradicted). Cite records or "

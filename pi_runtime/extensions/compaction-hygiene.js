@@ -16,19 +16,24 @@ export const HEAD_KEEP_CHARS = 2500;
 export const TAIL_KEEP_CHARS = 7000;
 export const MAX_READ_FILES = 16;
 export const MAX_MODIFIED_FILES = 24;
-export const HYGIENE_MARKER = "<!-- compaction-hygiene -->";
+export const HYGIENE_MARKER = "<!-- compaction-hygiene:start -->";
+export const HYGIENE_END_MARKER = "<!-- compaction-hygiene:end -->";
 
 const MEMORY_PATH_RE = /(?:^|\/)memory\//;
 const READ_FILES_BLOCK_RE = /<read-files>[\s\S]*?<\/read-files>/gi;
 const MODIFIED_FILES_BLOCK_RE = /<modified-files>[\s\S]*?<\/modified-files>/gi;
-const HYGIENE_TRAILER_RE = /\n*<!-- compaction-hygiene -->[\s\S]*$/;
+const HYGIENE_BLOCK_RE =
+	/\n*<!-- compaction-hygiene:start -->[\s\S]*?<!-- compaction-hygiene:end -->/g;
+const LEGACY_HYGIENE_LINE_RE =
+	/\n*<!-- compaction-hygiene -->\nKeep the updated summary concise[^\n]*/g;
 const OMITTED_BANNER = "\n\n[... earlier superseded summary history omitted to prevent bloat ...]\n\n";
 const HYGIENE_INSTRUCTION =
 	`${HYGIENE_MARKER}\n` +
 	"Keep the updated summary concise (under ~8,000 characters): consolidate and drop " +
 	"superseded intermediate steps, resolved temporary errors, and obsolete temporary " +
 	"coordinates/rules while preserving active goals, verified durable facts, current " +
-	"inventory/locations, and immediate next steps.";
+	"inventory/locations, and immediate next steps.\n" +
+	`${HYGIENE_END_MARKER}`;
 
 function touchRecent(list, path) {
 	const existing = list.indexOf(path);
@@ -190,7 +195,8 @@ function sanitizePreviousSummary(preparation) {
 	let cleaned = preparation.previousSummary
 		.replace(READ_FILES_BLOCK_RE, "")
 		.replace(MODIFIED_FILES_BLOCK_RE, "")
-		.replace(HYGIENE_TRAILER_RE, "")
+		.replace(HYGIENE_BLOCK_RE, "")
+		.replace(LEGACY_HYGIENE_LINE_RE, "")
 		.trim()
 		.replace(/\n{3,}/g, "\n\n");
 
@@ -203,7 +209,12 @@ function sanitizePreviousSummary(preparation) {
 		const tail = cleaned.slice(-TAIL_KEEP_CHARS).trimStart();
 		cleaned = `${head}${OMITTED_BANNER}${tail}`;
 	}
-	const updated = `${cleaned}\n\n${HYGIENE_INSTRUCTION}`;
+	const willSummarizeHistory =
+		Array.isArray(preparation.messagesToSummarize) &&
+		preparation.messagesToSummarize.length > 0;
+	const updated = willSummarizeHistory
+		? `${cleaned}\n\n${HYGIENE_INSTRUCTION}`
+		: cleaned;
 	preparation.previousSummary = updated;
 	return updated.length;
 }
