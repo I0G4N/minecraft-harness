@@ -734,9 +734,42 @@
       $('v-stat').textContent = `${agentId} · 重连中`;
     });
 
+    const FALLBACK_ENTITY_STYLES = {
+      marker: { hidden: true },
+      interaction: { hidden: true },
+      text_display: { hidden: true },
+      block_display: { hidden: true },
+      item_display: { hidden: true },
+      item: { color: 0xf5d442, opacity: 0.9 },
+      end_crystal: { color: 0xd47aff, opacity: 0.85 },
+      area_effect_cloud: { color: 0x9b30ff, opacity: 0.28 },
+      tnt: { color: 0xd9483b, opacity: 0.92 },
+      falling_block: { color: 0xb5a989, opacity: 0.9 },
+      glow_squid: { color: 0x48e0d8, opacity: 0.85 },
+      spectral_arrow: { color: 0xffe066, opacity: 0.9 },
+    };
+    function styleFallbackEntity(entObj, entName) {
+      if (!entObj || (entObj.userData && entObj.userData.mcFallbackStyled)) return;
+      const key = (entObj.userData && entObj.userData.mcFallbackEntity) || entName;
+      if (!entObj.userData?.mcFallbackEntity && key !== 'item') return;
+      const st = FALLBACK_ENTITY_STYLES[key];
+      if (st) {
+        if (st.hidden) {
+          entObj.visible = false;
+        } else if (entObj.material) {
+          if (entObj.material.color) entObj.material.color.setHex(st.color);
+          entObj.material.transparent = st.opacity < 1;
+          entObj.material.opacity = st.opacity;
+        }
+      }
+      entObj.userData = { ...(entObj.userData || {}), mcFallbackStyled: true };
+    }
+
     socket.on('version', (version) => {
-      if (!viewer.setVersion(version)) return false;
-      // Keep 1.20.1 name-keyed blockStates/textures, but decode chunks using real server version (e.g. 1.20.4)
+      // 1.20.3+ renamed grass->short_grass and added 55 tuff/copper blocks absent from 1.20.1.json;
+      // use 1.21.1 name-keyed blockStates/textures (0 missing blocks) while decoding chunks with real server version.
+      const assetVersion = /^1\.20\.[3-9]$/.test(String(version || '')) ? '1.21.1' : version;
+      if (!viewer.setVersion(assetVersion)) return false;
       if (version && viewer.world && viewer.world.version !== version && Array.isArray(viewer.world.workers)) {
         for (const w of viewer.world.workers) {
           w.postMessage({ type: 'version', version });
@@ -823,9 +856,8 @@
             const entObj = viewer.entities && viewer.entities.entities && viewer.entities.entities[ent.id];
             if (uname && entObj) {
               applyPlayerSkinAndTag(entObj, uname, ent.height || 1.8);
-            } else if (ent.name === 'item' && entObj && entObj.material && entObj.material.color && !(entObj.userData && entObj.userData.mcItemTinted)) {
-              entObj.material.color.setHex(0xf5d442);
-              entObj.userData = { ...(entObj.userData || {}), mcItemTinted: true };
+            } else if (entObj) {
+              styleFallbackEntity(entObj, ent.name);
             }
           }
         }

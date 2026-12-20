@@ -240,6 +240,9 @@ def _patched_prismarine_index_js() -> bytes:
         ('o(`blocksStates/${this.version}.json`,t)', 'o(`/viewer-assets/blocksStates/${this.version}.json`,t)'),
         ('n.replace("textures","textures/"+t)+".png"', '"/viewer-assets/"+n.replace("textures","textures/"+t)+".png"'),
         ('t.parent?i[t.parent].add(i[t.name]):o.push(i[t.name])', 't.parent&&i[t.parent]?i[t.parent].add(i[t.name]):o.push(i[t.name])'),
+        ('const n=r.textures[e];if(!n)continue;', 'const n=r.textures[e]||Object.values(r.textures||{})[0];if(!n)continue;'),
+        ('const h=(n.uv[0]+o(a[3]?p:c,n.size))/r,f=(n.uv[1]+o(a[4]?m:d,n.size))/s', 'const h=(((n.uv&&n.uv[0])||0)+o(a[3]?p:c,n.size))/r,f=(((n.uv&&n.uv[1])||0)+o(a[4]?m:d,n.size))/s'),
+        ('const r=new n.MeshBasicMaterial({color:16711935});return new n.Mesh(i,r)', 'const r=new n.MeshLambertMaterial({color:14208960,transparent:!0,opacity:.65});const a=new n.Mesh(i,r);a.userData={mcFallbackEntity:t.name||"unknown"};return a'),
     ]
     for old, new in patches:
         if raw.count(old) != 1:
@@ -764,13 +767,14 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 viewer_frame=viewer_frame,
             )
 
-        def _send_viewer_asset(self, rel: str):
+        def _send_viewer_asset(self, rel: str, *, version: str | None = None):
             if not re.fullmatch(r'(?:index\.js|worker\.js|(?:textures|blocksStates)/[A-Za-z0-9_./-]{1,140}\.(?:png|json))', rel) or '..' in rel.split('/'):
                 self.send_json({'error': 'viewer asset not found'}, 404)
                 return
             if rel == 'index.js':
                 raw, gz, etag = load_static_entry('pv:patched_index.js', _patched_prismarine_index_js, compress=True)
-                self.send_static(raw, gz, etag, 'text/javascript; charset=utf-8', cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=True, viewer_frame=True)
+                cc = _STATIC_IMMUTABLE_CACHE if (version and version == etag.strip('"')) else _STATIC_REVALIDATE_CACHE
+                self.send_static(raw, gz, etag, 'text/javascript; charset=utf-8', cache_control=cc, allow_gzip=True, viewer_frame=True)
                 return
             pub = _prismarine_public_dir()
             if pub is None:
@@ -905,7 +909,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     return
                 if parsed.path.startswith('/viewer-assets/'):
                     rel = unquote(parsed.path.removeprefix('/viewer-assets/'))
-                    self._send_viewer_asset(rel)
+                    self._send_viewer_asset(rel, version=value('v'))
                     return
                 if parsed.path.startswith('/viewer-proxy/'):
                     rest = parsed.path.removeprefix('/viewer-proxy/')
@@ -920,8 +924,22 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                         except ValueError:
                             self.send_json({'error': 'viewer unavailable for agent'}, 404)
                             return
-                        raw, gz, etag = load_static_entry('viewer.html', lambda: _asset('viewer.html'), compress=True)
-                        self.send_static(raw, gz, etag, 'text/html; charset=utf-8', cache_control=_STATIC_REVALIDATE_CACHE, allow_gzip=True, viewer_frame=True)
+                        raw_html, _, _ = load_static_entry('viewer.html', lambda: _asset('viewer.html'), compress=False)
+                        _, _, vcss_etag = load_static_entry('viewer.css', lambda: _asset('viewer.css'), compress=True)
+                        _, _, vjs_etag = load_static_entry('viewer-client.js', lambda: _asset('viewer-client.js'), compress=True)
+                        vpage = (
+                            raw_html.decode('utf-8')
+                            .replace('href="/viewer.css"', f'href="/viewer.css?v={vcss_etag.strip(chr(34))}"')
+                            .replace('src="/viewer-client.js"', f'src="/viewer-client.js?v={vjs_etag.strip(chr(34))}"')
+                        )
+                        try:
+                            _, _, vidx_etag = load_static_entry('pv:patched_index.js', _patched_prismarine_index_js, compress=True)
+                            vpage = vpage.replace('src="/viewer-assets/index.js"', f'src="/viewer-assets/index.js?v={vidx_etag.strip(chr(34))}"')
+                        except Exception:
+                            pass
+                        vbytes = vpage.encode('utf-8')
+                        vetag = '"' + hashlib.sha256(vbytes).hexdigest()[:16] + '"'
+                        self.send_static(vbytes, None, vetag, 'text/html; charset=utf-8', cache_control=_STATIC_REVALIDATE_CACHE, allow_gzip=True, viewer_frame=True)
                         return
                     if subpath == 'socket.io' or subpath.startswith('socket.io/'):
                         target_port = self._resolve_viewer_port(agent_id, value('run'))
