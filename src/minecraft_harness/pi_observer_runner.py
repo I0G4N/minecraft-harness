@@ -103,25 +103,29 @@ INITIAL_PROMPT = (
     "Begin the review. Call records_read(after=0, limit=100, view=\"digest\") to scan "
     "high-signal experiment records (only use view=\"all\" for targeted drill-down around "
     "a specific event_seq). Keep concise notes in ~/memory/private (do not transcribe raw "
-    "pages). Publish ONE observer_report covering progress, verified events, and "
-    "infrastructure findings, then stop immediately with no further tool calls."
+    "pages). Inspect the key digest pages first and publish ONE observer_report covering "
+    "progress, verified events, and infrastructure findings before exhausting your tool "
+    "budget, then stop immediately with no further tool calls."
 )
 RESUME_PROMPT = (
     "Resume the review after a restart. Check your concise workspace notes, call "
     "records_read(after=..., limit=100, view=\"digest\") for new high-signal records, "
-    "publish ONE updated observer_report, and stop immediately."
+    "publish ONE updated observer_report before exhausting your tool budget, and stop "
+    "immediately with no further tool calls."
 )
 ROTATED_PROMPT = (
     "The previous Pi session exceeded its retention limit and was archived, so this is "
     "a fresh session. Re-read your durable workspace notes and ~/memory/private, call "
     "records_read with view=\"digest\" for new records since your last report, publish "
-    "ONE updated observer_report, and stop immediately."
+    "ONE updated observer_report before exhausting your tool budget, and stop immediately "
+    "with no further tool calls."
 )
 REVIEW_PROMPT = (
     "A new review is due. Call records_read(limit=100, view=\"digest\") for new high-signal "
     "records since your last report (use view=\"all\" only for targeted drill-down), "
     "verify claims and artifacts where needed, keep concise notes (never transcribe raw "
-    "pages), publish ONE updated observer_report, and stop immediately."
+    "pages), publish ONE updated observer_report before exhausting your tool budget, and "
+    "stop immediately with no further tool calls."
 )
 MISSING_REPORT_NUDGE_PROMPT = (
     "Review checkpoint: new experiment records are present for this review, but no "
@@ -1016,25 +1020,41 @@ def _stop_result(prepared: PreparedPiObserver, state: dict[str, Any],
             "reports": _reports(state), "reason": reason}
 
 
-def _review_prompt(read_cursor: int, *, fresh_session: bool = False) -> str:
+def _review_prompt(read_cursor: int, *, fresh_session: bool = False,
+                   max_review_tool_calls: int | None = None) -> str:
     prefix = (
         "This is a fresh review session. Check your concise notes in ~/memory/private if needed, "
         if fresh_session else
         "A new review is due. "
     )
+    budget_clause = (
+        f"Stay within your review budget of at most {int(max_review_tool_calls)} tool calls: "
+        "inspect the key digest pages first and call observer_report before exhausting the "
+        "budget, then stop immediately with no further tool calls."
+        if max_review_tool_calls is not None and int(max_review_tool_calls) > 0
+        else "Publish ONE updated observer_report, and stop immediately with no further tool calls."
+    )
     return (
         f"{prefix}Call records_read(after={int(read_cursor)}, limit=100, view=\"digest\") to scan "
         "new high-signal records since your last report (only use view=\"all\" for targeted "
         "drill-down around a specific event_seq). Verify claims and artifacts where needed, "
-        "keep ~/memory/private notes concise (never transcribe raw pages), publish ONE updated "
-        "observer_report, and stop immediately with no further tool calls."
+        f"keep ~/memory/private notes concise (never transcribe raw pages). {budget_clause}"
     )
 
 
 def _initial_prompt(prepared: PreparedPiObserver) -> str:
     if prepared.session_rotated:
-        return ROTATED_PROMPT
-    return RESUME_PROMPT if prepared.session_resume else INITIAL_PROMPT
+        base = ROTATED_PROMPT
+    else:
+        base = RESUME_PROMPT if prepared.session_resume else INITIAL_PROMPT
+    cap = getattr(prepared.spec, "max_review_tool_calls", None)
+    if cap is not None and int(cap) > 0:
+        return (
+            f"{base} Stay within your review budget of at most {int(cap)} tool calls: "
+            "inspect the key digest pages first and call observer_report before exhausting "
+            "the budget."
+        )
+    return base
 
 
 def _observer_rotation_prompt(handoff: str) -> str:
@@ -1404,7 +1424,11 @@ async def _session_loop(prepared: PreparedPiObserver,
                     "error": type(exc).__name__,
                 })
         await send_prompt(
-            _review_prompt(int(state.get("read_cursor", 0)), fresh_session=fresh_started))
+            _review_prompt(
+                int(state.get("read_cursor", 0)),
+                fresh_session=fresh_started,
+                max_review_tool_calls=prepared.spec.max_review_tool_calls,
+            ))
 
 
 # ---------------------------------------------------------------------------

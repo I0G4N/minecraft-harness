@@ -506,7 +506,14 @@ class IncrementalEvaluator:
                 self.transitions[event["world_epoch"]] = event
         windows = _lineage_windows(self.transitions.values(), self.epoch)
         continuous = all(epoch in windows and windows[epoch] == cutoff for epoch, cutoff in self.windows.items())
-        replay = windows != self.windows and not continuous
+        added_older_epoch = any(
+            epoch not in self.windows and epoch < self.epoch
+            for epoch in windows
+        )
+        missing_baseline = not any(row.get("baseline") for row in self.rows)
+        replay = (windows != self.windows) and (
+            not continuous or added_older_epoch or missing_baseline
+        )
         if windows != self.windows:
             self.windows, self.epochs = windows, set(windows)
             self.result = None

@@ -643,7 +643,8 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             f"- Persistent memory: private notes live under ~/memory/private ({private_dir}) "
             f"and team-shared notes live under ~/memory/team ({spec.team_memory_root}, "
             "for example ~/memory/team/world.md). Use read, write, edit, or bash to manage "
-            "these files."
+            "these files; keep shared notes concise and organized by topic (update current "
+            "state in place or split by topic rather than appending unbounded logs to one file)."
         )
     else:
         memory_line = (
@@ -670,6 +671,10 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
         "program to a file and run `mc exec --file <path> [--timeout-ms N] [--wait-ms N]` "
         "with the shell tool. Do not call the game any other way.",
         shell_line,
+        "- Workspace and chat hygiene: keep reusable helpers in clean workspace modules and "
+        "overwrite/reuse scratch script paths rather than accumulating thousands of one-off "
+        "files; keep game chat brief and high-signal since teammates receive it in their next "
+        "program output.",
     ]
     extra_tools = [tool for tool in pi_tools_for_spec(spec) if tool not in PI_BUILTIN_TOOLS]
     if extra_tools:

@@ -544,3 +544,67 @@ test('stability airbags are configurable, disclosed in /health and session, and 
     }
   }
 });
+
+test('program_output chat delivery suppresses self-chat echo, collapses repeats, and bounds backlog to latest 20', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    chatDelivery: 'program_output',
+  });
+  const { base: aliceBase } = await f.createSession('alice');
+  const { base: bobBase } = await f.createSession('bob');
+
+  // 1. Alice sends a chat message: ledger retains it, Alice does NOT get self-echo, Bob DOES receive it.
+  const aliceSend = await f.wait(aliceBase, (await f.submit(aliceBase, `
+    bot.chat('self-note');
+    return 'sent';
+  `)).execution_id);
+  assert.equal(aliceSend.status, 'succeeded', JSON.stringify(aliceSend.error));
+  await delay(50);
+
+  const aliceEvents = (await f.req('GET', `${aliceBase}/events?limit=1000`)).body.events;
+  assert.ok(
+    aliceEvents.some(e => e.kind === 'bot_chat' && Array.isArray(e.payload) && e.payload[0] === 'alice' && e.payload[1] === 'self-note'),
+    'ledger must still record self-sent bot_chat event',
+  );
+
+  const aliceAfterSelf = await f.wait(aliceBase, (await f.submit(aliceBase, `return 'ok';`)).execution_id);
+  const aliceLogsAfterSelf = (aliceAfterSelf.logs || []).map(l => l.message);
+  assert.equal(aliceLogsAfterSelf.some(m => m.includes('self-note')), false, `unexpected self-chat echo: ${JSON.stringify(aliceLogsAfterSelf)}`);
+
+  const bobAfterAlice = await f.wait(bobBase, (await f.submit(bobBase, `return 'ok';`)).execution_id);
+  const bobLogsAfterAlice = (bobAfterAlice.logs || []).map(l => l.message);
+  assert.deepEqual(bobLogsAfterAlice, ['[chat] alice: self-note']);
+
+  // 2. Bob sends 3 identical messages -> Alice sees a single collapsed "(x3)" line.
+  const bobRepeat = await f.wait(bobBase, (await f.submit(bobBase, `
+    bot.chat('repeated');
+    bot.chat('repeated');
+    bot.chat('repeated');
+    return 'done';
+  `)).execution_id);
+  assert.equal(bobRepeat.status, 'succeeded', JSON.stringify(bobRepeat.error));
+  await delay(50);
+
+  const aliceAfterRepeat = await f.wait(aliceBase, (await f.submit(aliceBase, `return 'ok';`)).execution_id);
+  assert.deepEqual((aliceAfterRepeat.logs || []).map(l => l.message), ['[chat] bob: repeated (x3)']);
+
+  // 3. Bob sends 25 distinct messages -> Alice sees omitted banner + latest 20 (msg-6..msg-25), zero spillover next run.
+  const bobBurst = await f.wait(bobBase, (await f.submit(bobBase, `
+    for (let i = 1; i <= 25; i++) bot.chat('msg-' + i);
+    return 'burst';
+  `)).execution_id);
+  assert.equal(bobBurst.status, 'succeeded', JSON.stringify(bobBurst.error));
+  await delay(50);
+
+  const aliceAfterBurst = await f.wait(aliceBase, (await f.submit(aliceBase, `return 'ok';`)).execution_id);
+  const burstLogs = (aliceAfterBurst.logs || []).map(l => l.message);
+  assert.equal(burstLogs[0], '[chat] (... 5 earlier teammate message(s) omitted)');
+  assert.equal(burstLogs.length, 21);
+  assert.equal(burstLogs[1], '[chat] bob: msg-6');
+  assert.equal(burstLogs[20], '[chat] bob: msg-25');
+
+  const aliceNext = await f.wait(aliceBase, (await f.submit(aliceBase, `return 'ok';`)).execution_id);
+  assert.equal((aliceNext.logs || []).filter(l => l.message.startsWith('[chat]')).length, 0);
+});

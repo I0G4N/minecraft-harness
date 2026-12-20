@@ -105,6 +105,36 @@ class EvaluationTests(unittest.TestCase):
         scorer.evaluate()
         self.assertEqual(scorer.epoch, 1)
 
+    def test_incremental_evaluator_replays_baseline_when_epoch_advances_before_world_restored(self):
+        import hashlib
+        import uuid
+        from minecraft_harness.evaluation import IncrementalEvaluator
+
+        p1_uuid = str(uuid.UUID(bytes=hashlib.md5(b"OfflinePlayer:player1").digest(), version=3))
+        self.collector.collect_world(self.world, world_epoch=0, baseline=True, player_ids=[p1_uuid])
+        self.collector.collect_world(self.world, world_epoch=0, player_ids=[p1_uuid])
+        scorer = IncrementalEvaluator(self.run, "kill_dragon")
+        self.assertEqual(scorer.evaluate()["status"], "not_succeeded")
+
+        # Reproduce the s6 race: a non-world_restored event arrives at world_epoch=1
+        # before the harness appends world_restored(source_world_epoch=0, rollback=False).
+        self.recorder.append("session_created", {"agent_id": "player1"}, actor_id="player1", source="runtime", world_epoch=1)
+        mid = scorer.evaluate()
+        self.assertEqual(mid["status"], "insufficient_evidence")
+
+        self.recorder.append(
+            "world_restored",
+            {"rollback": False, "source_world_epoch": 0, "runtime_reset": True, "globals_lost": True},
+            actor_id="supervisor",
+            source="harness",
+            world_epoch=1,
+        )
+        self.collector.collect_world(self.world, world_epoch=1, player_ids=[p1_uuid])
+        recovered = scorer.evaluate()
+        self.assertEqual(recovered["status"], "not_succeeded")
+        self.assertEqual(recovered["world_epoch"], 1)
+        self.assertEqual(recovered["criteria"][0]["name"], "kill_dragon")
+
     def test_log_pickup_delta_is_success_and_reproducible(self):
         self.save("stats", {"stats": {"minecraft:picked_up": {"minecraft:oak_log": 3}}})
         self.collector.collect_world(self.world, baseline=True)

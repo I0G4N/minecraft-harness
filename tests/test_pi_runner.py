@@ -849,6 +849,37 @@ class PrctlGuardTests(unittest.TestCase):
             {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
         )
 
+    def test_system_prompt_includes_domain_neutral_hygiene_without_harness_terms(self):
+        from types import SimpleNamespace
+        from minecraft_harness.pi_runner import _system_prompt
+        from tests.test_paper_interface import HARNESS_TERMS
+
+        spec = SimpleNamespace(
+            workspace_root=Path("/workspace"),
+            reference_root=Path("/reference"),
+            team_memory_root=Path("/memory/team"),
+            shared_memory=True,
+            memory_tools_enabled=False,
+            web_enabled=True,
+            agent_config={
+                "profile": "paper_aligned",
+                "leftover_policy": "allow",
+                "goal": "Defeat the Ender Dragon.",
+                "peers": ["player2", "player3", "player4"],
+            },
+        )
+        prompt = _system_prompt(spec)
+        lowered = prompt.lower()
+        self.assertIn("keep shared notes concise and organized by topic", lowered)
+        self.assertIn("overwrite/reuse scratch script paths", lowered)
+        self.assertIn("keep game chat brief and high-signal", lowered)
+        for term in HARNESS_TERMS:
+            with self.subTest(term=term):
+                self.assertNotIn(term, lowered)
+        for strategy_word in ("blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple"):
+            with self.subTest(strategy_word=strategy_word):
+                self.assertNotIn(strategy_word, lowered)
+
 
 if __name__ == "__main__":
     unittest.main()

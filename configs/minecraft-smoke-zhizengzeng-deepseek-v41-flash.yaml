@@ -31,14 +31,17 @@ model:
   model: deepseek-v4.1-flash-1214
   api_key_env: ZHIZENGZENG_API_KEY
   # Pi cumulative compaction summaries reuse max_output_tokens and fail with null
-  # on length truncation; 65536 gives ample headroom for max thinking tokens.
+  # on length truncation; 65536 gives ample headroom for thinking tokens.
   max_output_tokens: 65536
   max_request_bytes: 8000000
   max_retries: 0
   extra_body:
     thinking:
       type: enabled
-    reasoning_effort: max
+    # Calibrated from s6 (max caused ~1,827 reasoning tokens/call, 11x paper §6's
+    # ~167/call, and P90 latency 28-38s) and live probe (medium: 1.95s, 62 tokens,
+    # valid tool call; high: 3.48s, 299 tokens).
+    reasoning_effort: medium
   timeout_s: 300
 collaboration:
   game_chat: true

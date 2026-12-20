@@ -90,7 +90,7 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(zcfg['model']['model'], 'deepseek-v4.1-flash-1214')
                 self.assertEqual(
                     zcfg['model']['extra_body'],
-                    {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'max'},
+                    {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'medium'},
                 )
                 self.assertEqual(zcfg['model']['timeout_s'], 300)
                 self.assertEqual(zcfg['runtime']['container_runtime'], 'podman')

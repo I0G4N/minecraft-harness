@@ -57,6 +57,25 @@ function readOnlyFs(fs) {
 }
 const leftoverScopes = new Set();
 const pendingChat = [];
+const DEFAULT_MAX_CHAT_DELIVERY_MESSAGES = 20;
+const DEFAULT_MAX_CHAT_DELIVERY_BYTES = 8192;
+const MAX_CHAT_DELIVERY_MESSAGES = Math.max(
+  1,
+  Math.min(
+    100,
+    Number(config.maxChatDeliveryMessages ?? process.env.MAX_CHAT_DELIVERY_MESSAGES ?? DEFAULT_MAX_CHAT_DELIVERY_MESSAGES)
+      || DEFAULT_MAX_CHAT_DELIVERY_MESSAGES,
+  ),
+);
+const MAX_CHAT_DELIVERY_BYTES = Math.max(
+  512,
+  Math.min(
+    65536,
+    Number(config.maxChatDeliveryBytes ?? process.env.MAX_CHAT_DELIVERY_BYTES ?? DEFAULT_MAX_CHAT_DELIVERY_BYTES)
+      || DEFAULT_MAX_CHAT_DELIVERY_BYTES,
+  ),
+);
+let pendingChatDropped = 0;
 const scopes = new AsyncLocalStorage();
 let pendingSends = 0;
 const send = (message) => {
@@ -928,9 +947,23 @@ function installBot(client) {
     softReset('bot_disconnected', { reason: 'kicked', detail: String(reason ?? '').slice(0, 500) });
   });
   if (config.chatDelivery === 'program_output') {
+    const selfName = String(client.username || config.username || '');
     addBotListener(client, 'chat', (username, message) => {
-      pendingChat.push({ username: String(username ?? '').slice(0, 64), message: String(message ?? '').slice(0, 4096), received_at: new Date().toISOString() });
-      while (pendingChat.length > 100) pendingChat.shift();
+      const sender = String(username ?? '').slice(0, 64);
+      const text = String(message ?? '').slice(0, 4096);
+      if (selfName && sender === selfName) return;
+      const receivedAt = new Date().toISOString();
+      const last = pendingChat.length > 0 ? pendingChat[pendingChat.length - 1] : null;
+      if (last && last.username === sender && last.message === text) {
+        last.count = (last.count || 1) + 1;
+        last.received_at = receivedAt;
+        return;
+      }
+      pendingChat.push({ username: sender, message: text, count: 1, received_at: receivedAt });
+      while (pendingChat.length > 100) {
+        const removed = pendingChat.shift();
+        pendingChatDropped += removed?.count || 1;
+      }
     });
   }
   try { instrumentEmitter(client); } catch {}
@@ -1756,8 +1789,32 @@ async function execute(message) {
     pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context);
     try {
       result = await scopes.run(scope, () => {
-        if (config.chatDelivery === 'program_output' && pendingChat.length) {
-          for (const item of pendingChat.splice(0, 50)) logger.log('[chat] ' + item.username + ': ' + item.message);
+        if (config.chatDelivery === 'program_output' && (pendingChat.length || pendingChatDropped)) {
+          const drained = pendingChat.splice(0);
+          let omitted = pendingChatDropped;
+          pendingChatDropped = 0;
+          const kept = [];
+          let usedBytes = 0;
+          for (let i = drained.length - 1; i >= 0; i -= 1) {
+            const item = drained[i];
+            const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
+            const line = '[chat] ' + item.username + ': ' + item.message + suffix;
+            const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+            const fitsCount = kept.length < MAX_CHAT_DELIVERY_MESSAGES;
+            const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_CHAT_DELIVERY_BYTES);
+            if (fitsCount && fitsBytes) {
+              kept.push(line);
+              usedBytes += lineBytes;
+            } else {
+              omitted += item.count || 1;
+            }
+          }
+          if (omitted > 0) {
+            logger.log('[chat] (... ' + omitted + ' earlier teammate message(s) omitted)');
+          }
+          for (let i = kept.length - 1; i >= 0; i -= 1) {
+            logger.log(kept[i]);
+          }
         }
         return vm.runInContext(`${INVOKE_KEY}()`, context, { timeout: syncBudget });
       });

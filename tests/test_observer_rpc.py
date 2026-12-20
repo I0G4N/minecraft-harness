@@ -214,6 +214,43 @@ class ObserverRpcTestCase(unittest.IsolatedAsyncioTestCase):
             await self.hub.handle("observer", "observer", "observer.records_read",
                                   {"after": 0, "limit": 10, "view": "bogus"})
 
+    async def test_records_read_digest_deduplicates_player_bot_chat_broadcasts(self):
+        hub4 = ServiceHub(
+            recorder=self.recorder,
+            budget=FakeBudget(),
+            memory=None,
+            gateway=self.gateway,
+            workspaces={},
+            artifacts=self.artifacts,
+            config={"storage": {}, "agents": {"count": 4}},
+        )
+        # player1 broadcasts -> 4 receiver copies (player1..player4).
+        for idx, actor in enumerate(("player1", "player2", "player3", "player4"), start=1):
+            self.recorder.add(idx, "bot_chat", {"payload": ["player1", "heading to fortress"]}, actor_id=actor)
+        # Non-player sender (e.g. server) and dict-only fixture payloads stay intact.
+        self.recorder.add(5, "bot_chat", {"payload": ["Server", "save complete"]}, actor_id="player2")
+        self.recorder.add(6, "bot_chat", {"text": "legacy fixture"}, actor_id="player3")
+        # Another broadcast with sender first appearing on player2's row (only player2 should remain).
+        self.recorder.add(7, "bot_chat", {"payload": ["player2", "found spawner"]}, actor_id="player1")
+        self.recorder.add(8, "bot_chat", {"payload": ["player2", "found spawner"]}, actor_id="player2")
+        self.recorder.add(9, "bot_chat", {"payload": ["player2", "found spawner"]}, actor_id="player3")
+        self.recorder.add(10, "bot_chat", {"payload": ["player2", "found spawner"]}, actor_id="player4")
+
+        digest = await hub4.handle(
+            "observer", "observer", "observer.records_read",
+            {"after": 0, "limit": 10, "view": "digest"},
+        )
+        self.assertEqual([ev["event_seq"] for ev in digest["events"]], [1, 5, 6, 8])
+        self.assertEqual(digest["next_cursor"], 10)
+        self.assertFalse(digest["truncated"])
+
+        # Raw view="all" keeps every receiver row unmodified.
+        raw = await hub4.handle(
+            "observer", "observer", "observer.records_read",
+            {"after": 0, "limit": 10, "view": "all"},
+        )
+        self.assertEqual([ev["event_seq"] for ev in raw["events"]], list(range(1, 11)))
+
     async def test_records_read_redacts_operator_only_records(self):
         digest = self.artifact("operator secret reference")
         self.artifacts.grant("supervisor", digest)

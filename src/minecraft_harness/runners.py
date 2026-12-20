@@ -909,29 +909,43 @@ class ServiceHub:
             raise ValueError("Records view must be 'all' or 'digest'")
         return await asyncio.to_thread(self._observer_records_page, after, limit, view=view)
 
+    def _configured_player_ids(self) -> set[str]:
+        agents_cfg = self.config.get("agents") or {}
+        raw_ids = agents_cfg.get("ids")
+        if isinstance(raw_ids, (list, tuple)) and raw_ids:
+            return {str(agent_id) for agent_id in raw_ids if agent_id}
+        try:
+            count = int(agents_cfg.get("count", 0) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return {f"player{i}" for i in range(1, max(0, count) + 1)}
+
     def _observer_records_page(self, after, limit, *, view="all"):
         artifacts = self._observer_artifacts()
         latest = int(self.recorder.latest_event_seq())
+        player_ids = self._configured_player_ids() if view == "digest" else set()
         if view == "digest":
+            fetch_limit = min(max(limit * 4, limit + 1), 500)
             try:
                 events = self.recorder.read_events(
                     after=after,
-                    limit=limit,
+                    limit=fetch_limit,
                     exclude_kinds=_OBSERVER_DIGEST_EXCLUDED_KINDS,
                     exclude_actor=_OBSERVER_AGENT_ID,
                 )
             except TypeError:
-                raw_events = self.recorder.read_events(after=after, limit=min(limit * 20, 1000))
+                raw_events = self.recorder.read_events(after=after, limit=min(fetch_limit * 20, 1000))
                 events = [
                     ev for ev in raw_events
                     if isinstance(ev, dict)
                     and ev.get("actor_id") != _OBSERVER_AGENT_ID
                     and ev.get("kind") not in _OBSERVER_DIGEST_EXCLUDED_KINDS
-                ][:limit]
+                ][:fetch_limit]
         else:
+            fetch_limit = limit
             events = self.recorder.read_events(after=after, limit=limit)
         selected, size, cursor = [], 0, int(after)
-        truncated = len(events) >= limit
+        consumed_all = True
         for event in events:
             if not isinstance(event, dict):
                 continue
@@ -944,6 +958,14 @@ class ServiceHub:
                 cursor = sequence
                 continue
             payload = event.get("payload", {})
+            if view == "digest" and event.get("kind") == "bot_chat" and isinstance(payload, dict):
+                inner = payload.get("payload")
+                if (isinstance(inner, list) and len(inner) >= 1
+                        and isinstance(inner[0], str)
+                        and inner[0] in player_ids
+                        and inner[0] != event.get("actor_id")):
+                    cursor = sequence
+                    continue
             original = event
             if (event.get("kind") == "effective_environment_verified"
                     or (isinstance(payload, dict) and payload.get("operator_only") is True)):
@@ -962,8 +984,8 @@ class ServiceHub:
                 event = {key: value for key, value in event.items() if key != "payload"}
                 event["payload"] = {"bounded": True, "original_ref": reference}
                 encoded = json.dumps(event, ensure_ascii=False, default=str)
-            if selected and size + len(encoded) > _OBSERVER_PAGE_BYTES:
-                truncated = True
+            if len(selected) >= limit or (selected and size + len(encoded) > _OBSERVER_PAGE_BYTES):
+                consumed_all = False
                 break
             selected.append(event)
             if original is not None:
@@ -971,6 +993,7 @@ class ServiceHub:
                                                original.get("payload"), artifacts)
             cursor = sequence
             size += len(encoded)
+        truncated = (not consumed_all) or (len(events) >= fetch_limit)
         if view == "digest" and not truncated:
             cursor = max(cursor, latest)
         # Persist exactly what the model was shown so reports can prove "viewed".

@@ -1257,6 +1257,14 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         bounded = self.hub.events_of("observer_review_bounded")
         self.assertTrue(any(ev["payload"].get("reason") == "max_review_tool_calls" for ev in bounded), bounded)
 
+    def test_review_prompt_includes_tool_call_budget_guidance(self):
+        from minecraft_harness.pi_observer_runner import _review_prompt
+
+        prompt = _review_prompt(42, fresh_session=True, max_review_tool_calls=20)
+        self.assertIn("after=42", prompt)
+        self.assertIn("20 tool calls", prompt)
+        self.assertIn("observer_report", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
