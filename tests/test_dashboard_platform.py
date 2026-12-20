@@ -463,6 +463,7 @@ class WorldImageCacheTests(unittest.TestCase):
                 self.assertIn(b'Vec3:', ibody)
                 self.assertIn(b'/viewer-assets/worker.js', ibody)
                 self.assertIn(b'constructor(t,e=1)', ibody)
+                self.assertIn(b't.parent&&i[t.parent]', ibody)
                 wc, whdrs, wbody = req('/viewer-assets/worker.js', headers={'Accept-Encoding': 'gzip'})
                 self.assertEqual(wc, 200)
                 self.assertEqual(whdrs.get('Content-Encoding'), 'gzip')
@@ -484,6 +485,7 @@ class WorldImageCacheTests(unittest.TestCase):
             self.assertEqual(vc_js, 200)
             self.assertIn(b'applyPlayerSkinAndTag', vc_js_body)
             self.assertIn(b'entity/player/wide/kai.png', vc_js_body)
+            self.assertIn(b"type: 'version', version", vc_js_body)
             self.assertIn(req('/viewer-assets/../dashboard.py')[0], (400, 404))
 
             # Mojang 1.20.1 texture route & traversal guard

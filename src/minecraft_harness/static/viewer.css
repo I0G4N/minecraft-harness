@@ -71,9 +71,8 @@ html, body {
 }
 .v-orbit-hint {
   position: fixed;
-  bottom: 92px;
-  left: 50%;
-  transform: translateX(-50%);
+  top: 34px;
+  left: 6px;
   z-index: 19;
   background: rgba(16, 0, 16, .84);
   border: 1.5px solid #7b2fbe;

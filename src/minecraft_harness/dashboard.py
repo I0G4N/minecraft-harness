@@ -239,6 +239,7 @@ def _patched_prismarine_index_js() -> bytes:
         ('this.texturesDataUrl||`textures/${this.version}.png`', 'this.texturesDataUrl||`/viewer-assets/textures/${this.version}.png`'),
         ('o(`blocksStates/${this.version}.json`,t)', 'o(`/viewer-assets/blocksStates/${this.version}.json`,t)'),
         ('n.replace("textures","textures/"+t)+".png"', '"/viewer-assets/"+n.replace("textures","textures/"+t)+".png"'),
+        ('t.parent?i[t.parent].add(i[t.name]):o.push(i[t.name])', 't.parent&&i[t.parent]?i[t.parent].add(i[t.name]):o.push(i[t.name])'),
     ]
     for old, new in patches:
         if raw.count(old) != 1:

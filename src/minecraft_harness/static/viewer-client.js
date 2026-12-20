@@ -215,11 +215,13 @@
   }
 
   let heldItemUpdater = null;
+  let skyUpdater = null;
   let lastHudSig = '';
 
   function renderHud() {
     const hud = state.hud;
     if (!hud) return;
+    if (skyUpdater && hud.dimension) skyUpdater(hud.dimension);
     const inv = Array.isArray(hud.inventory) ? hud.inventory : [];
     const bySlot = Object.create(null);
     for (const it of inv) {
@@ -521,6 +523,14 @@
     $('viewer-root').appendChild(renderer.domElement);
 
     const viewer = new Viewer(renderer);
+    let lastSkyDim = '';
+    skyUpdater = (dimRaw) => {
+      const dim = String(dimRaw || '').toLowerCase();
+      if (!dim || dim === lastSkyDim) return;
+      lastSkyDim = dim;
+      viewer.scene.background = new THREE.Color(dim.includes('nether') ? 0x330808 : dim.includes('end') ? 0x0c0916 : 0x9ec9f5);
+    };
+    if (state.hud && state.hud.dimension) skyUpdater(state.hud.dimension);
     let controls = null;
     let botMesh = null;
     let latestPos = null;
@@ -547,22 +557,22 @@
     function buildNameTagSprite(username, accentColor, height) {
       const canvas = document.createElement('canvas');
       canvas.width = 256;
-      canvas.height = 60;
+      canvas.height = 64;
       const ctx = canvas.getContext('2d');
-      ctx.fillStyle = 'rgba(14, 16, 22, 0.80)';
-      ctx.fillRect(0, 0, 256, 60);
+      ctx.fillStyle = 'rgba(14, 16, 22, 0.82)';
+      ctx.fillRect(0, 0, 256, 64);
       ctx.strokeStyle = '#000000';
       ctx.lineWidth = 4;
-      ctx.strokeRect(2, 2, 252, 56);
+      ctx.strokeRect(2, 2, 252, 60);
       ctx.fillStyle = accentColor || '#4d8ce8';
-      ctx.fillRect(4, 4, 10, 52);
-      ctx.font = 'bold 26px "Minecraft Pixel", ui-monospace, monospace';
+      ctx.fillRect(4, 4, 10, 56);
+      ctx.font = 'bold 36px ui-monospace, "Cascadia Mono", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#000000';
-      ctx.fillText(String(username), 135, 32);
+      ctx.fillText(String(username), 136, 34);
       ctx.fillStyle = '#ffffff';
-      ctx.fillText(String(username), 133, 30);
+      ctx.fillText(String(username), 134, 32);
       const tex = new THREE.CanvasTexture(canvas);
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.LinearFilter;
@@ -570,7 +580,7 @@
       const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
       const sprite = new THREE.Sprite(mat);
       sprite.position.y = (height || 1.8) + 0.48;
-      sprite.scale.set(1.35, 0.32, 1);
+      sprite.scale.set(1.5, 0.38, 1);
       sprite.renderOrder = 950;
       return sprite;
     }
@@ -726,6 +736,12 @@
 
     socket.on('version', (version) => {
       if (!viewer.setVersion(version)) return false;
+      // Keep 1.20.1 name-keyed blockStates/textures, but decode chunks using real server version (e.g. 1.20.4)
+      if (version && viewer.world && viewer.world.version !== version && Array.isArray(viewer.world.workers)) {
+        for (const w of viewer.world.workers) {
+          w.postMessage({ type: 'version', version });
+        }
+      }
       knownEntityUsernames.clear();
       // Listen to chunks & blockUpdates directly; coalesce noisy entity updates per rendered frame!
       socket.off('loadChunk');
@@ -804,8 +820,12 @@
           viewer.updateEntity(ent);
           if (!ent.delete) {
             const uname = ent.username || knownEntityUsernames.get(ent.id);
-            if (uname && viewer.entities && viewer.entities.entities && viewer.entities.entities[ent.id]) {
-              applyPlayerSkinAndTag(viewer.entities.entities[ent.id], uname, ent.height || 1.8);
+            const entObj = viewer.entities && viewer.entities.entities && viewer.entities.entities[ent.id];
+            if (uname && entObj) {
+              applyPlayerSkinAndTag(entObj, uname, ent.height || 1.8);
+            } else if (ent.name === 'item' && entObj && entObj.material && entObj.material.color && !(entObj.userData && entObj.userData.mcItemTinted)) {
+              entObj.material.color.setHex(0xf5d442);
+              entObj.userData = { ...(entObj.userData || {}), mcItemTinted: true };
             }
           }
         }
