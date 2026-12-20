@@ -870,16 +870,45 @@ class PrctlGuardTests(unittest.TestCase):
         )
         prompt = _system_prompt(spec)
         lowered = prompt.lower()
+        self.assertNotIn("your player identity is", lowered)
         self.assertIn("keep both private and shared notes compact", lowered)
         self.assertIn("temp-file replace", lowered)
         self.assertIn("overwrite/reuse scratch script paths", lowered)
         self.assertIn("keep game chat brief and high-signal", lowered)
+        self.assertIn("(async function(bot, require, console, globalThis)", prompt)
+        self.assertIn("do not redeclare", lowered)
+        self.assertIn("not workspace files", lowered)
+        self.assertIn("`process` is unavailable", lowered)
+        self.assertIn("`globalThis`/`global`", prompt)
+        self.assertIn("web search tools (web_search, web_fetch):", lowered)
+        self.assertNotIn("additional tools:", lowered)
         for term in HARNESS_TERMS:
             with self.subTest(term=term):
                 self.assertNotIn(term, lowered)
         for strategy_word in ("blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple"):
             with self.subTest(strategy_word=strategy_word):
                 self.assertNotIn(strategy_word, lowered)
+
+        spec_with_id = SimpleNamespace(
+            agent_id="player1",
+            workspace_root=Path("/workspace"),
+            reference_root=Path("/reference"),
+            team_memory_root=Path("/memory/team"),
+            shared_memory=True,
+            memory_tools_enabled=False,
+            web_enabled=False,
+            agent_config={
+                "agent_id": "player1",
+                "profile": "paper_aligned",
+                "leftover_policy": "allow",
+                "goal": "Defeat the Ender Dragon.",
+                "peers": ["player2", "player3", "player4"],
+            },
+        )
+        prompt_with_id = _system_prompt(spec_with_id)
+        self.assertIn("- Your player identity is player1.", prompt_with_id)
+        self.assertNotIn("web_search", prompt_with_id)
+        self.assertNotIn("web_fetch", prompt_with_id)
 
 
 if __name__ == "__main__":
