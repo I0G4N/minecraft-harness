@@ -319,11 +319,121 @@ class DashboardDataTests(unittest.TestCase):
         self.recorder.close()
         database = self.path / 'events.sqlite3'
         before = hashlib.sha256(database.read_bytes()).hexdigest()
-        for function in [data.events_page, data.overview, data.programs_page, data.jobs_page, data.chat_page, data.observer_page, data.resources_page, data.report_page]:
+        for function in [data.events_page, data.overview, data.programs_page, data.jobs_page, data.chat_page, data.observer_page, data.resources_page, data.report_page, data.memory_index, data.llm_health, data.live_hud, data.observer_notes]:
             function(self.path)
         data.event_detail(self.path, 1)
         data.program_detail(self.path, 'e')
         self.assertEqual(hashlib.sha256(database.read_bytes()).hexdigest(), before)
+
+    def test_memory_index_and_file_audit_symlinks_and_reject_traversal(self):
+        team_dir = self.path / 'memory' / 'team'
+        team_dir.mkdir(parents=True)
+        (team_dir / 'intel.md').write_text('# Team Intel\nLava pool at (55, 63, 61)\n', encoding='utf-8')
+        p1_priv = self.path / 'workspaces' / 'player1' / 'memory' / 'private'
+        p1_priv.mkdir(parents=True)
+        (p1_priv / 'notes.md').write_text('My diamond spot (12, -54, 88)\n', encoding='utf-8')
+        obs_priv = self.path / 'workspaces' / 'observer' / 'memory' / 'private'
+        obs_priv.mkdir(parents=True)
+        (obs_priv / 'notes.md').write_text('Latest cursor seen: 63823\n', encoding='utf-8')
+        # Set up valid symlinks for player1 & observer
+        (self.path / 'workspaces' / 'player1' / 'memory' / 'team').symlink_to('/memory/team')
+        (self.path / 'workspaces' / 'observer' / 'memory' / 'team').symlink_to('/memory/team')
+        for a in ['player1', 'observer']:
+            hmem = self.path / 'agents' / a / 'home' / 'memory'
+            hmem.mkdir(parents=True)
+            (hmem / 'team').symlink_to('/memory/team')
+            (hmem / 'private').symlink_to('/workspace/memory/private')
+        full_idx = data.memory_index(self.path)
+        self.assertEqual(full_idx['sentinels']['total_files'], 3)
+        self.assertEqual(full_idx['sentinels']['observer_cursor_seq'], 63823)
+        self.assertTrue(full_idx['sentinels']['observer_single_file_ok'])
+        idx = data.memory_index(self.path, q='lava')
+        self.assertEqual(idx['sentinels']['total_files'], 1)
+        self.assertEqual(idx['sentinels']['observer_cursor_seq'], 63823)
+        self.assertEqual(idx['groups']['team'][0]['match_count'], 1)
+        self.assertEqual(idx['groups']['team'][0]['coord_count'], 1)
+        f = data.memory_file(self.path, 'team', '', 'intel.md')
+        self.assertIn('Lava pool', f['content'])
+        self.assertEqual(len(f['coords']), 1)
+        self.assertEqual(f['coords'][0]['x'], 55.0)
+        obs = data.observer_notes(self.path)
+        self.assertTrue(obs['available'])
+        self.assertIn('63823', obs['content'])
+        # Traversal & symlink rejection
+        for bad in ['../manifest.json', '/etc/passwd', 'sub/../../x', 'bad\x00name']:
+            with self.assertRaises(ValueError):
+                data.memory_file(self.path, 'team', '', bad)
+        (team_dir / 'evil_link.md').symlink_to(self.path / 'manifest.json')
+        with self.assertRaises(ValueError):
+            data.memory_file(self.path, 'team', '', 'evil_link.md')
+
+    def test_llm_health_sawtooth_compactions_reasoning_and_sentinels(self):
+        self.append('model_usage', {
+            'role': 'player', 'purpose': 'agent_decision', 'latency_ms': 2500,
+            'normalized_usage': {'input_tokens': 105000, 'cached_input_tokens': 95000, 'output_tokens': 400, 'reasoning_tokens': 250},
+            'cost': {'cost_usd': 0.02},
+        }, 'player1')
+        self.append('context_compacted', {'reason': 'threshold', 'tokens_before': 105000}, 'player1')
+        self.append('model_usage', {
+            'role': 'player', 'purpose': 'agent_decision', 'latency_ms': 1200,
+            'normalized_usage': {'input_tokens': 28000, 'cached_input_tokens': 20000, 'output_tokens': 1, 'reasoning_tokens': 0},
+            'cost': {'cost_usd': 0.01},
+        }, 'player1')
+        self.append('model_usage', {
+            'role': 'player', 'purpose': 'agent_decision',
+            'normalized_usage': {'input_tokens': None, 'output_tokens': None},
+        }, 'player2')
+        lh = data.llm_health(self.path)
+        self.assertEqual(len(lh['sawtooth']), 2)
+        self.assertEqual(len(lh['compactions']), 1)
+        self.assertEqual(lh['compactions'][0]['before_prompt_tokens'], 105000)
+        self.assertEqual(lh['compactions'][0]['after_prompt_tokens'], 28000)
+        self.assertEqual(lh['sentinels']['loop_1tok_calls'], 1)
+        self.assertEqual(lh['sentinels']['unknown_usage_calls'], 1)
+        self.assertGreater(lh['cache_stats']['hit_rate'], 0.8)
+        self.assertEqual(len(lh['reasoning_stats']['histogram']), 5)
+
+    def test_live_hud_presets_program_issues_and_chat_labels(self):
+        self.append('resource_sample', {'python_rss_bytes': 123456}, 'supervisor')
+        ef = self.append('execution_finished', {
+            'status': 'succeeded',
+            'before': {'health': 18, 'food': 16, 'dimension': 'overworld', 'position': {'x': 1, 'y': 64, 'z': 2},
+                       'inventory': [{'slot': 36, 'name': 'stone_pickaxe', 'count': 1}]},
+            'after': {'health': 20, 'food': 20, 'dimension': 'overworld', 'position': {'x': 10, 'y': 64, 'z': 20},
+                      'inventory': [{'slot': 36, 'name': 'diamond_pickaxe', 'count': 1}, {'slot': 45, 'name': 'shield', 'count': 1}]},
+        }, 'player1', execution_id='e-hud')
+        self.submission('r-fail', 'e-fail', 'failed', actor='player1',
+                        error={'message': "SyntaxError: Identifier 'bot' has already been declared"})
+        self.append('bot_chat', {'payload': ['player1', 'watch out zombie at (12, 64, 22)']}, 'player1')
+        sig = data.events_page(self.path, preset='signal')
+        self.assertTrue(all(ev['kind'] != 'resource_sample' for ev in sig['items']))
+        jump = data.events_page(self.path, q=f"#{ef['event_seq']}")
+        self.assertEqual([ev['event_seq'] for ev in jump['items']], [ef['event_seq']])
+        # #seq exact jump must bypass preset filter (e.g. signal)
+        rs_ev = self.append('resource_sample', {'python_rss_bytes': 999}, 'supervisor')
+        jump_bypass = data.events_page(self.path, preset='signal', q=f"#{rs_ev['event_seq']}")
+        self.assertEqual([ev['event_seq'] for ev in jump_bypass['items']], [rs_ev['event_seq']])
+        # jobs_page supports status='issues'
+        self.append('job_started', {'payload': {'job': {'job_id': 'j-ok', 'status': 'running'}}}, 'player1')
+        self.append('job_started', {'payload': {'job': {'job_id': 'j-bad', 'status': 'running'}}}, 'player1')
+        self.append('job_finished', {'payload': {'job': {'job_id': 'j-bad', 'status': 'cancelled'}}}, 'player1')
+        self.assertEqual([j['job_id'] for j in data.jobs_page(self.path, status='issues')['items']], ['j-bad'])
+        issues = data.programs_page(self.path, status='issues')
+        self.assertEqual(len(issues['items']), 1)
+        self.assertIn('变量重声明', issues['items'][0]['fault_tags'])
+        hud = data.live_hud(self.path)
+        p1 = hud['players']['player1']
+        self.assertTrue(p1['available'])
+        self.assertEqual(p1['health'], 20)
+        self.assertIn(45, p1['changed_slots'])
+        chat = data.chat_page(self.path, label='coordinates')
+        self.assertEqual(chat['summary']['unique_count'], 1)
+        self.assertEqual(len(chat['items']), 1)
+        # lesson / lessons normalization
+        self.append('bot_chat', {'payload': ['player2', 'remember never dig straight down']}, 'player2')
+        with data._LOCK: data._CACHE.clear()
+        self.assertEqual(len(data.chat_page(self.path, label='lesson')['items']), 1)
+        self.assertEqual(len(data.chat_page(self.path, label='lessons')['items']), 1)
 
 
 if __name__ == '__main__':

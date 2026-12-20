@@ -1,0 +1,399 @@
+@font-face {
+  font-family: 'Minecraft Pixel';
+  src: url('/ui-assets/fonts/Cubic_11.woff2') format('woff2');
+  font-display: swap;
+}
+:root {
+  --mc-font: 'Minecraft Pixel', ui-monospace, 'Cascadia Mono', monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #101614;
+  font-family: var(--mc-font);
+  user-select: none;
+}
+#viewer-root {
+  position: fixed;
+  inset: 0;
+}
+#viewer-root canvas {
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Compact top-left pixel control bar */
+.v-bar {
+  position: fixed;
+  top: 6px;
+  left: 6px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.v-btn {
+  background: rgba(34, 34, 34, .82);
+  border: 2px solid #000;
+  box-shadow: inset 1px 1px 0 rgba(255,255,255,.28), inset -1px -1px 0 rgba(0,0,0,.5);
+  color: #f4efe4;
+  font-family: var(--mc-font);
+  font-size: 11px;
+  padding: 3px 7px;
+  cursor: pointer;
+  text-shadow: 1px 1px 0 #000;
+}
+.v-btn:hover { background: rgba(68, 68, 68, .92); border-color: #f5d442; }
+.v-btn.active { background: rgba(56, 98, 40, .9); border-color: #b9ff88; color: #eaffd8; }
+.v-stat {
+  background: rgba(12, 12, 14, .74);
+  border: 1px solid rgba(255,255,255,.16);
+  color: #cbd5c8;
+  font-size: 10px;
+  padding: 3px 6px;
+  text-shadow: 1px 1px 0 #000;
+}
+.v-orbit-hint {
+  position: fixed;
+  bottom: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 19;
+  background: rgba(16, 0, 16, .84);
+  border: 1.5px solid #7b2fbe;
+  color: #ebd8ff;
+  font-size: 10px;
+  padding: 3px 8px;
+  text-shadow: 1px 1px 0 #000;
+  pointer-events: none;
+  white-space: nowrap;
+}
+@media (max-height: 480px) {
+  .mc-inv-panel { transform: scale(0.82); transform-origin: center; }
+}
+
+/* Thumbnail compact mode (controlled via postMessage or small width) */
+body.is-thumb .v-bar,
+body.is-thumb .v-orbit-hint,
+body.is-thumb .mc-hud {
+  display: none !important;
+}
+body.hide-hud .mc-hud {
+  display: none !important;
+}
+
+/* 1:1 Mojang 1.20.1 Official HUD */
+.mc-hud {
+  position: fixed;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+}
+@media (max-width: 520px) {
+  .mc-hud { transform: translateX(-50%) scale(0.76); transform-origin: bottom center; }
+}
+.mc-hud-delta {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: center;
+  min-height: 16px;
+}
+.mc-delta-chip {
+  background: rgba(16, 0, 16, .86);
+  border: 1.5px solid #55ff55;
+  color: #b9ff88;
+  font-size: 10px;
+  padding: 1px 6px;
+  text-shadow: 1px 1px 0 #000;
+}
+.mc-delta-chip.neg { border-color: #ff6b5b; color: #ffb3aa; }
+.mc-hud-bars {
+  width: 364px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+}
+.mc-hud-left-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mc-stat-row {
+  display: flex;
+  gap: 1px;
+  height: 16px;
+  align-items: center;
+}
+.mc-stat-cell {
+  position: relative;
+  width: 16px;
+  height: 16px;
+}
+.mc-stat-cell img {
+  position: absolute;
+  inset: 0;
+  width: 16px;
+  height: 16px;
+  image-rendering: pixelated;
+}
+.mc-xp-wrap {
+  width: 364px;
+  height: 8px;
+  background: #141a10;
+  border: 1.5px solid #000;
+  position: relative;
+}
+.mc-xp-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(180deg, #98ff5e, #48a624);
+}
+.mc-xp-lvl {
+  position: absolute;
+  left: 50%;
+  top: -12px;
+  transform: translateX(-50%);
+  color: #80ff20;
+  font-size: 11px;
+  text-shadow: 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000;
+}
+.mc-hotbar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: auto;
+}
+.mc-offhand-box {
+  width: 44px;
+  height: 44px;
+  background: url('/mc-textures/gui/sprites/hud/hotbar_offhand_left.png') center/100% 100% no-repeat;
+  image-rendering: pixelated;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-right: 4px;
+  cursor: pointer;
+}
+.mc-hotbar-box {
+  width: 364px;
+  height: 44px;
+  background: url('/mc-textures/gui/sprites/hud/hotbar.png') center/100% 100% no-repeat;
+  image-rendering: pixelated;
+  display: grid;
+  grid-template-columns: repeat(9, 40px);
+  padding: 2px;
+  align-items: center;
+  justify-items: center;
+}
+.mc-slot {
+  width: 36px;
+  height: 36px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.mc-slot.selected::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  background: url('/mc-textures/gui/sprites/hud/hotbar_selection.png') center/100% 100% no-repeat;
+  image-rendering: pixelated;
+  pointer-events: none;
+  z-index: 3;
+}
+.mc-slot.changed {
+  box-shadow: inset 0 0 0 2px #55ff55;
+}
+.mc-slot img.item-img {
+  width: 28px;
+  height: 28px;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+.mc-slot img.hint-img {
+  width: 26px;
+  height: 26px;
+  image-rendering: pixelated;
+  opacity: .55;
+  pointer-events: none;
+}
+.mc-slot .cnt {
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  font-size: 11px;
+  color: #fff;
+  text-shadow: 1.5px 1.5px 0 #000;
+  line-height: 1;
+  pointer-events: none;
+}
+.mc-slot .abbr {
+  font-size: 9px;
+  color: #fff;
+  text-shadow: 1px 1px 0 #000;
+  text-align: center;
+  line-height: 1.05;
+}
+.mc-held-name {
+  font-size: 11px;
+  color: #f4efe4;
+  text-shadow: 1.5px 1.5px 0 #000;
+  min-height: 14px;
+}
+
+/* 1:1 Mojang Official Container / Inventory Overlay */
+.mc-inv-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(0, 0, 0, .58);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.mc-inv-backdrop[hidden] { display: none !important; }
+.mc-inv-panel {
+  position: relative;
+  image-rendering: pixelated;
+}
+/* Authentic 2x-scaled Mojang 176x166 inventory.png canvas (352x332px) */
+.mc-mojang-inv {
+  position: relative;
+  width: 352px;
+  height: 332px;
+  background-image: url('/mc-textures/gui/container/inventory.png');
+  background-size: 512px 512px;
+  background-position: 0 0;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  box-shadow: 0 8px 28px rgba(0,0,0,.72);
+}
+.mc-mojang-slot {
+  position: absolute;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.mc-mojang-slot:hover { background: rgba(255, 255, 255, .32); }
+.mc-mojang-slot.changed { box-shadow: inset 0 0 0 2px #55ff55; }
+.mc-mojang-slot img.item-img { width: 28px; height: 28px; image-rendering: pixelated; }
+.mc-mojang-slot .cnt {
+  position: absolute; right: 1px; bottom: 0;
+  font-size: 11px; color: #fff; text-shadow: 1.5px 1.5px 0 #000; line-height: 1;
+}
+.mc-mojang-doll {
+  position: absolute;
+  left: 52px;
+  top: 16px;
+  width: 98px;
+  height: 140px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.mc-mojang-doll img { width: 54px; height: 54px; image-rendering: pixelated; border: 2px solid #000; }
+.mc-mojang-doll span { color: #b9ff88; font-size: 10px; text-shadow: 1px 1px 0 #000; }
+.mc-inv-header-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+  color: #f4efe4;
+  font-size: 11px;
+  text-shadow: 1px 1px 0 #000;
+}
+/* Generic stone container fallback for live openWindow (chest / furnace / crafting_table) */
+.mc-open-win {
+  background: #c6c6c6;
+  border: 3px solid #000;
+  box-shadow: inset 3px 3px 0 #fff, inset -3px -3px 0 #555, 6px 6px 0 rgba(0,0,0,.6);
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  color: #2b2b2b;
+}
+.mc-open-win-grid {
+  display: grid;
+  grid-template-columns: repeat(9, 36px);
+  gap: 2px;
+  margin-top: 6px;
+}
+.mc-open-win-slot {
+  width: 36px;
+  height: 36px;
+  background: #8b8b8b;
+  border: 2px solid #373737;
+  box-shadow: inset 2px 2px 0 #373737, inset -2px -2px 0 #fff;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mc-open-win-slot img.item-img { width: 28px; height: 28px; image-rendering: pixelated; }
+.mc-open-win-slot .cnt {
+  position: absolute; right: 1px; bottom: 0; font-size: 11px; color: #fff; text-shadow: 1.5px 1.5px 0 #000;
+}
+
+/* Official Minecraft Enchantment Tooltip */
+.mc-tooltip {
+  position: fixed;
+  z-index: 60;
+  background: rgba(16, 0, 16, .94);
+  border: 2px solid #5000ff;
+  box-shadow: 0 0 0 2px #100010, 3px 3px 0 rgba(0,0,0,.55);
+  color: #fff;
+  font-size: 11px;
+  padding: 4px 8px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.mc-tooltip small { display: block; color: #a8a8a8; font-size: 10px; }
+
+.v-reconnect {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(12, 14, 18, .86);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #e6e6e6;
+}
+.v-reconnect[hidden] { display: none !important; }
+.v-reconnect-box {
+  background: #1b1b1b;
+  border: 2px solid #555;
+  padding: 16px 22px;
+  text-align: center;
+  font-size: 12px;
+}
+.v-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: #d94a38;
+  margin-right: 6px;
+}

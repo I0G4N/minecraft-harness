@@ -7,10 +7,13 @@ import hashlib
 import html
 import codecs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
 from importlib.resources import files
 import json
 import math
 import os
+import select
+import socket
 import stat
 import tempfile
 import threading
@@ -213,9 +216,50 @@ def artifact_page(run_dir, digest, offset=0, limit=32000):
             'size_bytes': size, 'offset_unit': 'utf8_bytes'}
 
 
+def _prismarine_public_dir() -> Path | None:
+    candidates = [
+        Path(__file__).resolve().parents[2] / 'bot_runtime' / 'node_modules' / 'prismarine-viewer' / 'public',
+        Path.cwd() / 'bot_runtime' / 'node_modules' / 'prismarine-viewer' / 'public',
+    ]
+    for candidate in candidates:
+        if candidate.is_dir() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _patched_prismarine_index_js() -> bytes:
+    """Expose prismarine-viewer's bundled THREE/Viewer/Entity/TWEEN/io/Vec3 to viewer-client.js."""
+    pub = _prismarine_public_dir()
+    if pub is None:
+        raise ValueError('prismarine-viewer public bundle unavailable')
+    raw = _read_regular_nofollow(pub / 'index.js', max_bytes=8 * 1024 ** 2).decode('utf-8')
+    patches = [
+        ('constructor(t,e=4)', 'constructor(t,e=1)'),
+        ('"undefined"!=typeof window?t="worker.js":t+="/worker.js"', '"undefined"!=typeof window?t="/viewer-assets/worker.js":t+="/worker.js"'),
+        ('this.texturesDataUrl||`textures/${this.version}.png`', 'this.texturesDataUrl||`/viewer-assets/textures/${this.version}.png`'),
+        ('o(`blocksStates/${this.version}.json`,t)', 'o(`/viewer-assets/blocksStates/${this.version}.json`,t)'),
+        ('n.replace("textures","textures/"+t)+".png"', '"/viewer-assets/"+n.replace("textures","textures/"+t)+".png"'),
+    ]
+    for old, new in patches:
+        if raw.count(old) != 1:
+            raise ValueError(f'Unsupported prismarine-viewer index.js layout (expected 1 match for {old!r})')
+        raw = raw.replace(old, new, 1)
+    marker = 'i.g.THREE=i(8964);'
+    if raw.count(marker) != 1:
+        raise ValueError('Unsupported prismarine-viewer index.js bundle layout')
+    idx = raw.rfind(marker)
+    tail = (
+        'i.g.THREE=i(8964);const n=i(484);i(1324);'
+        'const{Viewer:r,Entity:a}=i(5988),o=i(8007),{Vec3:v}=i(742);'
+        'if(typeof window.__MC_VIEWER_BOOT__==="function")'
+        'window.__MC_VIEWER_BOOT__({THREE:i.g.THREE,TWEEN:n,Viewer:r,Entity:a,io:o,Vec3:v});})();'
+    )
+    return (raw[:idx] + tail).encode('utf-8')
+
+
 def world_image(run_dir: Path, style: str = "mesh", *, dimension: str = "overworld",
                 center=None, width=None, depth=None,
-                focus: str | None = None) -> tuple[bytes, dict]:
+                focus: str | None = None, full_world: bool = False) -> tuple[bytes, dict]:
     """Render/cache a read-only block map from the run's configured server save.
 
     Caches rendered PNG/metadata pairs in a bounded LRU directory strictly
@@ -263,7 +307,9 @@ def world_image(run_dir: Path, style: str = "mesh", *, dimension: str = "overwor
     cache_root = _world_render_cache_root()
     run_key = hashlib.sha256(str(resolved_run).encode("utf-8")).hexdigest()[:16]
     dim_tag = "" if dimension == "overworld" else f"_{dimension}"
-    if center is None and view_w == base and view_d == base:
+    if full_world:
+        suffix = f"{dim_tag}_full"
+    elif center is None and view_w == base and view_d == base:
         suffix = f"{dim_tag}_160" if style == "mesh" else dim_tag
     else:
         digest = hashlib.sha256(json.dumps([style, dimension, center, view_w, view_d], sort_keys=True).encode()).hexdigest()[:12]
@@ -302,10 +348,10 @@ def world_image(run_dir: Path, style: str = "mesh", *, dimension: str = "overwor
                 tmp_meta_path: Path | None = None
                 try:
                     metadata = render_world(path, tmp_png, style=style, dimension=dimension,
-                                            center=center, width=view_w, depth=view_d, full_world=False)
+                                            center=center, width=view_w, depth=view_d, full_world=bool(full_world))
                     metadata.setdefault("dimension", dimension)
                     metadata["view"] = {"dimension": dimension, "center": center,
-                                        "width": view_w, "depth": view_d, "focus": focus}
+                                        "width": view_w, "depth": view_d, "focus": focus, "full_world": bool(full_world)}
                     metadata["available_dimensions"] = available_dimensions(path) or [dimension]
                     os.chmod(tmp_png, 0o600)
                     os.replace(tmp_png, png)
@@ -460,7 +506,7 @@ class _DashboardServer(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, *args, **kwargs):
-        self._connections = threading.BoundedSemaphore(64)
+        self._connections = threading.BoundedSemaphore(128)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, address):
@@ -487,11 +533,13 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
     token = secrets.token_urlsafe(32)
     static_cache_lock = threading.Lock()
     static_cache: dict[str, tuple[float, int, bytes, bytes | None, str]] = {}
+    viewer_large_cache_lock = threading.Lock()
+    viewer_large_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
     live_report_lock = threading.Lock()
     live_report_cache: dict[str, tuple[float, dict]] = {}
 
     def load_static_entry(cache_key: str, raw_loader, *, compress: bool) -> tuple[bytes, bytes | None, str]:
-        if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg'}:
+        if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg', 'viewer.html', 'viewer.css', 'viewer-client.js', 'pv:patched_index.js'}:
             with static_cache_lock:
                 entry = static_cache.get(cache_key)
                 if entry is not None:
@@ -561,19 +609,101 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
         def _local_request(self):
             return self._validated_local_host() is not None
 
-        def _send_security_headers(self, *, cache_control: str = 'no-store'):
+        def _send_security_headers(self, *, cache_control: str = 'no-store', viewer_frame: bool = False):
             self.send_header('Cache-Control', cache_control)
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-Frame-Options', 'DENY')
-            # Isolate top-level dashboard and restrict frame-src strictly to loopback;
-            # omit COEP so older viewer images without COEP/CORP on '/' remain embeddable.
-            self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
-            self.send_header(
-                'Content-Security-Policy',
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "frame-src 'self' http://127.0.0.1:* http://localhost:*; "
-                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-            )
+            if viewer_frame:
+                self.send_header('X-Frame-Options', 'SAMEORIGIN')
+                self.send_header(
+                    'Content-Security-Policy',
+                    "default-src 'self'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; "
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+                    "frame-ancestors 'self'; base-uri 'self'; form-action 'none'",
+                )
+            else:
+                self.send_header('X-Frame-Options', 'DENY')
+                # Isolate top-level dashboard and restrict frame-src strictly to loopback;
+                # omit COEP so older viewer images without COEP/CORP on '/' remain embeddable.
+                self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+                self.send_header(
+                    'Content-Security-Policy',
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    "frame-src 'self' http://127.0.0.1:* http://localhost:*; "
+                    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                )
+
+        def _resolve_viewer_port(self, agent_id: str, run_id: str | None) -> int:
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', agent_id):
+                raise ValueError('Invalid viewer agent')
+            run_path = catalog.resolve(run_id)
+            st = status_reader(run_path) or {}
+            viewers = st.get('viewers') if isinstance(st, dict) else None
+            if not isinstance(viewers, dict) or agent_id not in viewers:
+                raise ValueError('Viewer unavailable for agent')
+            port = int(viewers[agent_id])
+            if not 1024 <= port <= 65535:
+                raise ValueError('Invalid viewer port')
+            return port
+
+        def _proxy_viewer_websocket(self, target_port: int, upstream_path: str):
+            upstream = socket.create_connection(('127.0.0.1', target_port), timeout=10)
+            try:
+                upstream.settimeout(None)
+                self.connection.settimeout(None)
+                self.close_connection = True
+                req_lines = [f'{self.command} {upstream_path} HTTP/1.1', f'Host: 127.0.0.1:{target_port}']
+                for header, val in self.headers.items():
+                    low = header.lower()
+                    if low in {'host', 'origin', 'referer'}:
+                        continue
+                    req_lines.append(f'{header}: {val}')
+                req_lines.extend(['', ''])
+                upstream.sendall('\r\n'.join(req_lines).encode('latin-1'))
+                sockets = [self.connection, upstream]
+                while True:
+                    readable, _, errored = select.select(sockets, [], sockets, 60.0)
+                    if errored:
+                        break
+                    if not readable:
+                        continue
+                    for src in readable:
+                        dst = upstream if src is self.connection else self.connection
+                        chunk = src.recv(32768)
+                        if not chunk:
+                            return
+                        dst.sendall(chunk)
+            except (OSError, BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+
+        def _proxy_viewer_http(self, target_port: int, upstream_path: str, method: str = 'GET', body: bytes | None = None):
+            conn = http.client.HTTPConnection('127.0.0.1', target_port, timeout=25)
+            try:
+                fwd_headers = {}
+                for header in ('Content-Type', 'Accept', 'Accept-Encoding'):
+                    if header in self.headers:
+                        fwd_headers[header] = self.headers[header]
+                conn.request(method, upstream_path, body=body, headers=fwd_headers)
+                resp = conn.getresponse()
+                data = resp.read(4 * 1024 * 1024)
+                self.send_response(resp.status)
+                for h, v in resp.getheaders():
+                    if h.lower() in {'transfer-encoding', 'connection', 'keep-alive', 'content-length'}:
+                        continue
+                    self.send_header(h, v)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            finally:
+                conn.close()
 
         def send_json(self, value, code=200, compress=False):
             encoded = json.dumps(value, ensure_ascii=False).encode()
@@ -591,7 +721,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
             self.send_bytes(encoded, 'application/json', code, extra_headers=headers)
 
         def send_bytes(self, raw, content_type, code=200, *, download=None, extra_headers=None,
-                       cache_control='no-store', allow_gzip=False, precompressed=None):
+                       cache_control='no-store', allow_gzip=False, precompressed=None, viewer_frame=False):
             headers = dict(extra_headers or {})
             payload = raw
             if allow_gzip and 'Content-Encoding' not in headers and len(raw) >= _GZIP_MIN_BYTES and self._client_accepts_gzip():
@@ -603,7 +733,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(payload)))
-            self._send_security_headers(cache_control=cache_control)
+            self._send_security_headers(cache_control=cache_control, viewer_frame=viewer_frame)
             for header, value in headers.items():
                 self.send_header(header, value)
             if download:
@@ -614,10 +744,10 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
             except (BrokenPipeError, ConnectionResetError):
                 pass  # Closing a tab or changing a filter cancels in-flight reads.
 
-        def send_static(self, raw, gz, etag, content_type, *, cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=False):
+        def send_static(self, raw, gz, etag, content_type, *, cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=False, viewer_frame=False):
             if _etag_matches(self.headers.get('If-None-Match'), etag):
                 self.send_response(304)
-                self._send_security_headers(cache_control=cache_control)
+                self._send_security_headers(cache_control=cache_control, viewer_frame=viewer_frame)
                 self.send_header('ETag', etag)
                 if allow_gzip:
                     self.send_header('Vary', 'Accept-Encoding')
@@ -630,7 +760,90 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 extra_headers={'ETag': etag},
                 allow_gzip=allow_gzip,
                 precompressed=gz,
+                viewer_frame=viewer_frame,
             )
+
+        def _send_viewer_asset(self, rel: str):
+            if not re.fullmatch(r'(?:index\.js|worker\.js|(?:textures|blocksStates)/[A-Za-z0-9_./-]{1,140}\.(?:png|json))', rel) or '..' in rel.split('/'):
+                self.send_json({'error': 'viewer asset not found'}, 404)
+                return
+            if rel == 'index.js':
+                raw, gz, etag = load_static_entry('pv:patched_index.js', _patched_prismarine_index_js, compress=True)
+                self.send_static(raw, gz, etag, 'text/javascript; charset=utf-8', cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=True, viewer_frame=True)
+                return
+            pub = _prismarine_public_dir()
+            if pub is None:
+                raise ValueError('prismarine-viewer assets unavailable')
+            pub_resolved = pub.resolve()
+            candidate = pub / rel
+            if candidate.is_symlink() or any(parent.is_symlink() for parent in candidate.parents if parent != pub and parent.is_relative_to(pub)):
+                self.send_json({'error': 'viewer asset not found'}, 404)
+                return
+            target = candidate.resolve()
+            if not target.is_relative_to(pub_resolved) or target.is_symlink() or not target.is_file():
+                self.send_json({'error': 'viewer asset not found'}, 404)
+                return
+            ctype = 'text/javascript; charset=utf-8' if rel.endswith('.js') else ('application/json' if rel.endswith('.json') else 'image/png')
+            allow_gz = not rel.endswith('.png')
+            st = target.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 96 * 1024 ** 2:
+                self.send_json({'error': 'viewer asset unavailable'}, 404)
+                return
+            if st.st_size <= 4 * 1024 ** 2:
+                raw, gz, etag = load_static_entry(f'pv:{rel}', lambda: target, compress=allow_gz)
+                self.send_static(raw, gz, etag, ctype, cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=allow_gz, viewer_frame=True)
+                return
+            etag = f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+            if _etag_matches(self.headers.get('If-None-Match'), etag):
+                self.send_response(304)
+                self._send_security_headers(cache_control=_STATIC_IMMUTABLE_CACHE, viewer_frame=True)
+                self.send_header('ETag', etag)
+                if allow_gz:
+                    self.send_header('Vary', 'Accept-Encoding')
+                self.end_headers()
+                return
+            if allow_gz and self._client_accepts_gzip():
+                cache_key = (rel, st.st_mtime_ns, st.st_size)
+                with viewer_large_cache_lock:
+                    gz_bytes = viewer_large_cache.get(cache_key)
+                    if gz_bytes is not None:
+                        viewer_large_cache.move_to_end(cache_key)
+                if gz_bytes is None:
+                    raw = _read_regular_nofollow(target, max_bytes=96 * 1024 ** 2)
+                    gz_bytes = gzip.compress(raw, compresslevel=1)
+                    with viewer_large_cache_lock:
+                        viewer_large_cache[cache_key] = gz_bytes
+                        viewer_large_cache.move_to_end(cache_key)
+                        while len(viewer_large_cache) > 16:
+                            viewer_large_cache.popitem(last=False)
+                self.send_bytes(
+                    gz_bytes,
+                    ctype,
+                    cache_control=_STATIC_IMMUTABLE_CACHE,
+                    extra_headers={'ETag': etag, 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding'},
+                    allow_gzip=False,
+                    viewer_frame=True,
+                )
+                return
+            descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, 'rb') as stream:
+                meta = os.fstat(stream.fileno())
+                if not stat.S_ISREG(meta.st_mode) or meta.st_size > 96 * 1024 ** 2:
+                    self.send_json({'error': 'viewer asset unavailable'}, 404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(meta.st_size))
+                self._send_security_headers(cache_control=_STATIC_IMMUTABLE_CACHE, viewer_frame=True)
+                self.send_header('ETag', etag)
+                if allow_gz:
+                    self.send_header('Vary', 'Accept-Encoding')
+                self.end_headers()
+                try:
+                    while chunk := stream.read(65536):
+                        self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def do_GET(self):
             if not self._local_request():
@@ -665,13 +878,64 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     )
                     self.send_bytes(page.encode(), 'text/html; charset=utf-8', allow_gzip=True)
                     return
-                if parsed.path in {'/dashboard.css', '/dashboard.js'}:
+                if parsed.path in {'/dashboard.css', '/dashboard.js', '/viewer.css', '/viewer-client.js'}:
                     asset_name = parsed.path[1:]
                     raw, gz, etag = load_static_entry(asset_name, lambda: _asset(asset_name), compress=True)
                     version = value('v')
                     cc = _STATIC_IMMUTABLE_CACHE if (version and version == etag.strip('"')) else _STATIC_REVALIDATE_CACHE
                     ctype = 'text/css; charset=utf-8' if asset_name.endswith('.css') else 'text/javascript; charset=utf-8'
-                    self.send_static(raw, gz, etag, ctype, cache_control=cc, allow_gzip=True)
+                    self.send_static(raw, gz, etag, ctype, cache_control=cc, allow_gzip=True, viewer_frame=asset_name.startswith('viewer'))
+                    return
+                if parsed.path.startswith('/mc-textures/'):
+                    # Read-only Mojang 1.20.1 item/block/GUI sprites from prismarine-viewer public assets
+                    rel = unquote(parsed.path.removeprefix('/mc-textures/'))
+                    if not re.fullmatch(r'(?:items|blocks|gui)/[A-Za-z0-9_./-]{1,120}\.png', rel) or '..' in rel.split('/'):
+                        raise ValueError('Invalid texture path')
+                    pub = _prismarine_public_dir()
+                    if pub is None:
+                        raise ValueError('Minecraft textures unavailable')
+                    base = (pub / 'textures' / '1.20.1').resolve()
+                    target = (base / rel).resolve()
+                    if not target.is_relative_to(base) or target.is_symlink() or not target.is_file():
+                        self.send_json({'error': 'texture not found'}, 404)
+                        return
+                    raw, gz, etag = load_static_entry(f'mctex:{rel}', lambda: target, compress=False)
+                    self.send_static(raw, gz, etag, 'image/png', cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=False, viewer_frame=True)
+                    return
+                if parsed.path.startswith('/viewer-assets/'):
+                    rel = unquote(parsed.path.removeprefix('/viewer-assets/'))
+                    self._send_viewer_asset(rel)
+                    return
+                if parsed.path.startswith('/viewer-proxy/'):
+                    rest = parsed.path.removeprefix('/viewer-proxy/')
+                    parts = rest.split('/', 1)
+                    agent_id = unquote(parts[0])
+                    subpath = parts[1] if len(parts) > 1 else ''
+                    if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', agent_id):
+                        raise ValueError('Invalid viewer agent')
+                    if subpath == '' or subpath == 'index.html':
+                        try:
+                            self._resolve_viewer_port(agent_id, value('run'))
+                        except ValueError:
+                            self.send_json({'error': 'viewer unavailable for agent'}, 404)
+                            return
+                        raw, gz, etag = load_static_entry('viewer.html', lambda: _asset('viewer.html'), compress=True)
+                        self.send_static(raw, gz, etag, 'text/html; charset=utf-8', cache_control=_STATIC_REVALIDATE_CACHE, allow_gzip=True, viewer_frame=True)
+                        return
+                    if subpath == 'socket.io' or subpath.startswith('socket.io/'):
+                        target_port = self._resolve_viewer_port(agent_id, value('run'))
+                        up_path = '/' + subpath + (('?' + parsed.query) if parsed.query else '')
+                        if (self.headers.get('Upgrade') or '').lower() == 'websocket':
+                            self._proxy_viewer_websocket(target_port, up_path)
+                        else:
+                            self._proxy_viewer_http(target_port, up_path, 'GET')
+                        return
+                    if subpath == 'health':
+                        target_port = self._resolve_viewer_port(agent_id, value('run'))
+                        self._proxy_viewer_http(target_port, '/health', 'GET')
+                        return
+                    rel = unquote(subpath)
+                    self._send_viewer_asset(rel)
                     return
                 if parsed.path.startswith('/ui-assets/'):
                     # Minecraft-styled dashboard chrome: Pixel Perfection textures and
@@ -731,8 +995,10 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     view_w = integer('w') if value('w') is not None else None
                     view_d = integer('d') if value('d') is not None else None
                     focus = value('focus')
+                    full_world = value('full_world') in {'1', 'true'}
                     raw, metadata = world_image(run_path, style, dimension=dimension, center=center, width=view_w,
-                                                depth=view_d, focus=focus if focus and re.fullmatch(r'[A-Za-z0-9_]{1,16}', focus) else None)
+                                                depth=view_d, focus=focus if focus and re.fullmatch(r'[A-Za-z0-9_]{1,16}', focus) else None,
+                                                full_world=full_world)
                     self.send_bytes(raw, 'image/png')
                     return
                 if parsed.path == '/api/players':
@@ -752,9 +1018,12 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     view_w = integer('w') if value('w') is not None else None
                     view_d = integer('d') if value('d') is not None else None
                     focus = value('focus')
+                    full_world = value('full_world') in {'1', 'true'}
                     _raw, metadata = world_image(run_path, style, dimension=dimension, center=center, width=view_w,
-                                                 depth=view_d, focus=focus if focus and re.fullmatch(r'[A-Za-z0-9_]{1,16}', focus) else None)
-                    self.send_json({'metadata': metadata})
+                                                 depth=view_d, focus=focus if focus and re.fullmatch(r'[A-Za-z0-9_]{1,16}', focus) else None,
+                                                 full_world=full_world)
+                    from . import dashboard_data as data
+                    self.send_json({'metadata': metadata, 'landmarks': data._extract_team_landmarks(run_path)})
                     return
                 if parsed.path == '/api/live-report':
                     run_path = catalog.resolve(value('run'))
@@ -806,7 +1075,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                         result = data.events_page(path, after=integer('after'), before=integer('before'),
                             recent=recent in {'true', '1'}, limit=integer('limit', 50), category=value('category', 'all'),
                             actor=value('actor'), kind=value('kind'), severity=value('severity'), q=value('q'),
-                            start=value('start'), end=value('end'))
+                            start=value('start'), end=value('end'), preset=value('preset'))
                     elif re.fullmatch(r'/api/event/[1-9][0-9]*', parsed.path):
                         result = data.event_detail(path, int(parsed.path.rsplit('/', 1)[1]), offset=integer('offset', 0), limit=integer('limit', 32000))
                     elif parsed.path == '/api/overview':
@@ -821,9 +1090,21 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     elif parsed.path == '/api/jobs':
                         result = data.jobs_page(path, cursor=value('cursor'), limit=integer('limit', 50), actor=value('actor'), status=value('status'), q=value('q'))
                     elif parsed.path == '/api/chat':
-                        result = data.chat_page(path, cursor=value('cursor'), limit=integer('limit', 50), actor=value('actor'), q=value('q'))
+                        result = data.chat_page(path, cursor=value('cursor'), limit=integer('limit', 50), actor=value('actor'), q=value('q'), label=value('label'))
                     elif parsed.path == '/api/observer':
                         result = data.observer_page(path, cursor=value('cursor'), limit=integer('limit', 30))
+                    elif parsed.path == '/api/observer/notes':
+                        result = data.observer_notes(path)
+                    elif parsed.path == '/api/memory':
+                        result = data.memory_index(path, q=value('q'))
+                    elif parsed.path == '/api/memory/file':
+                        result = data.memory_file(path, value('scope'), value('actor'), value('path'))
+                    elif parsed.path == '/api/llm-health':
+                        result = data.llm_health(path, display_prices=normalized_display_prices)
+                        self.send_json(result, compress=True)
+                        return
+                    elif parsed.path == '/api/live-hud':
+                        result = data.live_hud(path)
                     elif parsed.path == '/api/resources':
                         result = data.resources_page(path, cursor=value('cursor'), limit=integer('limit', 100))
                     elif parsed.path == '/api/report':
@@ -857,6 +1138,30 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 origins.add(f'http://[::1]:{host_port}')
             if self.headers.get('Origin') not in (None, *origins):
                 self.send_json({'error': 'local operator origin required'}, 403)
+                return
+            # Socket.io HTTP polling POSTs for same-origin live viewer proxy (strictly read-only viewer socket)
+            parsed_post = urlsplit(self.path)
+            if parsed_post.path.startswith('/viewer-proxy/'):
+                try:
+                    rest = parsed_post.path.removeprefix('/viewer-proxy/')
+                    parts = rest.split('/', 1)
+                    agent_id = unquote(parts[0])
+                    subpath = parts[1] if len(parts) > 1 else ''
+                    if subpath != 'socket.io' and not subpath.startswith('socket.io/'):
+                        self.send_json({'error': 'not found'}, 404)
+                        return
+                    length = int(self.headers.get('Content-Length', 0))
+                    if not 0 <= length <= 65536:
+                        raise ValueError('Invalid socket.io polling payload')
+                    q_post = parse_qs(parsed_post.query)
+                    run_vals = q_post.get('run')
+                    run_id = run_vals[0] if run_vals and len(run_vals) == 1 else None
+                    target_port = self._resolve_viewer_port(agent_id, run_id)
+                    up_path = '/' + subpath + (('?' + parsed_post.query) if parsed_post.query else '')
+                    raw_body = self.rfile.read(length) if length > 0 else b''
+                    self._proxy_viewer_http(target_port, up_path, 'POST', raw_body)
+                except (ValueError, OSError):
+                    self.send_json({'error': 'viewer proxy unavailable'}, 400)
                 return
             supplied = self.headers.get('X-Control-Token', '')
             if (self.path != '/api/control' or not supplied.isascii() or len(supplied) > 512

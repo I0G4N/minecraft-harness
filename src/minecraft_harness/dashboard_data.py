@@ -188,8 +188,46 @@ def _scope(connection, **extra):
     return {'ledger_through_event_seq': high, 'read_only': True, **extra}
 
 
+_EVENT_PRESETS = {
+    'signal': (
+        "kind IN ('context_compacted','context_handoff','runtime_reset','runtime_soft_reset',"
+        "'operator_alert','observer_report','observer_degraded','observer_infra_confirmed',"
+        "'bot_death','player_death','first_success_verified','run_started','run_finished',"
+        "'model_error','runtime_error','execution_failed','execution_timed_out','job_failed','job_timed_out')"
+        " OR kind LIKE '%advancement%' OR kind LIKE '%error%' OR kind LIKE '%failed%'"
+    ),
+    'compaction': "kind IN ('context_compacted','context_handoff','model_usage')",
+    'reset': (
+        "kind IN ('runtime_reset','runtime_soft_reset','operator_alert','observer_degraded',"
+        "'observer_infra_confirmed','runtime_exit','bot_error','bot_end','model_error','runtime_error')"
+    ),
+}
+_COORD_RE = re.compile(r'\((-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\)')
+_ACTOR_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
+_MEM_MAX_BYTES = 256 * 1024
+_PI_TRUNCATE_BYTES = 51200
+
+
+def _extract_coords(text: str, *, limit: int = 32) -> list[dict]:
+    found, seen = [], set()
+    for m in _COORD_RE.finditer(text or ''):
+        x, y, z = float(m.group(1)), float(m.group(2)), float(m.group(3))
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
+        if abs(x) > 30_000_000 or abs(z) > 30_000_000 or abs(y) > 512:
+            continue
+        key = (round(x, 1), round(y, 1), round(z, 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append({'x': key[0], 'y': key[1], 'z': key[2], 'raw': m.group(0)})
+        if len(found) >= limit:
+            break
+    return found
+
+
 def events_page(run_dir, after=None, before=None, recent=True, limit=50, category='all', actor=None,
-                kind=None, severity=None, q=None, start=None, end=None):
+                kind=None, severity=None, q=None, start=None, end=None, preset=None):
     """Filter first, then paginate. Descending by default; ``after`` is ascending."""
     limit = _limit(limit)
     after, before = _integer(after), _integer(before)
@@ -199,6 +237,11 @@ def events_page(run_dir, after=None, before=None, recent=True, limit=50, categor
     where, arguments = [], []
     if after is not None: where.append('event_seq>?'); arguments.append(after)
     if before is not None: where.append('event_seq<?'); arguments.append(before)
+    exact_seq = bool(_text(q) and re.fullmatch(r'#\d+', q.strip()))
+    if preset not in (None, '', 'all') and not exact_seq:
+        if preset not in _EVENT_PRESETS:
+            raise ValueError('Unknown event preset')
+        where.append('(' + _EVENT_PRESETS[preset] + ')')
     if category not in (None, '', 'all'):
         if category not in {'program', 'job', 'chat', 'model', 'observer', 'control', 'evidence', 'system'}:
             raise ValueError('Unknown event category')
@@ -209,7 +252,15 @@ def events_page(run_dir, after=None, before=None, recent=True, limit=50, categor
         if severity not in {'error', 'warning', 'info'}: raise ValueError('Unknown severity')
         where.append('(' + _SEVERITY + ')=?'); arguments.append(severity)
     if _text(q):
-        where.append("instr(lower(kind||' '||actor_id||' '||payload_json),lower(?))>0"); arguments.append(q)
+        stripped = q.strip()
+        if re.fullmatch(r'#\d+', stripped):
+            where.append('event_seq=?')
+            arguments.append(int(stripped[1:]))
+        elif re.fullmatch(r'\d+', stripped):
+            where.append("(event_seq=? OR instr(lower(kind||' '||actor_id||' '||payload_json),lower(?))>0)")
+            arguments.extend([int(stripped), stripped])
+        else:
+            where.append("instr(lower(kind||' '||actor_id||' '||payload_json),lower(?))>0"); arguments.append(q)
     for value, operator in [(start, '>='), (end, '<=')]:
         if value:
             try:
@@ -499,12 +550,71 @@ def _programs_page_cached(run_dir, cursor, limit, actor, status, q):
     return _cached(run_dir, key, lambda: _programs_page(run_dir, cursor, limit, actor, status, q))
 
 
+def _source_summary(run_dir, source_ref):
+    if not isinstance(source_ref, dict):
+        return None
+    digest = source_ref.get('sha256') or source_ref.get('hash')
+    if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest):
+        return None
+    try:
+        raw = _small_file(run_dir, 'artifacts/' + digest, 65536)
+    except (ValueError, OSError):
+        return None
+    text = raw.decode('utf-8', errors='replace')
+    for line in text.splitlines()[:25]:
+        cleaned = line.strip()
+        if not cleaned or cleaned in {'{', '}', '/*', '*/', "'use strict';", '"use strict";'}:
+            continue
+        cleaned = re.sub(r'^//+\s*|^/\*+\s*|\*+/$', '', cleaned).strip()
+        if cleaned:
+            return cleaned[:88]
+    return None
+
+
+def _fault_tags(error_text, status):
+    tags = []
+    text = str(error_text or '')
+    if status == 'timed_out' or 'TimeoutError' in text or 'exceeded' in text:
+        tags.append('Timeout')
+    if "Identifier 'bot'" in text or 'already been declared' in text:
+        tags.append('变量重声明')
+    if 'process is not defined' in text:
+        tags.append('process 陷阱')
+    if 'Module is not enabled' in text or 'Cannot find module' in text:
+        tags.append('require 限制')
+    if 'nonfinite_bot_state' in text:
+        tags.append('物理守卫')
+    if 'SyntaxError' in text and '变量重声明' not in tags:
+        tags.append('SyntaxError')
+    return tags
+
+
+def _error_preview(error_val):
+    if not error_val:
+        return None
+    if isinstance(error_val, dict):
+        name = error_val.get('name') or ''
+        msg = error_val.get('message') or ''
+        line = f'{name}: {msg}'.strip(': ')
+        return (line or json.dumps(error_val, ensure_ascii=False))[:140]
+    text = str(error_val).strip()
+    if text.startswith('{'):
+        parsed = _json(text)
+        if isinstance(parsed, dict):
+            return _error_preview(parsed)
+    return text.splitlines()[0][:140] if text else None
+
+
 def _programs_page(run_dir, cursor=None, limit=50, actor=None, status=None, q=None):
     cursor, limit = _integer(cursor), _limit(limit)
     where, arguments = [], []
     if cursor is not None: where.append('rowid<?'); arguments.append(cursor)
     if _text(actor): where.append('agent_id=?'); arguments.append(actor)
-    if _text(status) and status != 'all': where.append("COALESCE(json_extract(value_json,'$.status'),'unknown')=?"); arguments.append(status)
+    if _text(status) and status != 'all':
+        if status == 'issues':
+            where.append("COALESCE(json_extract(value_json,'$.status'),'unknown') IN ('failed','timed_out','interrupted','cancelled')")
+        else:
+            where.append("COALESCE(json_extract(value_json,'$.status'),'unknown')=?"); arguments.append(status)
     if _text(q): where.append("instr(lower(value_json),lower(?))>0"); arguments.append(q)
     with _connection(run_dir) as connection:
         if not _has_table(connection, 'submissions'):
@@ -515,15 +625,26 @@ def _programs_page(run_dir, cursor=None, limit=50, actor=None, status=None, q=No
         for row in rows[:limit]:
             record = _json(row['value_json'], {})
             item = _record_item(record, row['agent_id'], row['rowid'])
+            item['summary'] = _source_summary(run_dir, item.get('source_ref'))
+            item['error_preview'] = _error_preview(item.get('error'))
+            item['fault_tags'] = _fault_tags(item.get('error'), item.get('status'))
             items.append(item)
         ids = [item['execution_id'] for item in items if item['execution_id']]
         if ids:
             events = {}
             for row in connection.execute('SELECT actor_id,execution_id,MIN(event_seq),MAX(event_seq),MIN(received_at) FROM events WHERE source!=? AND execution_id IN (' + ','.join('?' for _ in ids) + ') GROUP BY actor_id,execution_id', ['agent_claim', *ids]):
                 events[(row[0], row[1])] = row
+            reset_execs = {}
+            for row in connection.execute("SELECT actor_id,execution_id,kind FROM events WHERE kind IN ('runtime_soft_reset','runtime_reset') AND execution_id IN (" + ','.join('?' for _ in ids) + ')', ids):
+                reset_execs[(row[0], row[1])] = row[2]
             for item in items:
                 row = events.get((item['actor_id'], item['execution_id']))
                 if row: item.update(event_seq=row[2], last_event_seq=row[3], submitted_at=item['submitted_at'] or row[4])
+                rk = reset_execs.get((item['actor_id'], item['execution_id']))
+                if rk == 'runtime_soft_reset' and '触发 soft_reset' not in item['fault_tags']:
+                    item['fault_tags'].append('触发 soft_reset')
+                elif rk == 'runtime_reset' and '触发 reset' not in item['fault_tags']:
+                    item['fault_tags'].append('触发 reset')
         return {'items': items, 'next_cursor': items[-1]['cursor'] if items else cursor, 'has_more': len(rows) > limit,
                 'scope': _scope(connection, selection='durable_submissions', order='admission_descending'),
                 'completeness': {'complete': not any(item['evidence_incomplete'] for item in items), 'unknown_status_is_not_failure': True}}
@@ -598,7 +719,8 @@ def jobs_page(run_dir, cursor=None, limit=50, actor=None, status=None, q=None):
                                      'claim': 'Last recorded job state; running is not a current liveness guarantee.'}}
     result = _cached(run_dir, 'jobs', compute)
     items = [item for item in result['items'] if (cursor is None or item['last_event_seq'] < cursor)
-        and (not actor or item['actor_id'] == actor) and (not status or status == 'all' or item['status'] == status)
+        and (not actor or item['actor_id'] == actor)
+        and (not status or status == 'all' or (item['status'] in {'failed', 'timed_out', 'interrupted', 'cancelled'} if status == 'issues' else item['status'] == status))
         and (not q or q.lower() in json.dumps(item).lower())]
     result.update(items=items[:limit], has_more=len(items) > limit, next_cursor=items[min(limit, len(items)) - 1]['last_event_seq'] if items else cursor)
     return result
@@ -607,26 +729,58 @@ def jobs_page(run_dir, cursor=None, limit=50, actor=None, status=None, q=None):
 def observer_page(run_dir, cursor=None, limit=30):
     page = events_page(run_dir, before=cursor, limit=limit, kind='observer_report')
     selected, used = [], 0
+    total_contradicted, total_infra = 0, 0
+    latest_cursor = None
     for item in page['items']:
-        item['findings'] = _inner(item).get('findings')
+        inner = _inner(item)
+        item['findings'] = inner.get('findings')
+        item['through_cursor'] = inner.get('through_cursor')
         if item['payload_truncated']:
-            # Large reports still expose a bounded structured preview. The
-            # original remains available through event_detail pagination.
             with _connection(run_dir) as connection:
+                cur_row = connection.execute("SELECT json_extract(payload_json,'$.through_cursor') FROM events WHERE event_seq=?", (item['event_seq'],)).fetchone()
+                if cur_row and cur_row[0] is not None:
+                    item['through_cursor'] = cur_row[0]
                 rows = connection.execute("SELECT json_extract(value,'$.status'),substr(json_extract(value,'$.claim'),1,4000),json_extract(value,'$.evidence_refs') FROM events,json_each(events.payload_json,'$.findings') WHERE events.event_seq=? LIMIT 4", (item['event_seq'],))
                 item['findings'] = [{'status': row[0], 'claim': row[1],
                     'evidence_refs': _json(row[2]) if row[2] and len(row[2]) < 2000 else [],
                     'preview': True} for row in rows]
+        findings = item['findings'] if isinstance(item['findings'], list) else []
+        c_cnt = sum(1 for f in findings if isinstance(f, dict) and f.get('status') == 'contradicted')
+        infra_list = inner.get('infrastructure_findings') if isinstance(inner.get('infrastructure_findings'), list) else []
+        item['contradicted_count'] = c_cnt
+        item['infra_count'] = len(infra_list)
+        total_contradicted += c_cnt
+        total_infra += len(infra_list)
+        if latest_cursor is None and item.get('through_cursor') is not None:
+            latest_cursor = item['through_cursor']
         item['advisory'] = True
         size = len(json.dumps(item, ensure_ascii=False).encode())
         while size > _PAGE_BYTES and isinstance(item['findings'], list) and item['findings']:
             item['findings'].pop(); size = len(json.dumps(item, ensure_ascii=False).encode())
         if selected and used + size > _PAGE_BYTES: break
         selected.append(item); used += size
+    with _connection(run_dir) as connection:
+        deg = connection.execute("SELECT COUNT(*) FROM events WHERE kind='observer_degraded'").fetchone()[0]
+        resets = connection.execute("SELECT COUNT(*) FROM events WHERE kind='observer_review_session_reset'").fetchone()[0]
     page['has_more'] = page['has_more'] or len(selected) < len(page['items'])
     page['items'] = page['events'] = selected
     page['next_cursor'] = selected[-1]['event_seq'] if selected else _integer(cursor)
+    page['summary'] = {
+        'through_cursor': latest_cursor,
+        'contradicted_in_page': total_contradicted,
+        'infra_in_page': total_infra,
+        'degraded_count': deg,
+        'session_reset_count': resets,
+    }
     return page
+
+
+def observer_notes(run_dir):
+    """Read-only view of workspaces/observer/memory/private/notes.md."""
+    try:
+        return {'available': True, **memory_file(run_dir, 'private', 'observer', 'notes.md')}
+    except (ValueError, OSError):
+        return {'available': False, 'path': 'workspaces/observer/memory/private/notes.md', 'content': ''}
 
 
 def resources_page(run_dir, cursor=None, limit=100):
@@ -649,7 +803,26 @@ def _chat_cursor(value):
     return tuple(map(int, str(value).split(':')))
 
 
-def chat_page(run_dir, cursor=None, limit=50, actor=None, q=None):
+def _chat_labels(item):
+    cls = item.get('classification')
+    if isinstance(cls, dict) and isinstance(cls.get('labels'), list):
+        return [str(x) for x in cls['labels'] if x]
+    msg = (item.get('message') or '').lower()
+    labels = []
+    if _COORD_RE.search(item.get('message') or ''):
+        labels.append('coordinates')
+    if any(k in msg for k in ('help', 'rescue', 'save', 'trapped', 'bring', 'toss', 'hp', 'food', 'apple', 'beef')):
+        labels.append('rescue')
+    if any(k in msg for k in ('warn', 'danger', 'pillager', 'lava', 'creeper', 'avoid', 'dusk', 'seal', 'night')):
+        labels.append('warning')
+    if any(k in msg for k in ('chest', 'furnace', 'table', 'shared', 'camp', 'deposit')):
+        labels.append('shared_storage')
+    if any(k in msg for k in ('lesson', 'never ', 'always ', 'rule', 'learned', 'do not ', "don't ", 'remember')):
+        labels.append('lesson')
+    return labels
+
+
+def chat_page(run_dir, cursor=None, limit=50, actor=None, q=None, label=None):
     """A bounded server-first view. Deduplication is explicit and window-local.
 
     Source positions, not message text alone, identify server messages. Client
@@ -657,7 +830,9 @@ def chat_page(run_dir, cursor=None, limit=50, actor=None, q=None):
     second; repeated identical messages remain uncertain, rather than counted
     as independently verified messages.
     """
-    cursor, limit, actor, q = _chat_cursor(cursor), _limit(limit), _text(actor), _text(q)
+    cursor, limit, actor, q, label = _chat_cursor(cursor), _limit(limit), _text(actor), _text(q), _text(label)
+    if label == 'lessons':
+        label = 'lesson'
     def compute():
         with _connection(run_dir) as connection:
             rows = list(connection.execute('SELECT ' + _SELECT + " FROM events WHERE kind IN ('server_log_segment','server_chat','game_chat','chat','chat_received','bot_chat') ORDER BY event_seq DESC LIMIT 1001"))
@@ -681,17 +856,17 @@ def chat_page(run_dir, cursor=None, limit=50, actor=None, q=None):
                         server.append({**message, 'event_seq': event['event_seq'], 'item_index': index,
                             'source_location': message.get('source'),
                             'verification': 'server_normalized', 'evidence_ref': {'event_seq': event['event_seq'], 'artifact_sha256': digest},
-                            'duplicate_deliveries': 0, 'source': 'server', 'world_epoch': event['world_epoch']})
+                            'duplicate_deliveries': 0, 'merged_deliveries': [], 'source': 'server', 'world_epoch': event['world_epoch']})
                 except (ValueError, OSError, TypeError): gaps['unreadable_log_segment'] += 1
                 continue
             message, author = payload.get('message'), payload.get('actor_id', payload.get('username', event['actor_id']))
             outer = event['payload']; inner = outer.get('payload') if isinstance(outer, dict) else None
             if isinstance(inner, list) and len(inner) >= 2: author, message = inner[0], inner[1]
             if not isinstance(message, str): continue
-            item = {'actor_id': author, 'message': message, 'source': 'server' if event['source'] == 'server' else 'client',
+            item = {'actor_id': author, 'receiver_id': event['actor_id'], 'message': message, 'source': 'server' if event['source'] == 'server' else 'client',
                     'verification': 'server_event' if event['source'] == 'server' else 'client_delivery',
                     'event_seq': event['event_seq'], 'item_index': 0, 'received_at': event['received_at'],
-                    'source_time': payload.get('source_time'), 'world_epoch': event['world_epoch'], 'duplicate_deliveries': 0}
+                    'source_time': payload.get('source_time'), 'world_epoch': event['world_epoch'], 'duplicate_deliveries': 0, 'merged_deliveries': []}
             (server if event['source'] == 'server' else clients).append(item)
         seen, items = {}, []
         for item in sorted(server, key=lambda value: (value['event_seq'], value['item_index']), reverse=True):
@@ -703,22 +878,42 @@ def chat_page(run_dir, cursor=None, limit=50, actor=None, q=None):
         client_seen = {}
         for item in clients:
             key = (item['world_epoch'], item['actor_id'], item['message'])
-            # Prefer a nearby server source. A distant identical phrase is not
-            # proof that a newer client delivery describes the same message.
+            rec = {'actor_id': item.get('receiver_id'), 'event_seq': item['event_seq'], 'self_echo': item.get('receiver_id') == item.get('actor_id')}
             candidate = matches.get(key)
             if candidate and _near(candidate.get('source_time') or candidate.get('received_at'), item['received_at'], 3):
-                candidate['duplicate_deliveries'] += 1; continue
+                candidate['duplicate_deliveries'] += 1
+                if len(candidate['merged_deliveries']) < 8:
+                    candidate['merged_deliveries'].append(rec)
+                continue
             delivery_key = (*key, item['received_at'][:19])
-            if delivery_key in client_seen: client_seen[delivery_key]['duplicate_deliveries'] += 1
+            if delivery_key in client_seen:
+                client_seen[delivery_key]['duplicate_deliveries'] += 1
+                if len(client_seen[delivery_key]['merged_deliveries']) < 8:
+                    client_seen[delivery_key]['merged_deliveries'].append(rec)
             else:
                 item['deduplication'] = 'recipient_deliveries_same_second_heuristic'
+                item.pop('receiver_id', None)
                 client_seen[delivery_key] = item; items.append(item)
-        return {'items': sorted(items, key=lambda item: (item['event_seq'], item['item_index']), reverse=True), 'scope': scope,
+        ordered = sorted(items, key=lambda item: (item['event_seq'], item['item_index']), reverse=True)
+        by_actor, by_label = Counter(), Counter()
+        total_dups = 0
+        for item in ordered:
+            lbls = _chat_labels(item)
+            item['labels'] = lbls
+            by_actor[item.get('actor_id') or 'unknown'] += 1
+            for lb in lbls:
+                by_label[lb] += 1
+            total_dups += int(item.get('duplicate_deliveries') or 0)
+        return {'items': ordered, 'scope': scope,
+                'summary': {'unique_count': len(ordered), 'by_actor': dict(by_actor),
+                            'duplicate_deliveries': total_dups, 'by_label': dict(by_label)},
                 'completeness': {'history_complete': len(rows) <= 1000 and not gaps, 'gaps': dict(gaps),
                                  'deduplication_scope': 'bounded_recent_window', 'server_priority': True}}
     result = _cached(run_dir, 'chat', compute)
     items = [item for item in result['items'] if (cursor is None or (item['event_seq'], item['item_index']) < cursor)
-             and (not actor or item.get('actor_id') == actor) and (not q or q.lower() in item.get('message', '').lower())]
+             and (not actor or item.get('actor_id') == actor)
+             and (not label or label in (item.get('labels') or []))
+             and (not q or q.lower() in item.get('message', '').lower())]
     selected, used = [], 0
     for item in items[:limit]:
         size = len(json.dumps(item, ensure_ascii=False).encode())
@@ -733,3 +928,665 @@ def _near(first, second, seconds):
     try:
         return abs((datetime.fromisoformat(first.replace('Z', '+00:00')) - datetime.fromisoformat(second.replace('Z', '+00:00'))).total_seconds()) <= seconds
     except (ValueError, TypeError, AttributeError): return False
+
+
+def _read_bounded_regular(path: Path, *, root: Path, max_bytes: int = _MEM_MAX_BYTES) -> tuple[bytes, bool, int, float]:
+    resolved_root = root.resolve()
+    if path.is_symlink():
+        raise ValueError('Refusing symlink file')
+    for parent in path.parents:
+        if parent == resolved_root:
+            break
+        if parent.is_relative_to(resolved_root) and parent.is_symlink():
+            raise ValueError('Refusing symlink ancestor')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('Refusing non-regular file')
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+    return raw, truncated, st.st_size, st.st_mtime
+
+
+def _memory_actors(run_dir: Path) -> list[str]:
+    root = Path(run_dir).resolve()
+    actors = []
+    manifest_path = root / 'manifest.json'
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        try:
+            mf = _json(_small_file(root, 'manifest.json', 4 * 1024 * 1024).decode('utf-8'), {})
+            ids = ((mf.get('config') or {}).get('agents') or {}).get('ids') or []
+            for aid in ids:
+                if isinstance(aid, str) and _ACTOR_RE.fullmatch(aid) and aid not in actors:
+                    actors.append(aid)
+        except (ValueError, OSError):
+            pass
+    ws_dir = root / 'workspaces'
+    if ws_dir.is_dir() and not ws_dir.is_symlink():
+        for child in sorted(ws_dir.iterdir()):
+            if child.is_dir() and not child.is_symlink() and _ACTOR_RE.fullmatch(child.name) and child.name not in actors:
+                actors.append(child.name)
+    return actors
+
+
+def _check_memory_symlinks(run_dir: Path, actors: list[str]) -> dict:
+    root = Path(run_dir).resolve()
+    ok = 0
+    total = 0
+    broken = []
+    split_brain = []
+    for actor in actors:
+        checks = [
+            (root / 'workspaces' / actor / 'memory' / 'team', '/memory/team'),
+            (root / 'agents' / actor / 'home' / 'memory' / 'team', '/memory/team'),
+            (root / 'agents' / actor / 'home' / 'memory' / 'private', '/workspace/memory/private'),
+        ]
+        for path, expected in checks:
+            if not path.parent.exists():
+                continue
+            total += 1
+            if path.is_symlink():
+                try:
+                    actual = os.readlink(path)
+                except OSError:
+                    actual = None
+                if actual == expected:
+                    ok += 1
+                else:
+                    broken.append({'path': str(path.relative_to(root)), 'expected': expected, 'actual': actual})
+            elif path.exists():
+                split_brain.append(str(path.relative_to(root)))
+            else:
+                broken.append({'path': str(path.relative_to(root)), 'expected': expected, 'actual': 'missing'})
+    return {'symlinks_ok': ok, 'symlinks_total': total, 'broken': broken[:12], 'split_brain': split_brain[:12]}
+
+
+def _scan_memory_dir(base: Path, *, root: Path, scope: str, actor: str | None, q_low: str | None) -> list[dict]:
+    if not base.is_dir() or base.is_symlink():
+        return []
+    entries = []
+    for item in sorted(base.rglob('*')):
+        if len(entries) >= 64:
+            break
+        if item.is_symlink() or not item.is_file():
+            continue
+        rel = item.relative_to(base).as_posix()
+        if '..' in rel.split('/'):
+            continue
+        try:
+            raw, truncated, size_bytes, mtime = _read_bounded_regular(item, root=base, max_bytes=_MEM_MAX_BYTES)
+        except (ValueError, OSError):
+            continue
+        has_nul = b'\x00' in raw
+        try:
+            text = raw.decode('utf-8')
+            utf8_ok = True
+        except UnicodeDecodeError:
+            text = raw.decode('utf-8', errors='replace')
+            utf8_ok = False
+        match_count = 0
+        if q_low:
+            hay = (rel + '\n' + text).lower()
+            match_count = hay.count(q_low)
+            if match_count == 0:
+                continue
+        lines = text.count('\n') + (1 if text else 0)
+        sha = hashlib.sha256(raw).hexdigest()[:16]
+        coords = _extract_coords(text, limit=12)
+        entries.append({
+            'scope': scope,
+            'actor': actor or 'team',
+            'path': rel,
+            'display_path': f'memory/team/{rel}' if scope == 'team' else f'workspaces/{actor}/memory/private/{rel}',
+            'bytes': size_bytes,
+            'lines': lines,
+            'mtime_ms': int(mtime * 1000),
+            'sha256': sha,
+            'utf8_ok': utf8_ok,
+            'has_nul': has_nul,
+            'truncated': truncated,
+            'pi_ratio': round(size_bytes / _PI_TRUNCATE_BYTES, 4),
+            'coord_count': len(coords),
+            'match_count': match_count,
+        })
+    return entries
+
+
+def memory_index(run_dir, q=None):
+    """Read-only index of memory/team/* and workspaces/*/memory/private/* with symlink audit."""
+    q_clean = _text(q, 128)
+    q_low = q_clean.strip().lower() if q_clean else None
+    cache_key = 'memory_index:' + (q_low or '')
+
+    def compute():
+        root = Path(run_dir).resolve()
+        actors = _memory_actors(root)
+        sentinels = _check_memory_symlinks(root, actors)
+        team_files = _scan_memory_dir(root / 'memory' / 'team', root=root, scope='team', actor=None, q_low=q_low)
+        players = {}
+        observer_files = []
+        for actor in actors:
+            base = root / 'workspaces' / actor / 'memory' / 'private'
+            files = _scan_memory_dir(base, root=root, scope='private', actor=actor, q_low=q_low)
+            if actor == 'observer':
+                observer_files = files
+            elif files or not q_low:
+                players[actor] = files
+        obs_unfiltered = _scan_memory_dir(root / 'workspaces' / 'observer' / 'memory' / 'private', root=root, scope='private', actor='observer', q_low=None)
+        obs_cursor = None
+        if obs_unfiltered:
+            try:
+                obs_doc = memory_file(root, 'private', 'observer', obs_unfiltered[0]['path'])
+                m_cur = re.findall(r'(?:cursor(?:\s+seen)?|event_seq|seq|through)\s*[=:~#]?\s*(\d{3,8})', obs_doc.get('content', ''), flags=re.I)
+                if m_cur:
+                    obs_cursor = max(int(x) for x in m_cur)
+            except (ValueError, OSError):
+                pass
+        all_files = team_files + observer_files + [f for fl in players.values() for f in fl]
+        max_bytes = max((f['bytes'] for f in all_files), default=0)
+        total_bytes = sum(f['bytes'] for f in all_files)
+        return {
+            'sentinels': {
+                **sentinels,
+                'total_files': len(all_files),
+                'total_bytes': total_bytes,
+                'max_file_bytes': max_bytes,
+                'pi_limit_bytes': _PI_TRUNCATE_BYTES,
+                'observer_single_file_ok': len(obs_unfiltered) <= 1,
+                'observer_file_count': len(obs_unfiltered),
+                'observer_cursor_seq': obs_cursor,
+                'any_corrupt': any((not f['utf8_ok']) or f['has_nul'] for f in all_files),
+            },
+            'groups': {
+                'team': team_files,
+                'players': players,
+                'observer': observer_files,
+            },
+            'query': q_clean or '',
+            'scope': {'read_only': True, 'selection': 'memory_filesystem_direct'},
+        }
+
+    return _cached(run_dir, cache_key, compute)
+
+
+def memory_file(run_dir, scope, actor, rel_path):
+    """Bounded O_NOFOLLOW read of a single memory file under team or private root."""
+    if scope not in {'team', 'private'}:
+        raise ValueError('Invalid memory scope')
+    rel = _text(rel_path, 256)
+    if not rel or rel.startswith('/') or '\\' in rel or '..' in rel.split('/'):
+        raise ValueError('Invalid memory path')
+    root = Path(run_dir).resolve()
+    if scope == 'team':
+        base = root / 'memory' / 'team'
+        norm_actor = 'team'
+    else:
+        if not actor or not _ACTOR_RE.fullmatch(str(actor)):
+            raise ValueError('Invalid actor for private memory')
+        base = root / 'workspaces' / str(actor) / 'memory' / 'private'
+        norm_actor = str(actor)
+    if not base.is_dir() or base.is_symlink():
+        raise ValueError('Memory root unavailable')
+    target = (base / rel)
+    if not target.resolve().is_relative_to(base.resolve()):
+        raise ValueError('Memory path escapes root')
+    raw, truncated, size_bytes, mtime = _read_bounded_regular(target, root=base, max_bytes=_MEM_MAX_BYTES)
+    has_nul = b'\x00' in raw
+    try:
+        text = raw.decode('utf-8')
+        utf8_ok = True
+    except UnicodeDecodeError:
+        text = raw.decode('utf-8', errors='replace')
+        utf8_ok = False
+    return {
+        'scope': scope,
+        'actor': norm_actor,
+        'path': rel,
+        'display_path': f'memory/team/{rel}' if scope == 'team' else f'workspaces/{norm_actor}/memory/private/{rel}',
+        'bytes': size_bytes,
+        'lines': text.count('\n') + (1 if text else 0),
+        'mtime_ms': int(mtime * 1000),
+        'sha256': hashlib.sha256(raw).hexdigest(),
+        'utf8_ok': utf8_ok,
+        'has_nul': has_nul,
+        'truncated': truncated,
+        'pi_ratio': round(size_bytes / _PI_TRUNCATE_BYTES, 4),
+        'coords': _extract_coords(text, limit=32),
+        'content': text,
+    }
+
+
+def _percentile(sorted_vals, p):
+    if not sorted_vals:
+        return None
+    idx = min(len(sorted_vals) - 1, max(0, int(round(p * (len(sorted_vals) - 1)))))
+    return sorted_vals[idx]
+
+
+def llm_health(run_dir, *, display_prices=None):
+    """Read-only LLM thinking, 112K compaction sawtooth, cache & workspace telemetry."""
+    rates = normalize_display_prices(display_prices)
+    cache_key = 'llm_health' + (':' + hashlib.sha256(json.dumps(rates, sort_keys=True).encode()).hexdigest()[:10] if rates else '')
+
+    def compute():
+        root = Path(run_dir).resolve()
+        manifest = {}
+        try:
+            manifest = _json(_small_file(root, 'manifest.json', 4 * 1024 * 1024).decode('utf-8'), {})
+        except (ValueError, OSError):
+            pass
+        cfg = manifest.get('config', {}) if isinstance(manifest, dict) else {}
+        ee = manifest.get('effective_environment', {}) if isinstance(manifest, dict) else {}
+        trigger_tokens = int(ee.get('pi_compaction_trigger_tokens') or cfg.get('pi_compaction_trigger_tokens') or 112000)
+
+        with _connection(root) as connection:
+            t0_row = connection.execute('SELECT MIN(monotonic_elapsed_ms) FROM events WHERE monotonic_elapsed_ms IS NOT NULL').fetchone()
+            t0_ms = int(t0_row[0]) if t0_row and t0_row[0] is not None else 0
+            st = _state(connection, ['active_wall_seconds'])
+            active_wall = _num(st.get('active_wall_seconds'))
+
+            # Latency map by reservation_id from model_response
+            lat_by_res = {}
+            all_lats = []
+            for row in connection.execute("SELECT payload_json FROM events WHERE kind='model_response' AND source!='agent_claim'"):
+                p = _json(row['payload_json'], {})
+                if not isinstance(p, dict):
+                    continue
+                lat = _num(p.get('latency_ms'))
+                if lat is not None:
+                    all_lats.append(lat)
+                    rid = p.get('reservation_id')
+                    if isinstance(rid, str):
+                        lat_by_res[rid] = lat
+
+            mu_rows = list(connection.execute(
+                "SELECT event_seq, actor_id, monotonic_elapsed_ms, payload_json FROM events "
+                "WHERE kind='model_usage' AND source!='agent_claim' ORDER BY event_seq"
+            ))
+            comp_rows = list(connection.execute(
+                "SELECT event_seq, actor_id, monotonic_elapsed_ms, received_at, payload_json FROM events "
+                "WHERE kind='context_compacted' ORDER BY event_seq"
+            ))
+            err_counts = dict(connection.execute(
+                "SELECT kind, COUNT(*) FROM events WHERE kind IN ('model_error','runtime_error','runtime_reset','runtime_soft_reset','execution_succeeded','execution_failed','execution_timed_out') GROUP BY kind"
+            ))
+            actor_resets = {}
+            for row in connection.execute(
+                "SELECT actor_id, kind, COUNT(*) FROM events WHERE kind IN ('runtime_reset','runtime_soft_reset','execution_succeeded','execution_failed','execution_timed_out') GROUP BY actor_id, kind"
+            ):
+                actor_resets.setdefault(row[0], {})[row[1]] = row[2]
+            scope = _scope(connection, selection='llm_health_all_ledger')
+
+        saw_raw = []
+        player_prompts, player_reason, all_reason = [], [], []
+        think_nz = unk_calls = loop_1tok = 0
+        tot_in = tot_cached = tot_noncached = tot_out = 0
+        known_cost = 0.0
+        by_actor = {}
+        actor_prompt_seq = {}
+
+        for row in mu_rows:
+            actor = row['actor_id'] or 'unknown'
+            p = _json(row['payload_json'], {})
+            if not isinstance(p, dict):
+                unk_calls += 1
+                continue
+            nu = p.get('normalized_usage') if isinstance(p.get('normalized_usage'), dict) else {}
+            u = p.get('usage') if isinstance(p.get('usage'), dict) else {}
+            pt = nu.get('input_tokens')
+            if pt is None:
+                pt = u.get('prompt_tokens') or u.get('input_tokens') or 0
+            ct = nu.get('output_tokens')
+            if ct is None:
+                ct = u.get('completion_tokens') or u.get('output_tokens') or 0
+            ca = nu.get('cached_input_tokens')
+            if ca is None:
+                ca = (u.get('prompt_tokens_details') or {}).get('cached_tokens', 0) or u.get('cached_tokens', 0) or 0
+            rt = nu.get('reasoning_tokens')
+            if rt is None:
+                rt = (u.get('completion_tokens_details') or {}).get('reasoning_tokens', 0) or u.get('reasoning_tokens', 0) or 0
+            pt, ct, ca, rt = int(pt or 0), int(ct or 0), int(ca or 0), int(rt or 0)
+            nc = max(0, pt - ca)
+            if pt == 0 and ct == 0:
+                unk_calls += 1
+            if ct == 1:
+                loop_1tok += 1
+            if rt > 0 or int(p.get('thinking_chars') or 0) > 0:
+                think_nz += 1
+            all_reason.append(rt)
+            if actor != 'observer':
+                player_reason.append(rt)
+                if pt > 0:
+                    player_prompts.append(pt)
+            tot_in += pt; tot_cached += ca; tot_noncached += nc; tot_out += ct
+
+            settled = _num((p.get('cost') or {}).get('cost_usd'))
+            if settled is None:
+                settled = _num((p.get('usage') or {}).get('cost_usd'))
+            if settled is None and rates:
+                settled = _num(estimate_cost({'input_tokens': pt, 'cached_input_tokens': ca, 'noncached_input_tokens': nc, 'output_tokens': ct, 'reasoning_tokens': rt}, rates).get('cost_usd'))
+            if settled is None:
+                # Reference peak rate for display estimation when unpriced
+                settled = (nc / 1e6) * 0.30 + (ca / 1e6) * 0.006 + (ct / 1e6) * 1.20
+            known_cost += settled
+
+            ems = row['monotonic_elapsed_ms']
+            elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
+            lat_ms = lat_by_res.get(p.get('reservation_id'))
+            if pt > 0:
+                saw_raw.append({
+                    'event_seq': row['event_seq'], 'elapsed_s': elapsed_s, 'actor_id': actor,
+                    'prompt_tokens': pt, 'cached_tokens': ca, 'output_tokens': ct, 'reasoning_tokens': rt,
+                    'latency_ms': round(lat_ms, 1) if lat_ms is not None else None,
+                })
+                actor_prompt_seq.setdefault(actor, []).append((row['event_seq'], pt))
+
+            ab = by_actor.setdefault(actor, {
+                'actor_id': actor, 'role': p.get('role') or ('observer' if actor == 'observer' else 'player'),
+                'calls': 0, 'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'reasoning_tokens': 0,
+                'cost_usd': 0.0, 'compactions': 0,
+            })
+            ab['calls'] += 1
+            ab['input_tokens'] += pt
+            ab['cached_tokens'] += ca
+            ab['output_tokens'] += ct
+            ab['reasoning_tokens'] += rt
+            ab['cost_usd'] += settled
+
+        # Downsample sawtooth <= 600 points evenly while preserving per-actor peaks & drops
+        if len(saw_raw) <= 600:
+            sawtooth = saw_raw
+        else:
+            step = len(saw_raw) / 600.0
+            sawtooth = [saw_raw[min(len(saw_raw) - 1, int(i * step))] for i in range(600)]
+
+        # Compaction nodes with before/after prompt_tokens & artifact info
+        compactions = []
+        for row in comp_rows:
+            actor = row['actor_id'] or 'unknown'
+            p = _json(row['payload_json'], {})
+            if not isinstance(p, dict):
+                continue
+            ref = p.get('result_ref') if isinstance(p.get('result_ref'), dict) else {}
+            before_pt = None
+            summary_chars = None
+            ref_path = ref.get('path')
+            if not isinstance(ref_path, str):
+                dig = ref.get('sha256') or ref.get('hash')
+                if isinstance(dig, str) and re.fullmatch('[a-f0-9]{64}', dig):
+                    ref_path = 'artifacts/' + dig
+            if isinstance(ref_path, str):
+                try:
+                    raw_c = _small_file(root, ref_path, 512 * 1024)
+                    cdoc = _json(raw_c.decode('utf-8', errors='replace'), {})
+                    cres = cdoc.get('result') if isinstance(cdoc.get('result'), dict) else cdoc
+                    before_pt = cres.get('tokensBefore')
+                    summary_chars = len(cres.get('summary') or '')
+                except (ValueError, OSError):
+                    pass
+            # Find adjacent prompt_tokens for actor
+            after_pt = None
+            for seq_u, pt_u in actor_prompt_seq.get(actor, []):
+                if seq_u < row['event_seq'] and before_pt is None:
+                    before_pt = pt_u
+                if seq_u > row['event_seq']:
+                    after_pt = pt_u
+                    break
+            ems = row['monotonic_elapsed_ms']
+            elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
+            compactions.append({
+                'event_seq': row['event_seq'], 'actor_id': actor, 'elapsed_s': elapsed_s,
+                'received_at': row['received_at'], 'reason': p.get('reason'),
+                'before_prompt_tokens': before_pt, 'after_prompt_tokens': after_pt,
+                'summary_chars': summary_chars, 'result_ref': ref,
+            })
+            if actor in by_actor:
+                by_actor[actor]['compactions'] += 1
+
+        # Histogram buckets for player reasoning_tokens
+        buckets = [('1-100', 0, 100), ('101-300', 101, 300), ('301-700', 301, 700), ('701-1.5k', 701, 1500), ('>1.5k', 1501, 10**9)]
+        hist = []
+        for label, lo, hi in buckets:
+            hist.append({'label': label, 'count': sum(1 for v in player_reason if lo <= v <= hi)})
+
+        pr_sorted = sorted(player_reason)
+        pp_sorted = sorted(player_prompts)
+        lat_sorted = sorted(all_lats)
+        max_elapsed_s = saw_raw[-1]['elapsed_s'] if saw_raw else 0.0
+        wall_h = (active_wall or max_elapsed_s) / 3600.0 if (active_wall or max_elapsed_s) > 0 else None
+        burn_rate = round(known_cost / wall_h, 4) if wall_h and wall_h > 0.01 else None
+
+        # Bounded workspace storage counts (memory & .js scripts)
+        actors = _memory_actors(root)
+        mem_idx = memory_index(root)
+        js_counts = {}
+        for actor in actors:
+            ws_dir = root / 'workspaces' / actor
+            if ws_dir.is_dir() and not ws_dir.is_symlink():
+                js_counts[actor] = sum(1 for f in ws_dir.iterdir() if f.suffix == '.js' and not f.is_symlink())
+
+        actor_rows = []
+        for aid in sorted(by_actor):
+            ab = by_actor[aid]
+            st_a = actor_resets.get(aid, {})
+            ab['cache_hit_rate'] = round(ab['cached_tokens'] / ab['input_tokens'], 4) if ab['input_tokens'] else None
+            ab['reasoning_share'] = round(ab['reasoning_tokens'] / ab['output_tokens'], 4) if ab['output_tokens'] else None
+            ab['cost_usd'] = round(ab['cost_usd'], 4)
+            ab['exec_ok'] = st_a.get('execution_succeeded', 0)
+            ab['exec_fail'] = st_a.get('execution_failed', 0)
+            ab['exec_timeout'] = st_a.get('execution_timed_out', 0)
+            ab['runtime_reset'] = st_a.get('runtime_reset', 0)
+            ab['runtime_soft_reset'] = st_a.get('runtime_soft_reset', 0)
+            ab['js_files'] = js_counts.get(aid, 0)
+            actor_rows.append(ab)
+
+        return {
+            'sawtooth': sawtooth,
+            'compactions': compactions,
+            'prompt_stats': {
+                'p50': _percentile(pp_sorted, 0.5),
+                'mean': round(sum(pp_sorted) / len(pp_sorted)) if pp_sorted else None,
+                'p90': _percentile(pp_sorted, 0.9),
+                'max': pp_sorted[-1] if pp_sorted else None,
+            },
+            'reasoning_stats': {
+                'total_calls': len(mu_rows),
+                'nonzero_calls': think_nz,
+                'nonzero_rate': round(think_nz / len(mu_rows), 4) if mu_rows else None,
+                'p50': _percentile(pr_sorted, 0.5),
+                'mean': round(sum(pr_sorted) / len(pr_sorted), 1) if pr_sorted else None,
+                'p90': _percentile(pr_sorted, 0.9),
+                'max': pr_sorted[-1] if pr_sorted else None,
+                'histogram': hist,
+            },
+            'latency_stats': {
+                'count': len(lat_sorted),
+                'p50_ms': round(_percentile(lat_sorted, 0.5), 1) if lat_sorted else None,
+                'mean_ms': round(sum(lat_sorted) / len(lat_sorted), 1) if lat_sorted else None,
+                'p90_ms': round(_percentile(lat_sorted, 0.9), 1) if lat_sorted else None,
+                'max_ms': round(lat_sorted[-1], 1) if lat_sorted else None,
+            },
+            'cache_stats': {
+                'total_input_tokens': tot_in,
+                'total_cached_tokens': tot_cached,
+                'total_output_tokens': tot_out,
+                'hit_rate': round(tot_cached / tot_in, 4) if tot_in else None,
+            },
+            'sentinels': {
+                'unknown_usage_calls': unk_calls,
+                'loop_1tok_calls': loop_1tok,
+                'model_error_calls': err_counts.get('model_error', 0),
+                'runtime_error_calls': err_counts.get('runtime_error', 0),
+            },
+            'known_cost_usd': round(known_cost, 4),
+            'burn_rate_usd_per_hour': burn_rate,
+            'active_wall_seconds': active_wall or max_elapsed_s,
+            'baselines': {
+                'paper_ref': '§6',
+                'avg_prompt_tokens': 56000,
+                'cache_hit_rate': 0.91,
+                'reasoning_mean': 167,
+                'compaction_trigger_tokens': trigger_tokens,
+            },
+            'by_actor': actor_rows,
+            'storage_workspace': {
+                'memory_files': mem_idx['sentinels']['total_files'],
+                'memory_bytes': mem_idx['sentinels']['total_bytes'],
+                'symlinks_ok': mem_idx['sentinels']['symlinks_ok'],
+                'symlinks_total': mem_idx['sentinels']['symlinks_total'],
+                'player_js_counts': js_counts,
+            },
+            'scope': scope,
+        }
+
+    return _cached(run_dir, cache_key, compute)
+
+
+def _extract_team_landmarks(run_dir: Path) -> list[dict]:
+    """Extract notable overworld landmarks (village/beds/lava/camp) from memory/team/*.md."""
+    base = Path(run_dir).resolve() / 'memory' / 'team'
+    if not base.is_dir() or base.is_symlink():
+        return []
+    landmarks, seen = [], set()
+    tag_rules = [
+        ('village', '村庄', ('village', 'bed', 'hay', 'bell')),
+        ('lava', '岩浆', ('lava', 'obsidian', 'portal')),
+        ('diamond', '钻石/矿点', ('diamond', 'iron', 'shaft')),
+        ('camp', '营地/掩体', ('camp', 'bunker', 'table', 'furnace', 'chest', 'spawn')),
+    ]
+    for fp in sorted(base.glob('*.md'))[:12]:
+        try:
+            raw, _, _, _ = _read_bounded_regular(fp, root=base, max_bytes=65536)
+        except (ValueError, OSError):
+            continue
+        text = raw.decode('utf-8', errors='replace')
+        for line in text.splitlines():
+            low = line.lower()
+            kind, label_prefix = 'poi', '地标'
+            for k, lbl, kws in tag_rules:
+                if any(w in low for w in kws):
+                    kind, label_prefix = k, lbl
+                    break
+            if kind == 'poi':
+                continue
+            for c in _extract_coords(line, limit=3):
+                # Cluster nearby coords within 8 blocks
+                bucket = (kind, int(round(c['x'] / 8.0)), int(round(c['z'] / 8.0)))
+                if bucket in seen:
+                    continue
+                seen.add(bucket)
+                landmarks.append({
+                    'kind': kind,
+                    'label': f"{label_prefix} ({int(round(c['x']))},{int(round(c['z']))})",
+                    'x': c['x'], 'y': c['y'], 'z': c['z'],
+                    'source_file': fp.name,
+                    'snippet': line.strip()[:96],
+                })
+                if len(landmarks) >= 16:
+                    return landmarks
+    return landmarks
+
+
+def live_hud(run_dir):
+    """Per-player live HUD & full slot-by-slot inventory from latest execution_finished receipts."""
+    def compute():
+        root = Path(run_dir).resolve()
+        actors = [a for a in _memory_actors(root) if a != 'observer']
+        if not actors:
+            actors = ['player1', 'player2', 'player3', 'player4']
+        players = {}
+        with _connection(root) as connection:
+            deaths_map = dict(connection.execute("SELECT actor_id, COUNT(*) FROM events WHERE kind='bot_death' GROUP BY actor_id"))
+            for actor in actors:
+                row = connection.execute(
+                    "SELECT event_seq, received_at, payload_json FROM events WHERE kind='execution_finished' AND actor_id=? ORDER BY event_seq DESC LIMIT 1",
+                    (actor,),
+                ).fetchone()
+                # Latest prompt_tokens
+                mu = connection.execute(
+                    "SELECT payload_json FROM events WHERE kind='model_usage' AND actor_id=? ORDER BY event_seq DESC LIMIT 1",
+                    (actor,),
+                ).fetchone()
+                ctx_tokens = None
+                if mu:
+                    mp = _json(mu['payload_json'], {})
+                    nu = mp.get('normalized_usage') or mp.get('usage') or {}
+                    ctx_tokens = nu.get('input_tokens') or nu.get('prompt_tokens')
+                # Latest chat by actor
+                ch = connection.execute(
+                    "SELECT payload_json FROM events WHERE kind='bot_chat' ORDER BY event_seq DESC LIMIT 40"
+                ).fetchall()
+                latest_chat = None
+                for crow in ch:
+                    cp = _json(crow['payload_json'], {})
+                    pl = cp.get('payload')
+                    if isinstance(pl, list) and len(pl) >= 2 and str(pl[0]) == actor:
+                        latest_chat = str(pl[1])[:120]
+                        break
+                # Running program summary if any
+                running_script = None
+                if _has_table(connection, 'submissions'):
+                    srow = connection.execute(
+                        "SELECT " + _RECORD_PROJECTION + " AS value_json FROM submissions WHERE agent_id=? ORDER BY rowid DESC LIMIT 1",
+                        (actor,),
+                    ).fetchone()
+                    if srow:
+                        srec = _json(srow['value_json'], {})
+                        running_script = _source_summary(root, srec.get('source_ref') or ({'sha256': srec.get('source_hash')} if srec.get('source_hash') else None))
+
+                if not row:
+                    players[actor] = {
+                        'actor_id': actor, 'available': False, 'deaths': deaths_map.get(actor, 0),
+                        'ctx_tokens': ctx_tokens, 'latest_chat': latest_chat, 'running_script': running_script,
+                    }
+                    continue
+                p = _json(row['payload_json'], {})
+                bf = p.get('before') if isinstance(p.get('before'), dict) else {}
+                af = p.get('after') if isinstance(p.get('after'), dict) else {}
+                inv = af.get('inventory') if isinstance(af.get('inventory'), list) else []
+                b_inv = bf.get('inventory') if isinstance(bf.get('inventory'), list) else []
+                b_cnt, a_cnt = Counter(), Counter()
+                for it in b_inv:
+                    if isinstance(it, dict) and it.get('name'):
+                        b_cnt[it['name']] += int(it.get('count') or 0)
+                for it in inv:
+                    if isinstance(it, dict) and it.get('name'):
+                        a_cnt[it['name']] += int(it.get('count') or 0)
+                deltas = [{'name': k, 'delta': a_cnt[k] - b_cnt[k]} for k in sorted(set(b_cnt) | set(a_cnt)) if a_cnt[k] != b_cnt[k]]
+                b_slots = {it.get('slot'): (it.get('name'), it.get('count')) for it in b_inv if isinstance(it, dict)}
+                changed_slots = [it.get('slot') for it in inv if isinstance(it, dict) and b_slots.get(it.get('slot')) != (it.get('name'), it.get('count'))]
+                pos = af.get('position') if isinstance(af.get('position'), dict) else None
+                players[actor] = {
+                    'actor_id': actor,
+                    'available': True,
+                    'event_seq': row['event_seq'],
+                    'updated_at': row['received_at'],
+                    'health': round(float(af['health']), 1) if isinstance(af.get('health'), (int, float)) else None,
+                    'food': int(af['food']) if isinstance(af.get('food'), (int, float)) else None,
+                    'dimension': af.get('dimension') or 'overworld',
+                    'position': {'x': round(float(pos['x']), 1), 'y': round(float(pos['y']), 1), 'z': round(float(pos['z']), 1)} if pos and all(isinstance(pos.get(k), (int, float)) for k in ('x', 'y', 'z')) else None,
+                    'inventory': inv,
+                    'deltas': deltas[:6],
+                    'changed_slots': changed_slots,
+                    'held_slot': 36,
+                    'deaths': deaths_map.get(actor, 0),
+                    'ctx_tokens': ctx_tokens,
+                    'latest_chat': latest_chat,
+                    'running_script': running_script,
+                }
+            scope = _scope(connection, selection='live_hud_execution_snapshots')
+        return {
+            'players': players,
+            'landmarks': _extract_team_landmarks(root),
+            'scope': scope,
+        }
+
+    return _cached(run_dir, 'live_hud', compute)

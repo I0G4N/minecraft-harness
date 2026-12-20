@@ -405,3 +405,86 @@ class WorldImageCacheTests(unittest.TestCase):
             self.assertTrue(payload['completeness']['display_prices_active'])
             self.assertEqual(payload['costs']['cost_source'], 'display_prices')
             self.assertAlmostEqual(payload['costs']['cost_usd'], 0.30, places=9)
+
+    def test_v2_readonly_apis_mojang_textures_and_viewer_proxy_csp_isolation(self):
+        # Set up a team memory file and mock viewers in status provider
+        one = make_run(self.root, 'one')
+        team_dir = one / 'memory' / 'team'
+        team_dir.mkdir(parents=True)
+        (team_dir / 'plan.md').write_text('# Plan\nPortal (40, 64, 50)\n', encoding='utf-8')
+        server = create_dashboard(
+            self.root, 0,
+            lambda path: {'status': 'running', 'supervisor_active': False, 'viewers': {'player1': 34141}},
+            lambda path, cmd: 'queued',
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def req(route, headers=None):
+                conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=15)
+                try:
+                    conn.request('GET', route, headers=headers or {})
+                    resp = conn.getresponse()
+                    return resp.status, dict(resp.getheaders()), resp.read()
+                finally:
+                    conn.close()
+
+            # Strict DENY preserved on /
+            code, hdrs, _ = req('/?run=one')
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs['X-Frame-Options'], 'DENY')
+            self.assertIn("frame-ancestors 'none'", hdrs['Content-Security-Policy'])
+
+            # New read-only API endpoints
+            for ep in ['/api/memory?run=one', '/api/llm-health?run=one', '/api/live-hud?run=one', '/api/observer/notes?run=one']:
+                c, _, b = req(ep)
+                self.assertEqual(c, 200, ep)
+                self.assertIsInstance(json.loads(b), dict)
+
+            c, _, b = req('/api/memory/file?run=one&scope=team&path=plan.md')
+            self.assertEqual(c, 200)
+            self.assertIn('Portal', json.loads(b)['content'])
+            self.assertEqual(req('/api/memory/file?run=one&scope=team&path=../manifest.json')[0], 400)
+
+            # Viewer proxy HTML + shared /viewer-assets/* (including large gzipped worker.js & blocksStates)
+            vc, vhdrs, vbody = req('/viewer-proxy/player1/?run=one')
+            self.assertEqual(vc, 200)
+            self.assertEqual(vhdrs['X-Frame-Options'], 'SAMEORIGIN')
+            self.assertIn("frame-ancestors 'self'", vhdrs['Content-Security-Policy'])
+            self.assertIn("connect-src 'self' ws://127.0.0.1:* ws://localhost:*;", vhdrs['Content-Security-Policy'])
+            self.assertNotIn("ws://[::1]:*", vhdrs['Content-Security-Policy'])
+            self.assertIn(b'/viewer-client.js', vbody)
+            self.assertIn(b'/viewer-assets/index.js', vbody)
+            self.assertEqual(req('/viewer-proxy/unknown/?run=one')[0], 404)
+
+            ic, _, ibody = req('/viewer-assets/index.js')
+            if ic == 200:
+                self.assertIn(b'__MC_VIEWER_BOOT__', ibody)
+                self.assertIn(b'Vec3:', ibody)
+                self.assertIn(b'/viewer-assets/worker.js', ibody)
+                self.assertIn(b'constructor(t,e=1)', ibody)
+                wc, whdrs, wbody = req('/viewer-assets/worker.js', headers={'Accept-Encoding': 'gzip'})
+                self.assertEqual(wc, 200)
+                self.assertEqual(whdrs.get('Content-Encoding'), 'gzip')
+                self.assertLess(len(wbody), 6 * 1024 * 1024)
+                bc, bhdrs, bbody = req('/viewer-assets/blocksStates/1.20.1.json', headers={'Accept-Encoding': 'gzip'})
+                self.assertEqual(bc, 200)
+                self.assertEqual(bhdrs.get('Content-Encoding'), 'gzip')
+                self.assertIn(b'"', gzip.decompress(bbody)[:64])
+                txc, _, txbody = req('/viewer-assets/textures/1.20.1.png')
+                self.assertEqual(txc, 200)
+                self.assertTrue(txbody.startswith(b'\x89PNG'))
+                pc, _, _ = req('/viewer-proxy/player1/blocksStates/1.20.1.json', headers={'Accept-Encoding': 'gzip'})
+                self.assertEqual(pc, 200)
+            self.assertIn(req('/viewer-assets/../dashboard.py')[0], (400, 404))
+
+            # Mojang 1.20.1 texture route & traversal guard
+            tc, thdrs, tpng = req('/mc-textures/items/diamond_pickaxe.png')
+            if tc == 200:
+                self.assertTrue(thdrs['Content-Type'].startswith('image/png'))
+                self.assertTrue(tpng.startswith(b'\x89PNG'))
+            self.assertIn(req('/mc-textures/../../etc/passwd')[0], (400, 404))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)

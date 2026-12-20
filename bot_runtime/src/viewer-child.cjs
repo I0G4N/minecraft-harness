@@ -20,6 +20,7 @@ const chunks = new Map();
 const sockets = new Set();
 const views = new Map();
 let latest = { pos: new Vec3(0, 64, 0), yaw: 0, pitch: 0 };
+let latestHud = null;
 let stopping = false;
 
 function send(message) {
@@ -52,7 +53,10 @@ if (customIndex) app.get(['/', '/index.html'], (request, response) => response.t
 app.get('/health', (request, response) => response.json({ ok: true, uptime_s: Math.round(process.uptime()) }));
 setupRoutes(app, '');
 const server = http.createServer(app);
-const io = require('socket.io')(server, { path: '/socket.io' });
+const io = require('socket.io')(server, {
+  path: '/socket.io',
+  perMessageDeflate: { threshold: 512 },
+});
 
 function positionPacket() {
   const packet = { pos: { x: latest.pos.x, y: latest.pos.y, z: latest.pos.z }, yaw: latest.yaw, addMesh: true };
@@ -67,6 +71,7 @@ io.on('connection', (socket) => {
   views.set(socket, view);
   view.init(latest.pos).catch((error) => send({ type: 'viewer_warning', error: String(error?.message || error).slice(0, 500) }));
   socket.emit('position', positionPacket());
+  if (latestHud) socket.emit('hud', latestHud);
   socket.on('disconnect', () => { sockets.delete(socket); views.delete(socket); });
 });
 
@@ -97,6 +102,9 @@ function handleMessage(message) {
     broadcast({ type: 'entity', payload: message.entity });
   } else if (message.type === 'blockUpdate') {
     broadcast({ type: 'blockUpdate', payload: message.block });
+  } else if (message.type === 'hud') {
+    latestHud = message.hud || null;
+    if (latestHud) broadcast({ type: 'hud', payload: latestHud });
   } else if (message.type === 'shutdown') {
     close();
   }

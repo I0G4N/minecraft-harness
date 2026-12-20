@@ -1283,6 +1283,8 @@ function setupViewer() {
   let viewerLastHeartbeat = Date.now();
   let viewerRestartTimer = null;
   let viewerPositionAt = 0;
+  let viewerHudAt = 0;
+  let viewerSwingCount = 0;
   let viewerVersion = null;
   let repaintTimer = null;
   const viewerEntityAt = new Map();
@@ -1337,6 +1339,46 @@ function setupViewer() {
     viewerEntityAt.set(entity.id, now);
     if (viewerEntityAt.size > 256) viewerEntityAt.delete(viewerEntityAt.keys().next().value);
     viewerSend({ type: 'entity', entity: { id: entity.id, name: entity.name, pos: { x: entity.position.x, y: entity.position.y, z: entity.position.z }, width: entity.width, height: entity.height, username: entity.username } });
+  }
+  function viewerHud(force = false) {
+    if (!bot || !viewerThread) return;
+    const now = Date.now();
+    if (!force && now - viewerHudAt < 250) return;
+    viewerHudAt = now;
+    try {
+      const items = bot.inventory?.items?.().map((it) => ({ name: it.name, count: it.count, slot: it.slot })) ?? [];
+      const held = bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count, slot: bot.heldItem.slot } : null;
+      let openWindow = null;
+      if (bot.currentWindow && bot.currentWindow !== bot.inventory) {
+        const win = bot.currentWindow;
+        const cap = Math.min(54, Number(win.inventoryStart ?? win.slots?.length ?? 0) || 0);
+        const winSlots = [];
+        for (let idx = 0; idx < cap; idx++) {
+          const s = win.slots?.[idx];
+          winSlots.push({ slot: idx, item: s ? { name: s.name, count: s.count } : null });
+        }
+        openWindow = {
+          type: String(win.type ?? 'container'),
+          title: typeof win.title === 'string' ? win.title.slice(0, 80) : String(win.type ?? 'container'),
+          slots: winSlots,
+        };
+      }
+      viewerSend({
+        type: 'hud',
+        hud: {
+          health: typeof bot.health === 'number' ? Math.round(bot.health * 10) / 10 : null,
+          food: typeof bot.food === 'number' ? Math.round(bot.food) : null,
+          dimension: bot.game?.dimension ?? 'overworld',
+          xpLevel: typeof bot.experience?.level === 'number' ? bot.experience.level : 0,
+          xpProgress: typeof bot.experience?.progress === 'number' ? bot.experience.progress : 0,
+          quickBarSlot: typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0,
+          heldItem: held,
+          swingCount: viewerSwingCount,
+          inventory: items,
+          openWindow,
+        },
+      });
+    } catch { /* read-only HUD telemetry must never impact bot */ }
   }
   function viewerBlockUpdate(oldBlock, newBlock) {
     if (!newBlock || !newBlock.position) return;
@@ -1447,6 +1489,19 @@ function setupViewer() {
     addViewerListener('entityMoved', viewerEntity);
     addViewerListener('entityGone', (entity) => viewerSend({ type: 'entity', entity: { id: entity.id, delete: true } }));
     addViewerListener('blockUpdate', viewerBlockUpdate);
+    addViewerListener('health', () => viewerHud());
+    addViewerListener('heldItemChanged', () => viewerHud(true));
+    addViewerListener('windowOpen', () => viewerHud(true));
+    addViewerListener('windowClose', () => viewerHud(true));
+    addViewerListener('entitySwingArm', (entity) => {
+      if (entity && bot?.entity && entity.id === bot.entity.id) { viewerSwingCount += 1; viewerHud(); }
+    });
+    if (client?.inventory?.on) {
+      const onSlot = () => { if (client === bot) viewerHud(); };
+      client.inventory.on('updateSlot', onSlot);
+      viewerClientDisposers.push(() => { try { client.inventory.removeListener('updateSlot', onSlot); } catch {} });
+    }
+    viewerHud(true);
     // The new client is already spawned when the worker installs it; request a
     // fresh repaint shortly after chunks start decoding.
     scheduleRepaint(50);

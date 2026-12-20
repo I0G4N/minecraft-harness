@@ -22,10 +22,11 @@
       <div class="nav-group">
         <div class="nav-section-label">运行</div>
         <nav class="nav-list" aria-label="运行">
-          <a href="#overview" data-view="overview" class="nav-item active" aria-current="page"><img class="nav-icon" src="/ui-assets/map.png" alt="" width="20" height="20" aria-hidden="true"><span>实验总览</span><span class="nav-key">⌘ 1</span></a>
+          <a href="#overview" data-view="overview" class="nav-item active" aria-current="page"><img class="nav-icon" src="/ui-assets/map.png" alt="" width="20" height="20" aria-hidden="true"><span>实验总览</span><span class="nav-key">Alt 1</span></a>
           <a href="#events" data-view="events" class="nav-item"><img class="nav-icon" src="/ui-assets/clock.png" alt="" width="20" height="20" aria-hidden="true"><span>事件时间线</span><span id="nav-event-count" class="nav-count">—</span></a>
           <a href="#programs" data-view="programs" class="nav-item"><img class="nav-icon" src="/ui-assets/redstone.png" alt="" width="20" height="20" aria-hidden="true"><span>程序与任务</span></a>
           <a href="#chat" data-view="chat" class="nav-item"><img class="nav-icon" src="/ui-assets/writable_book.png" alt="" width="20" height="20" aria-hidden="true"><span>协作聊天</span></a>
+          <a href="#memory" data-view="memory" class="nav-item"><img class="nav-icon" src="/ui-assets/bookshelf.png" alt="" width="20" height="20" aria-hidden="true"><span>记忆文件</span><span id="nav-memory-count" class="nav-count">—</span></a>
         </nav>
       </div>
       <div class="nav-group">
@@ -33,28 +34,28 @@
         <nav class="nav-list" aria-label="证据与审计">
           <a href="#evidence" data-view="evidence" class="nav-item"><img class="nav-icon" src="/ui-assets/spyglass.png" alt="" width="20" height="20" aria-hidden="true"><span>证据与评估</span></a>
           <a href="#observer" data-view="observer" class="nav-item"><img class="nav-icon" src="/ui-assets/ender_eye.png" alt="" width="20" height="20" aria-hidden="true"><span>Observer 审阅</span></a>
-          <a href="#resources" data-view="resources" class="nav-item"><img class="nav-icon" src="/ui-assets/gold_ingot.png" alt="" width="20" height="20" aria-hidden="true"><span>资源与费用</span></a>
+          <a href="#resources" data-view="resources" class="nav-item"><img class="nav-icon" src="/ui-assets/gold_ingot.png" alt="" width="20" height="20" aria-hidden="true"><span>资源与 LLM</span></a>
         </nav>
       </div>
       <div class="nav-group">
         <div class="nav-section-label">观察工具</div>
         <nav class="nav-list" aria-label="观察工具">
           <a href="#figures" data-view="figures" class="nav-item"><img class="nav-icon" src="/ui-assets/painting.png" alt="" width="20" height="20" aria-hidden="true"><span>论文图表</span></a>
-          <a href="#live" data-view="live" class="nav-item"><img class="nav-icon" src="/ui-assets/ender_pearl.png" alt="" width="20" height="20" aria-hidden="true"><span>实时第一视角</span></a>
+          <a href="#live" data-view="live" class="nav-item"><img class="nav-icon" src="/ui-assets/ender_pearl.png" alt="" width="20" height="20" aria-hidden="true"><span>实时视角</span></a>
         </nav>
       </div>
     </div>
     <div class="sidebar-footer">
       <div class="operator-note"><span class="operator-dot"></span><div><strong>操作者视角</strong><small>只读观测 · 操作需要确认</small></div></div>
-      <button id="control-open" class="sidebar-control"><img class="nav-icon" src="/ui-assets/lever.png" alt="" width="18" height="18" aria-hidden="true">实验控制<span>↗</span></button>
+      <button id="control-open" type="button" class="sidebar-control"><img class="nav-icon" src="/ui-assets/lever.png" alt="" width="18" height="18" aria-hidden="true">实验控制<span>↗</span></button>
       <div class="sidebar-version">HARNESS / LOCAL OBSERVATORY</div>
     </div>
   </aside>
 
   <div class="workspace">
     <header class="topbar">
-      <div class="topbar-left"><button id="nav-toggle" class="icon-button" aria-label="收起或展开导航" aria-expanded="true" title="收起/展开导航"><svg viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/></svg></button><span class="breadcrumb">实验工作空间</span><span class="breadcrumb-slash">/</span><label class="run-select-wrap"><span class="sr-only">选择实验运行</span><select id="run-select" aria-label="选择实验运行"><option value="">当前实验</option></select></label></div>
-      <div class="topbar-actions"><span id="connection" class="connection"><span class="status-dot"></span><span>连接中</span></span><button id="poll-toggle" class="button button-quiet" aria-pressed="false" title="仅暂停页面刷新，不影响实验"><svg viewBox="0 0 20 20"><path d="M7 4v12M13 4v12"/></svg><span>暂停刷新</span></button><button id="refresh" class="icon-button" aria-label="立即刷新"><svg viewBox="0 0 20 20"><path d="M16 7a6 6 0 1 0 0 6M16 3v4h-4"/></svg></button></div>
+      <div class="topbar-left"><button id="nav-toggle" type="button" class="icon-button" aria-label="收起或展开导航" aria-expanded="true" title="收起/展开导航"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/></svg></button><span class="breadcrumb">实验工作空间</span><span class="breadcrumb-slash">/</span><label class="run-select-wrap"><span class="sr-only">选择实验运行</span><select id="run-select" aria-label="选择实验运行"><option value="">当前实验</option></select></label></div>
+      <div class="topbar-actions"><span id="connection" class="connection"><span class="status-dot"></span><span>连接中</span></span><button id="poll-toggle" type="button" class="button button-quiet" aria-pressed="false" title="仅暂停页面刷新，不影响实验"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 4v12M13 4v12"/></svg><span>暂停刷新</span></button><button id="refresh" type="button" class="icon-button" aria-label="立即刷新"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M16 7a6 6 0 1 0 0 6M16 3v4h-4"/></svg></button></div>
     </header>
 
     <section id="run-hud" class="run-hud" aria-label="运行摘要">
@@ -63,16 +64,18 @@
         <div class="hud-item"><span>运行时长</span><strong id="hud-time">—</strong></div>
         <div class="hud-item"><span>程序</span><strong id="hud-programs">—</strong></div>
         <div class="hud-item"><span>模型 / 费用</span><strong id="hud-model">—</strong></div>
+        <div class="hud-item"><span>上下文 / 缓存</span><strong id="hud-ctx">—</strong></div>
         <div class="hud-item"><span>Observer</span><strong id="hud-observer">—</strong></div>
       </div>
       <div class="hud-actions">
         <button id="hud-control" type="button" class="button button-secondary"><img class="nav-icon" src="/ui-assets/lever.png" alt="" width="16" height="16" aria-hidden="true">实验控制</button>
+        <a class="button button-secondary" href="#memory"><img class="nav-icon" src="/ui-assets/bookshelf.png" alt="" width="16" height="16" aria-hidden="true">记忆</a>
         <a class="button button-secondary" href="#live"><img class="nav-icon" src="/ui-assets/ender_pearl.png" alt="" width="16" height="16" aria-hidden="true">实时视角</a>
       </div>
     </section>
 
     <main id="main" tabindex="-1">
-      <div id="error-banner" class="notice notice-error" role="alert" hidden><span id="error-message"></span><button id="error-dismiss" class="text-button">关闭</button></div>
+      <div id="error-banner" class="notice notice-error" role="alert" hidden><span id="error-message"></span><button id="error-dismiss" type="button" class="text-button">关闭</button></div>
       <div class="page-heading"><div class="page-heading-main"><span id="page-icon" class="mc-page-icon" aria-hidden="true"></span><div><div class="eyebrow">EXPERIMENT OBSERVATORY</div><h1 id="page-title">实验总览</h1><p id="page-description">在同一处查看运行状态、协作过程与可核验证据。</p></div></div><div class="heading-meta"><span id="run-status" class="badge neutral">等待数据</span><span id="profile-badge" class="badge outline" hidden></span><span id="diagnostic-badge" class="badge warning" hidden>诊断运行</span><span id="last-updated">尚未同步</span></div></div>
       <div id="scope-banner" class="scope-banner"><span class="scope-icon">i</span><span id="scope-text">未知值显示为「未知」；页面刷新不会触发实验操作。</span></div>
 
@@ -81,56 +84,216 @@
         <nav class="quick-nav" aria-label="快速入口">
           <a class="quick-link" href="#events"><img src="/ui-assets/clock.png" alt="" width="18" height="18"><span>事件时间线</span></a>
           <a class="quick-link" href="#programs"><img src="/ui-assets/redstone.png" alt="" width="18" height="18"><span>程序与任务</span></a>
-          <a class="quick-link" href="#evidence"><img src="/ui-assets/spyglass.png" alt="" width="18" height="18"><span>证据与评估</span></a>
           <a class="quick-link" href="#chat"><img src="/ui-assets/writable_book.png" alt="" width="18" height="18"><span>协作聊天</span></a>
+          <a class="quick-link" href="#memory"><img src="/ui-assets/bookshelf.png" alt="" width="18" height="18"><span>记忆文件</span></a>
+          <a class="quick-link" href="#evidence"><img src="/ui-assets/spyglass.png" alt="" width="18" height="18"><span>证据与评估</span></a>
+          <a class="quick-link" href="#resources"><img src="/ui-assets/gold_ingot.png" alt="" width="18" height="18"><span>资源与 LLM</span></a>
           <a class="quick-link" href="#figures"><img src="/ui-assets/painting.png" alt="" width="18" height="18"><span>论文图表</span></a>
-          <a class="quick-link" href="#live"><img src="/ui-assets/ender_pearl.png" alt="" width="18" height="18"><span>实时第一视角</span></a>
+          <a class="quick-link" href="#live"><img src="/ui-assets/ender_pearl.png" alt="" width="18" height="18"><span>实时视角</span></a>
         </nav>
+        <section class="card overview-progress-card">
+          <div class="card-heading">
+            <div><h2>十三步依赖进度</h2><p id="overview-progress-sub">来自服务端日志与世界快照的客观里程碑</p></div>
+            <button type="button" class="text-button" data-go="figures">打开论文图表 <span>↗</span></button>
+          </div>
+          <div id="overview-stages" class="stage-hotbar"></div>
+        </section>
         <div class="overview-primary">
-          <section class="card activity-card"><div class="card-heading"><div><h2>运行活动</h2><p>Supervisor 内存与采样状态</p></div><span id="activity-label" class="subtle">等待采样</span></div><div class="chart-legend"><span><i class="legend-dot green"></i>Python RSS</span><span id="activity-current" class="chart-current">— <small>MiB</small></span></div><div class="chart-wrap"><canvas id="overview-chart" aria-label="Supervisor Python 内存趋势，单位MiB" role="img"></canvas><div id="overview-chart-empty" class="chart-empty">尚无资源采样</div></div><div class="chart-footer"><span id="chart-range">资源采样来自持久事件</span><span>点间连线仅作阅读辅助</span></div></section>
-          <section class="card health-card"><div class="card-heading"><div><h2>运行健康</h2><p>基础设施与证据的独立状态</p></div><span id="health-indicator" class="mini-indicator"></span></div><div id="health-items" class="health-list"></div><div id="health-footnote" class="card-footnote">框架运行状态与游戏任务成败分别记录。</div></section>
+          <section class="card activity-card"><div class="card-heading"><div><h2>运行活动</h2><p>Supervisor 内存趋势（Book &amp; Quill 羊皮纸视图）</p></div><span id="activity-label" class="subtle">等待采样</span></div><div class="chart-legend"><span><i class="legend-dot green"></i>Python RSS</span><span id="activity-current" class="chart-current">— <small>MiB</small></span></div><div class="chart-wrap mc-parchment-plot"><canvas id="overview-chart" aria-label="Supervisor Python 内存趋势，单位MiB" role="img"></canvas><div id="overview-chart-empty" class="chart-empty">尚无资源采样</div></div><div class="chart-footer"><span id="chart-range">资源采样来自持久事件</span><span>点击右侧「资源与 LLM」查看 112K 上下文锯齿</span></div></section>
+          <section class="card health-card"><div class="card-heading"><div><h2>运行健康</h2><p>基础设施、记忆与证据的独立状态（点击跳转）</p></div><span id="health-indicator" class="mini-indicator"></span></div><div id="health-items" class="health-list"></div><div id="health-footnote" class="card-footnote">框架运行状态与游戏任务成败分别记录。</div></section>
         </div>
-        <div class="overview-secondary"><section class="card"><div class="card-heading"><div><h2>参与者</h2><p>已记录的执行活动与模型调用</p></div><button class="text-button" data-go="programs">查看执行 <span>↗</span></button></div><div class="table-scroll"><table><thead><tr><th>参与者</th><th>程序</th><th>模型调用</th><th>当前状态</th></tr></thead><tbody id="actors-table"></tbody></table></div></section><section class="card"><div class="card-heading"><div><h2>最近动态</h2><p>来自可信持久事件账本</p></div><button class="text-button" data-go="events">全部事件 <span>↗</span></button></div><div id="recent-activity" class="activity-feed"></div></section></div>
+        <div class="overview-secondary">
+          <section class="card"><div class="card-heading"><div><h2>参与者实况</h2><p>实时生命/饥饿/位置、程序提交与模型调用</p></div><button type="button" class="text-button" data-go="live">打开实时视角 <span>↗</span></button></div><div class="table-scroll"><table><thead><tr><th scope="col">参与者</th><th scope="col">程序 / 死亡</th><th scope="col">模型调用</th><th scope="col">当前状态</th></tr></thead><tbody id="actors-table"></tbody></table></div></section>
+          <section class="card"><div class="card-heading"><div><h2>最近关键动态</h2><p>来自可信持久事件账本</p></div><button type="button" class="text-button" data-go="events">全部事件 <span>↗</span></button></div><div id="recent-activity" class="activity-feed"></div></section>
+        </div>
         <section class="card metadata-card"><div class="card-heading"><div><h2>实验信息</h2><p>本次运行的条件与数据边界</p></div><span class="badge outline">OPERATOR ONLY</span></div><dl id="run-metadata" class="metadata-grid"></dl></section>
       </section>
 
       <section data-panel="events" id="panel-events" class="view-panel" hidden>
-        <form id="events-filter" class="filter-bar"><label>参与者<select name="actor" class="actor-select"><option value="">全部参与者</option></select></label><label>类别<select name="category"><option value="all">全部类别</option><option value="program">程序</option><option value="job">后台任务</option><option value="chat">聊天</option><option value="model">模型调用</option><option value="observer">Observer</option><option value="evidence">证据与世界</option><option value="control">操作者控制</option><option value="system">系统</option></select></label><label>级别<select name="severity"><option value="">全部级别</option><option value="error">错误</option><option value="warning">警告</option><option value="info">信息</option></select></label><label class="filter-search">搜索<input name="q" placeholder="事件类型、内容或执行 ID" autocomplete="off" maxlength="256"></label><button class="button button-primary" type="submit">应用筛选</button><button class="button button-quiet" type="reset">重置</button><label class="follow-toggle"><input id="events-follow" type="checkbox" checked>实时跟随</label></form>
-        <section class="card table-card"><div class="table-caption"><span id="events-count">正在读取事件</span><span class="subtle">点击行查看详情与关联产物</span></div><div class="table-scroll"><table class="interactive-table"><thead><tr><th class="seq-column">序号 / 时间</th><th>参与者</th><th>事件</th><th>内容摘要</th><th>来源</th><th></th></tr></thead><tbody id="events-table"></tbody></table></div><div class="pagination"><span id="events-scope" class="subtle"></span><button id="events-more" class="button button-secondary">加载更早事件</button></div></section>
+        <div class="section-toolbar">
+          <div id="events-presets" class="segmented" role="tablist" aria-label="事件预设过滤">
+            <button type="button" role="tab" aria-selected="true" data-event-preset="signal">关键事件</button>
+            <button type="button" role="tab" aria-selected="false" data-event-preset="compaction">压缩·思考</button>
+            <button type="button" role="tab" aria-selected="false" data-event-preset="reset">重置·告警</button>
+            <button type="button" role="tab" aria-selected="false" data-event-preset="all">全部原始</button>
+          </div>
+          <div class="toolbar-right">
+            <button id="events-pending-btn" type="button" class="button button-primary" hidden>+0 条新事件</button>
+            <span class="toolbar-note">支持输入 #序号 直达 · 详情抽屉支持 ↑ / ↓ 切换</span>
+          </div>
+        </div>
+        <form id="events-filter" class="filter-bar"><label>参与者<select name="actor" class="actor-select"><option value="">全部参与者</option></select></label><label>类别<select name="category"><option value="all">全部类别</option><option value="program">程序</option><option value="job">后台任务</option><option value="chat">聊天</option><option value="model">模型调用</option><option value="observer">Observer</option><option value="evidence">证据与世界</option><option value="control">操作者控制</option><option value="system">系统</option></select></label><label>级别<select name="severity"><option value="">全部级别</option><option value="error">错误</option><option value="warning">警告</option><option value="info">信息</option></select></label><label class="filter-search">搜索<input name="q" placeholder="事件类型、内容、执行 ID 或 #序号" autocomplete="off" maxlength="256"></label><button class="button button-primary" type="submit">应用筛选</button><button class="button button-quiet" type="reset">重置</button><label class="follow-toggle"><input id="events-follow" type="checkbox" checked>实时提示</label></form>
+        <section class="card table-card"><div class="table-caption"><span id="events-count">正在读取事件</span><span class="subtle">点击行查看详情与关联产物</span></div><div class="table-scroll"><table class="interactive-table"><thead><tr><th scope="col" class="seq-column">序号 / 时间</th><th scope="col">参与者</th><th scope="col">事件</th><th scope="col">内容摘要</th><th scope="col">来源</th><th scope="col"></th></tr></thead><tbody id="events-table"></tbody></table></div><div class="pagination"><span id="events-scope" class="subtle"></span><button id="events-more" type="button" class="button button-secondary">加载更早事件</button></div></section>
       </section>
 
       <section data-panel="programs" id="panel-programs" class="view-panel" hidden>
-        <div class="section-toolbar"><div class="segmented" role="tablist" aria-label="执行类型"><button id="program-tab" role="tab" aria-selected="true" data-program-tab="programs">前台程序<span id="program-count"></span></button><button id="job-tab" role="tab" aria-selected="false" data-program-tab="jobs">后台任务<span id="job-count"></span></button></div><p class="toolbar-note">等待结束不等于取消 · 恢复后不会自动重放动作</p></div>
-        <form id="programs-filter" class="filter-bar"><label>参与者<select name="actor" class="actor-select"><option value="">全部参与者</option></select></label><label>状态<select name="status"><option value="">全部状态</option><option value="running">运行中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="timed_out">超时</option><option value="cancelled">已取消</option><option value="interrupted">基础设施中断</option></select></label><button class="button button-primary" type="submit">应用筛选</button><button class="button button-quiet" type="reset">重置</button></form>
-        <section class="card table-card"><div class="table-caption"><span id="programs-caption">程序执行记录</span><span class="subtle">源码与回执保存在原始产物中</span></div><div class="table-scroll"><table class="interactive-table"><thead id="programs-head"></thead><tbody id="programs-table"></tbody></table></div><div class="pagination"><span id="programs-scope" class="subtle"></span><button id="programs-more" class="button button-secondary">加载更多记录</button></div></section>
+        <div class="section-toolbar">
+          <div class="segmented" role="tablist" aria-label="执行类型">
+            <button id="program-tab" type="button" role="tab" aria-selected="true" data-program-tab="programs">前台程序<span id="program-count"></span></button>
+            <button id="job-tab" type="button" role="tab" aria-selected="false" data-program-tab="jobs">后台任务<span id="job-count"></span></button>
+          </div>
+          <div id="program-quick" class="segmented" role="group" aria-label="状态快捷筛选">
+            <button type="button" data-program-quick="" aria-pressed="true">全部</button>
+            <button type="button" data-program-quick="running" aria-pressed="false">运行中</button>
+            <button type="button" data-program-quick="issues" aria-pressed="false">仅看异常</button>
+          </div>
+        </div>
+        <form id="programs-filter" class="filter-bar"><label>参与者<select name="actor" class="actor-select"><option value="">全部参与者</option></select></label><label>状态<select name="status"><option value="">全部状态</option><option value="issues">仅看异常（失败/超时/中断）</option><option value="running">运行中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="timed_out">超时</option><option value="cancelled">已取消</option><option value="interrupted">基础设施中断</option></select></label><label class="filter-search">搜索<input name="q" placeholder="源码摘要、报错关键字或执行 ID" autocomplete="off" maxlength="256"></label><button class="button button-primary" type="submit">应用筛选</button><button class="button button-quiet" type="reset">重置</button></form>
+        <section class="card table-card"><div class="table-caption"><span id="programs-caption">程序执行记录</span><span class="subtle">行内展示源码摘要与故障标签 · 点击查看完整源码与回执</span></div><div class="table-scroll"><table class="interactive-table"><thead id="programs-head"></thead><tbody id="programs-table"></tbody></table></div><div class="pagination"><span id="programs-scope" class="subtle"></span><button id="programs-more" type="button" class="button button-secondary">加载更多记录</button></div></section>
       </section>
 
       <section data-panel="chat" id="panel-chat" class="view-panel" hidden>
-        <form id="chat-filter" class="filter-bar"><label>发言者<select name="actor" class="actor-select"><option value="">全部参与者</option></select></label><label class="filter-search">搜索<input name="q" placeholder="检索聊天内容" autocomplete="off" maxlength="256"></label><button class="button button-primary" type="submit">应用筛选</button><button class="button button-quiet" type="reset">重置</button></form>
-        <div class="chat-layout"><section class="card chat-card"><div class="card-heading"><div><h2>协作对话</h2><p id="chat-caption">服务器聊天与客户端投递会标明各自来源</p></div><span class="badge outline">消息记录</span></div><div id="chat-feed" class="chat-feed"></div><div class="pagination"><span id="chat-scope" class="subtle"></span><button id="chat-more" class="button button-secondary">加载更早消息</button></div></section><aside class="card context-card"><h3>如何阅读聊天数据</h3><p>服务器记录可核验消息发生；客户端回调可能包含面向不同接收者的重复投递。</p><div class="source-key"><span class="badge good">服务端核验</span><p>来源为已登记的服务器证据。</p><span class="badge neutral">客户端观察</span><p>用于辅助核对，不独立证明任务成功。</p></div><div class="context-divider"></div><p>协调、救援、坐标等标签来自固定词法规则，多标签可并存，不表示因果判断。</p><div id="chat-labels" class="tag-list"></div></aside></div>
+        <form id="chat-filter" class="filter-bar">
+          <label>发言者<select name="actor" class="actor-select"><option value="">全部参与者</option></select></label>
+          <label class="filter-search">搜索<input name="q" placeholder="检索聊天内容或坐标" autocomplete="off" maxlength="256"></label>
+          <div class="segmented" role="group" aria-label="排序顺序">
+            <button type="button" data-chat-order="desc" aria-pressed="true">最新优先</button>
+            <button type="button" data-chat-order="asc" aria-pressed="false">时间正序</button>
+          </div>
+          <button class="button button-primary" type="submit">应用筛选</button>
+          <button class="button button-quiet" type="reset">重置</button>
+        </form>
+        <div id="chat-active-label-wrap" class="chat-active-filter" hidden><span>当前标签筛选：</span><strong id="chat-active-label-text"></strong><button id="chat-clear-label" type="button" class="text-button">清除 ×</button></div>
+        <div class="chat-layout">
+          <section class="card chat-card"><div class="card-heading"><div><h2>协作对话</h2><p id="chat-caption">服务器聊天与客户端投递会标明各自来源</p></div><span id="chat-unique-badge" class="badge outline">消息记录</span></div><div id="chat-feed" class="chat-feed"></div><div class="pagination"><span id="chat-scope" class="subtle"></span><button id="chat-more" type="button" class="button button-secondary">加载更早消息</button></div></section>
+          <aside class="card context-card">
+            <h3>投递卫生 &amp; 活跃分布</h3>
+            <div id="chat-hygiene" class="chat-hygiene"></div>
+            <div class="context-divider"></div>
+            <h3>标签筛选（点击过滤）</h3>
+            <p>协调、救援、坐标等标签来自固定词法规则，点击可即时筛选当前消息流。</p>
+            <div id="chat-labels" class="tag-list"></div>
+            <div class="context-divider"></div>
+            <h3>如何阅读聊天数据</h3>
+            <div class="source-key"><span class="badge good">服务端核验</span><p>来源为已登记的服务器证据。</p><span class="badge neutral">客户端观察</span><p>用于辅助核对，重复投递可展开核查接收者。</p></div>
+          </aside>
+        </div>
+      </section>
+
+      <section data-panel="memory" id="panel-memory" class="view-panel" hidden>
+        <div id="memory-sentinels" class="metric-grid" aria-label="记忆文件系统哨兵"></div>
+        <form id="memory-filter" class="filter-bar">
+          <label class="filter-search">实时检索记忆<input id="mem-search" name="q" placeholder="按文件名、关键词或坐标（如 obsidian / portal / 55）检索全部团队与私有记忆" autocomplete="off" maxlength="256"></label>
+          <button class="button button-primary" type="submit">检索</button>
+          <button id="mem-search-clear" class="button button-quiet" type="button">清空</button>
+          <span id="mem-sync-status" class="subtle">每 5 秒自动只读刷新</span>
+        </form>
+        <div class="memory-layout">
+          <aside class="card memory-tree-card">
+            <div class="card-heading"><div><h2>记忆书架</h2><p>只读遍历 memory/team 与各 Agent 私有目录</p></div><span id="mem-total-badge" class="badge outline">—</span></div>
+            <div id="memory-tree" class="memory-tree"></div>
+          </aside>
+          <section class="mc-book-card memory-reader-card">
+            <div class="mc-book-head">
+              <div>
+                <div class="eyebrow mem-eyebrow">BOOK &amp; QUILL · READ ONLY</div>
+                <h2 id="mem-file-title">请从左侧选择记忆文件</h2>
+                <p id="mem-file-meta">支持实时滚动追踪、Pi 50KB 截断水位监控与坐标一键跳转 3D 地图</p>
+              </div>
+              <div class="mem-head-actions">
+                <button id="mem-diff-btn" type="button" class="button button-secondary" aria-pressed="false" disabled>查看最近变动</button>
+                <button id="mem-copy-btn" type="button" class="button button-secondary" disabled>复制路径</button>
+              </div>
+            </div>
+            <div id="mem-pi-bar-wrap" class="mem-pi-bar-wrap" hidden>
+              <span id="mem-pi-label">Pi 读取水位</span>
+              <div class="progress-track"><div id="mem-pi-fill" class="progress-fill"></div></div>
+              <span id="mem-sha-label" class="mono"></span>
+            </div>
+            <div id="mem-coords" class="mem-coords" hidden></div>
+            <div id="mem-reader" class="mem-reader"><div class="empty-state"><div class="empty-symbol">✎</div><strong>选择一个记忆文件开始阅读</strong><p>团队共享记事本（memory/team/*）、4 名玩家私有笔记与 Observer 滚动笔记均可实时只读查看。</p></div></div>
+          </section>
+        </div>
       </section>
 
       <section data-panel="evidence" id="panel-evidence" class="view-panel" hidden>
         <section id="evaluation-summary" class="evaluation-summary card"></section>
         <section class="card"><div class="card-heading"><div><h2>任务判定标准</h2><p>已持久化的确定性规则与证据引用</p></div></div><div id="evaluation-criteria" class="criteria-list"></div></section>
-        <div class="section-toolbar"><div id="window-switch" class="segmented" aria-label="统计窗口"><button data-window="full_session" aria-pressed="true">完整会话</button><button data-window="pre_first_success" aria-pressed="false">首次成功前</button></div><span id="window-note" class="toolbar-note">没有已核验成功时，不推断成功前窗口。</span></div>
+        <div class="section-toolbar"><div id="window-switch" class="segmented" aria-label="统计窗口"><button type="button" data-window="full_session" aria-pressed="true">完整会话</button><button type="button" data-window="pre_first_success" aria-pressed="false">首次成功前</button></div><span id="window-note" class="toolbar-note">没有已核验成功时，不推断成功前窗口。</span></div>
         <div id="evidence-metrics" class="metric-grid three"></div>
-        <div class="evidence-grid"><section class="card"><div class="card-heading"><div><h2>阶段时间线</h2><p>只显示有直接证据的阶段，缺失阶段保持未知</p></div></div><div id="stage-timeline" class="stage-timeline"></div></section><section class="card"><div class="card-heading"><div><h2>证据完整性</h2><p>采集缺口、截断和未知统计</p></div></div><div id="evidence-integrity" class="integrity-list"></div><div class="card-footnote">Observer 的解释不会替代确定性 Evaluator 的成功判定。</div></section></div>
-        <section class="card"><div class="card-heading"><div><h2>参与者统计</h2><p>程序耗时、前台与后台活动，以及服务端死亡记录</p></div><div class="card-actions"><button id="report-open" class="text-button">阅读报告 ↗</button><a id="report-download-json" class="button button-secondary" href="/download/report.json" download>JSON ↓</a><a id="report-download-md" class="button button-secondary" href="/download/report.md" download>Markdown ↓</a></div></div><div class="table-scroll"><table><thead><tr><th>参与者</th><th>程序 p50 / p95</th><th>活动占比 · 前台 / 含后台</th><th>错误 / 超时</th><th>死亡</th></tr></thead><tbody id="evidence-players"></tbody></table></div></section>
+        <div class="evidence-grid">
+          <section class="card">
+            <div class="card-heading">
+              <div><h2>阶段时间线</h2><p>只显示有直接证据的阶段，缺失阶段保持未知</p></div>
+              <div id="stage-tabs" class="segmented" role="tablist" aria-label="阶段分类">
+                <button type="button" role="tab" aria-selected="true" data-stage-tab="milestones">十三步</button>
+                <button type="button" role="tab" aria-selected="false" data-stage-tab="advancements">成就</button>
+                <button type="button" role="tab" aria-selected="false" data-stage-tab="all">全部</button>
+              </div>
+            </div>
+            <div id="stage-timeline" class="stage-timeline"></div>
+          </section>
+          <section class="card"><div class="card-heading"><div><h2>证据完整性</h2><p>采集缺口、截断、记忆链接与未知统计</p></div></div><div id="evidence-integrity" class="integrity-list"></div><div class="card-footnote">Observer 的解释不会替代确定性 Evaluator 的成功判定。</div></section>
+        </div>
+        <section class="card"><div class="card-heading"><div><h2>参与者统计</h2><p>程序耗时、前台与后台活动、重置记录及服务端死亡统计</p></div><div class="card-actions"><button id="report-open" type="button" class="text-button">阅读报告 ↗</button><a id="report-download-json" class="button button-secondary" href="/download/report.json" download>JSON ↓</a><a id="report-download-md" class="button button-secondary" href="/download/report.md" download>Markdown ↓</a></div></div><div class="table-scroll"><table><thead><tr><th scope="col">参与者</th><th scope="col">程序 p50 / p95</th><th scope="col">活动占比 · 前台 / 含后台</th><th scope="col">错误 / 超时</th><th scope="col">重置</th><th scope="col">死亡</th></tr></thead><tbody id="evidence-players"></tbody></table></div></section>
       </section>
 
       <section data-panel="observer" id="panel-observer" class="view-panel" hidden>
         <div id="observer-summary" class="observer-summary card"></div>
-        <div class="section-toolbar"><h2 class="section-title">审阅记录</h2><span class="toolbar-note">每条结论保留证据引用 · 最终成功由 Evaluator 判定</span></div>
-        <div id="observer-feed" class="observer-feed"></div><div class="pagination"><span id="observer-scope" class="subtle"></span><button id="observer-more" class="button button-secondary">加载更早审阅</button></div>
+        <div id="observer-kpis" class="metric-grid" aria-label="Observer 健康指标"></div>
+        <div class="section-toolbar">
+          <div class="toolbar-left">
+            <h2 class="section-title">审阅记录</h2>
+            <div id="observer-filter-tabs" class="segmented" role="tablist" aria-label="审阅过滤">
+              <button type="button" role="tab" aria-selected="true" data-observer-filter="all">全部审阅</button>
+              <button type="button" role="tab" aria-selected="false" data-observer-filter="issues">仅看含矛盾/告警</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <button id="observer-notes-btn" type="button" class="button button-secondary"><img class="nav-icon" src="/ui-assets/book.png" alt="" width="16" height="16" aria-hidden="true">查看滚动笔记 ↗</button>
+            <span class="toolbar-note">最新一份默认展开 · 历史审阅折叠可点击展开</span>
+          </div>
+        </div>
+        <div id="observer-feed" class="observer-feed"></div><div class="pagination"><span id="observer-scope" class="subtle"></span><button id="observer-more" type="button" class="button button-secondary">加载更早审阅</button></div>
       </section>
 
       <section data-panel="resources" id="panel-resources" class="view-panel" hidden>
         <div id="resource-metrics" class="metric-grid"></div>
-        <div class="resource-grid"><section class="card"><div class="card-heading"><div><h2>内存趋势</h2><p>Supervisor Python RSS · MiB</p></div><span id="resource-range" class="subtle"></span></div><div class="chart-wrap tall"><canvas id="resource-chart" aria-label="Supervisor Python 内存历史趋势，单位MiB" role="img"></canvas><div id="resource-chart-empty" class="chart-empty">暂无资源采样</div></div><div id="resource-chart-note" class="chart-footer">有界读取最近的持久采样，不将未采样区间推断为连续观测。</div><div class="resource-pagination"><span id="resource-paging-scope" class="subtle"></span><div><button id="resources-latest" class="button button-quiet">返回最新</button><button id="resources-more" class="button button-secondary">加载更早采样</button></div></div></section><section class="card"><div class="card-heading"><div><h2>预算使用</h2><p>已结算与并发预留分别展示</p></div></div><div id="budget-bars" class="budget-list"></div><div class="card-footnote">价格表在运行开始时冻结；未知 usage 或费用保持未知。</div></section></div>
-        <section class="card"><div class="card-heading"><div><h2>模型费用分账</h2><p>按参与者、角色与调用用途分组</p></div><span class="badge outline">USD</span></div><div class="table-scroll"><table><thead><tr><th>参与者 / 用途</th><th>调用</th><th>输入 / 缓存</th><th>输出 / 推理</th><th>费用</th></tr></thead><tbody id="cost-table"></tbody></table></div><div class="card-footnote">缓存输入是输入 token 的子集；推理 token 是否包含在输出中由供应商适配器声明，不重复加总。</div></section>
-        <section class="card storage-card"><div class="card-heading"><div><h2>存储与输出</h2><p>记录、工作区与原始产物</p></div></div><dl id="storage-metadata" class="metadata-grid"></dl></section>
+        <div class="llm-health-grid">
+          <section class="mc-book-card">
+            <div class="mc-book-head">
+              <div>
+                <div class="eyebrow mem-eyebrow">LLM CONTEXT · 112K SAWTOOTH</div>
+                <h2>上下文锯齿 &amp; 压缩健康</h2>
+                <p id="sawtooth-subtitle">追踪每次模型调用的 prompt_tokens 波动与 context_compacted 节点（点击菱形查看压缩摘要）</p>
+              </div>
+              <div id="sawtooth-actors" class="sawtooth-actors"></div>
+            </div>
+            <div id="sawtooth-wrap" class="mc-parchment-plot sawtooth-wrap"><div class="chart-empty">正在读取 LLM 上下文轨迹…</div></div>
+            <div id="sawtooth-footer" class="mc-book-foot">论文基线参考：均值 ~40K · 112K 触发压缩 · 每次压缩应显式回落至安全水位。</div>
+          </section>
+          <section class="mc-book-card">
+            <div class="mc-book-head">
+              <div>
+                <div class="eyebrow mem-eyebrow">REASONING · LATENCY · SENTINELS</div>
+                <h2>思考链分布与异常哨兵</h2>
+                <p id="reasoning-subtitle">reasoning_tokens 分桶直方图、响应延迟与关键零容忍哨兵</p>
+              </div>
+            </div>
+            <div id="reasoning-hist" class="mc-parchment-plot reasoning-hist"></div>
+            <div id="llm-sentinels-box" class="llm-sentinels-box"></div>
+            <div id="reasoning-footer" class="mc-book-foot">论文参考：reasoning_tokens 适中且稳定，unknown_usage / 1-tok 循环 / model_error 应为 0。</div>
+          </section>
+        </div>
+        <div class="resource-grid">
+          <section class="card"><div class="card-heading"><div><h2>Supervisor 内存趋势</h2><p>Python RSS · MiB（羊皮纸视图）</p></div><span id="resource-range" class="subtle"></span></div><div class="chart-wrap tall mc-parchment-plot"><canvas id="resource-chart" aria-label="Supervisor Python 内存历史趋势，单位MiB" role="img"></canvas><div id="resource-chart-empty" class="chart-empty">暂无资源采样</div></div><div id="resource-chart-note" class="chart-footer">有界读取最近的持久采样，不将未采样区间推断为连续观测。</div><div class="resource-pagination"><span id="resource-paging-scope" class="subtle"></span><div><button id="resources-latest" type="button" class="button button-quiet">返回最新</button><button id="resources-more" type="button" class="button button-secondary">加载更早采样</button></div></div></section>
+          <section class="card"><div class="card-heading"><div><h2>预算使用</h2><p>已结算、燃烧率与并发预留分别展示</p></div><span id="burn-rate-badge" class="badge outline">—</span></div><div id="budget-bars" class="budget-list"></div><div class="card-footnote">价格表在运行开始时冻结；未知 usage 或费用保持未知。</div></section>
+        </div>
+        <section class="card">
+          <div class="card-heading">
+            <div><h2>模型费用分账</h2><p>按参与者、角色与调用用途分组（含缓存命中率与压缩次数）</p></div>
+            <div id="price-mode-switch" class="segmented" role="group" aria-label="计价参考口径">
+              <button type="button" data-price-mode="ledger" aria-pressed="true">账本/默认</button>
+              <button type="button" data-price-mode="peak" aria-pressed="false">标准日间</button>
+              <button type="button" data-price-mode="offpeak" aria-pressed="false">夜间半价</button>
+            </div>
+          </div>
+          <div class="table-scroll"><table><thead><tr><th scope="col">参与者 / 用途</th><th scope="col">调用</th><th scope="col">输入 / 缓存（命中%）</th><th scope="col">输出 / 推理</th><th scope="col">压缩</th><th scope="col">费用</th></tr></thead><tbody id="cost-table"></tbody></table></div>
+          <div id="cost-table-footnote" class="card-footnote">缓存输入是输入 token 的子集；推理 token 是否包含在输出中由供应商适配器声明，不重复加总。</div>
+        </section>
+        <section class="card storage-card"><div class="card-heading"><div><h2>存储与工作区健康</h2><p>记录、记忆体、工作区脚本数与原始产物</p></div></div><dl id="storage-metadata" class="metadata-grid"></dl></section>
       </section>
+
       <section data-panel="figures" id="panel-figures" class="view-panel" hidden>
         <section class="card figures-card">
           <div class="card-heading"><div><h2>论文图表</h2><p>按论文图 1/3/4/5/6/8/12/13/14 的视觉与口径，从本 run 的服务端证据与账本重建；横轴为相对首个程序的秒数。</p></div><span id="fig-status" class="badge outline">等待数据</span></div>
@@ -145,10 +308,13 @@
           </div>
           <div class="fig-controls">
             <button id="fig-play" type="button" class="button button-secondary" title="播放/暂停" aria-label="播放或暂停图表回放">▶</button>
+            <button id="fig-speed" type="button" class="button button-secondary" title="回放倍率">1×</button>
+            <button id="fig-next-ms" type="button" class="button button-secondary" title="跳至下一里程碑">下一里程碑 ⏭</button>
             <label class="fig-seek-label"><span>时间</span><input id="fig-seek" type="range" min="0" max="1" step="0.01" value="0"></label>
             <span id="fig-clock" class="subtle">0s / 0s</span>
             <label class="fig-follow"><input id="fig-follow" type="checkbox" checked> 跟随最新</label>
-            <button id="fig-focus" type="button" class="button button-secondary" title="专注模式：只保留图表，Esc 退出">⛶ 专注</button>
+            <label class="fig-follow"><input id="fig-overlay-llm" type="checkbox"> 叠加压缩</label>
+            <button id="fig-focus" type="button" class="button button-secondary" title="专注模式：只保留图表，Esc 退出"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg><span>专注</span></button>
           </div>
           <div id="fig-body" class="fig-body"><div class="fig-empty">正在读取图表数据…</div></div>
           <div id="fig-detail" class="fig-detail" hidden></div>
@@ -156,22 +322,55 @@
           <div class="card-footnote" id="fig-notes"></div>
         </section>
       </section>
+
       <section data-panel="live" id="panel-live" class="view-panel" hidden>
-        <section class="card">
-          <div class="card-heading"><div><h2>实时第一视角</h2><p>每个玩家 bot 的真实游戏画面，在浏览器中实时三维渲染。</p></div><span class="badge outline">LIVE</span></div>
-          <div id="live-note" class="card-footnote"></div>
-          <div id="live-grid" class="live-grid"></div>
-          <div class="card-footnote">可用性取决于 bot 是否在线以及 SSH 隧道是否就绪；画面是渲染视图，不能替代服务器证据或确定性评分。</div>
+        <section class="card live-deck-card">
+          <div class="card-heading">
+            <div><h2>实时多视角导播台</h2><p>同源低延迟 WebGL 代理 · 支持原版 1.20.1 真实 HUD / 背包 [E] 与锁定第三视角 360° 环绕 [F5]</p></div>
+            <div class="live-head-badges">
+              <span id="live-proxy-badge" class="badge good">同源代理 · 单端口</span>
+              <span class="badge outline">LIVE</span>
+            </div>
+          </div>
+          <div class="live-toolbar" id="live-toolbar">
+            <div class="segmented" role="group" aria-label="分屏布局">
+              <button type="button" data-live-layout="grid22" aria-pressed="true">2×2 四宫格</button>
+              <button type="button" data-live-layout="focus13" aria-pressed="false">1+3 主副屏</button>
+              <button type="button" data-live-layout="single" aria-pressed="false">单视角全屏</button>
+            </div>
+            <div id="live-agent-pills" class="live-agent-pills" role="group" aria-label="选择主视角玩家"></div>
+            <div class="live-ctrl-group">
+              <button id="live-cam-all" type="button" class="button button-secondary" title="切换所有视角为第一人称或锁定第三人称环绕">F5: 第一视角</button>
+              <select id="live-quality" class="live-select" aria-label="画质与帧率档位">
+                <option value="fast" selected>流畅 (0.65× · 24fps)</option>
+                <option value="balanced">均衡 (1.0× · 30fps)</option>
+                <option value="native">原画 (原生 · 60fps)</option>
+              </select>
+              <button id="live-inv-btn" type="button" class="button button-secondary" title="打开或关闭主视角 1:1 原版背包">[E] 背包</button>
+              <button id="live-hud-btn" type="button" class="button button-secondary active" aria-pressed="true">HUD</button>
+              <button id="live-map-toggle" type="button" class="button button-secondary" aria-pressed="false">3D 小地图</button>
+            </div>
+          </div>
+          <details id="live-tunnel-details" class="live-tunnel-details">
+            <summary id="live-note">同源代理已启用：只需转发工作台单端口即可观看全部视角（展开查看说明与直连端口）</summary>
+            <div id="live-tunnel-body" class="live-tunnel-body"></div>
+          </details>
+          <div id="live-workspace" class="live-workspace">
+            <div id="live-grid" class="live-stage" data-layout="grid22"></div>
+            <aside id="live-map-dock" class="live-map-dock" hidden></aside>
+          </div>
+          <div class="card-footnote">画面通过工作台同源 WS 代理加载（非当前视角自动降帧或暂停以节省 GPU）；原版 HUD 实时显示最近槽位变化与血量/饥饿，不能替代服务端确定性评分。</div>
         </section>
       </section>
+
       <footer class="page-footer"><span>观测可复核的过程，而非推断的结果。</span><span>数据来自本机实验账本 <span aria-hidden="true">↗</span></span></footer>
     </main>
   </div>
 
   <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
-  <aside id="detail-drawer" class="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden><div class="drawer-heading"><div><div id="drawer-eyebrow" class="eyebrow">EVIDENCE DETAIL</div><h2 id="drawer-title">事件详情</h2></div><button id="drawer-close" class="icon-button" aria-label="关闭详情">×</button></div><div id="drawer-body" class="drawer-body"></div></aside>
+  <aside id="detail-drawer" class="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden><div class="drawer-heading"><div><div id="drawer-eyebrow" class="eyebrow">EVIDENCE DETAIL</div><h2 id="drawer-title">事件详情</h2></div><div class="drawer-head-actions"><button id="drawer-prev" type="button" class="icon-button" aria-label="上一条事件" title="上一条 (↑)" hidden>↑</button><button id="drawer-next" type="button" class="icon-button" aria-label="下一条事件" title="下一条 (↓)" hidden>↓</button><button id="drawer-close" type="button" class="icon-button" aria-label="关闭详情">×</button></div></div><div id="drawer-body" class="drawer-body"></div></aside>
 
-  <dialog id="control-dialog" aria-labelledby="control-title"><form method="dialog"><div class="dialog-header"><div><div class="eyebrow">OPERATOR CONTROL</div><h2 id="control-title">实验控制</h2></div><button class="icon-button" aria-label="关闭">×</button></div></form><p class="dialog-description">操作进入现有持久控制队列，由 Supervisor 执行。页面不会直接操纵游戏。</p><div id="control-target" class="control-target"></div><div id="control-options" class="control-options"><button data-command="pause"><strong>暂停推理</strong><span>暂停新的 Agent 决策，具体执行语义由运行时记录。</span></button><button data-command="freeze"><strong>冻结世界</strong><span>请求暂停实验，并通过服务器流程冻结世界。</span></button><button data-command="resume"><strong>恢复运行</strong><span>恢复 Supervisor 与实验运行。</span></button><button data-command="checkpoint"><strong>保存检查点</strong><span>请求持久化当前检查点与世界存档。</span></button><button data-command="stop" class="control-danger"><strong>停止实验</strong><span>请求有序停止。重新开始需遵循恢复流程。</span></button></div><div id="control-confirmation" hidden><div id="control-warning" class="notice notice-warning"></div><div class="dialog-actions"><button id="control-cancel" class="button button-secondary">返回</button><button id="control-confirm" class="button button-primary">确认提交</button></div></div><div id="control-feedback" class="control-feedback" aria-live="polite"></div></dialog>
+  <dialog id="control-dialog" aria-labelledby="control-title" closedby="any"><form method="dialog"><div class="dialog-header"><div><div class="eyebrow">OPERATOR CONTROL</div><h2 id="control-title">实验控制</h2></div><button type="submit" class="icon-button" aria-label="关闭">×</button></div></form><p class="dialog-description">操作进入现有持久控制队列，由 Supervisor 执行。页面不会直接操纵游戏。</p><div id="control-target" class="control-target"></div><div id="control-options" class="control-options"><button type="button" data-command="pause"><strong>暂停推理</strong><span>暂停新的 Agent 决策，具体执行语义由运行时记录。</span></button><button type="button" data-command="freeze"><strong>冻结世界</strong><span>请求暂停实验，并通过服务器流程冻结世界。</span></button><button type="button" data-command="resume"><strong>恢复运行</strong><span>恢复 Supervisor 与实验运行。</span></button><button type="button" data-command="checkpoint"><strong>保存检查点</strong><span>请求持久化当前检查点与世界存档。</span></button><button type="button" data-command="stop" class="control-danger"><strong>停止实验</strong><span>请求有序停止。重新开始需遵循恢复流程。</span></button></div><div id="control-confirmation" hidden><div id="control-warning" class="notice notice-warning"></div><label id="control-stop-guard" class="stop-guard" hidden><input id="control-stop-check" type="checkbox"><span>我已核对目标实验，确认有序停止该运行</span></label><div class="dialog-actions"><button id="control-cancel" type="button" class="button button-secondary">返回</button><button id="control-confirm" type="button" class="button button-primary">确认提交</button></div></div><div id="control-feedback" class="control-feedback" aria-live="polite"></div></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <noscript><div class="noscript">实验观测台需要 JavaScript。可通过 CLI 查看状态和导出报告。</div></noscript>
 </body>

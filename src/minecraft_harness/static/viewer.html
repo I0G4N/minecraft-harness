@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Minecraft Live Viewer</title>
+  <link rel="stylesheet" href="/viewer.css">
+</head>
+<body>
+  <div id="viewer-root"></div>
+
+  <div id="viewer-bar" class="v-bar" aria-label="视角与画质控制">
+    <button id="v-btn-cam" type="button" class="v-btn" title="切换第一视角 / 锁定第三视角旋转 (F5)">F5: 第一视角</button>
+    <button id="v-btn-qual" type="button" class="v-btn" title="切换渲染画质与帧率上限">画质: 流畅</button>
+    <button id="v-btn-inv" type="button" class="v-btn" title="打开/关闭原版生存背包 (E)">[E] 背包</button>
+    <button id="v-btn-hud" type="button" class="v-btn active" title="显示/隐藏原版 HUD">HUD</button>
+    <span id="v-stat" class="v-stat">连接中…</span>
+  </div>
+
+  <div id="orbit-hint" class="v-orbit-hint" hidden>第三视角已锁定跟随 Agent：左键拖拽 360° 转动 · 滚轮缩放 · 按 F5 回第一视角</div>
+
+  <!-- 1:1 Mojang 1.20.1 Vanilla HUD -->
+  <div id="mc-hud" class="mc-hud">
+    <div id="mc-hud-delta" class="mc-hud-delta"></div>
+    <div class="mc-hud-bars">
+      <div class="mc-hud-left-bars">
+        <div id="mc-armor-bar" class="mc-stat-row"></div>
+        <div id="mc-heart-bar" class="mc-stat-row"></div>
+      </div>
+      <div id="mc-food-bar" class="mc-stat-row"></div>
+    </div>
+    <div class="mc-xp-wrap"><div id="mc-xp-fill" class="mc-xp-fill"></div><span id="mc-xp-lvl" class="mc-xp-lvl"></span></div>
+    <div class="mc-hotbar-wrap">
+      <div id="mc-offhand" class="mc-offhand-box"></div>
+      <div id="mc-hotbar" class="mc-hotbar-box"></div>
+    </div>
+    <div id="mc-held-name" class="mc-held-name"></div>
+  </div>
+
+  <!-- 1:1 Mojang 1.20.1 Official Inventory / Container GUI Overlay -->
+  <div id="mc-inv-backdrop" class="mc-inv-backdrop" hidden>
+    <div id="mc-inv-panel" class="mc-inv-panel"></div>
+  </div>
+
+  <div id="mc-tooltip" class="mc-tooltip" hidden></div>
+
+  <div id="reconnect-overlay" class="v-reconnect" hidden>
+    <div class="v-reconnect-box">
+      <strong><span class="v-dot"></span>正在重连直播画面…</strong>
+      <p id="reconnect-msg">等待 worker viewer 通道恢复，期间不会中断实验。</p>
+    </div>
+  </div>
+
+  <script src="/viewer-client.js"></script>
+  <script src="/viewer-assets/index.js"></script>
+</body>
+</html>
