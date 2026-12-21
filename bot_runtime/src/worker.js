@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { isPathfinderRejection } from './pathfinder-rejection.js';
 import { quiesceNativeActions } from './native-action-guard.js';
-import { installPhysicsGuard, clientState as physicsClientState, stateIsFinite as physicsStateIsFinite, nonfiniteFields as physicsNonfiniteFields, rateLimitDecision } from './physics-guard.js';
+import { installPhysicsGuard, installVelocityPacketNormalizer, clientState as physicsClientState, stateIsFinite as physicsStateIsFinite, nonfiniteFields as physicsNonfiniteFields, rateLimitDecision } from './physics-guard.js';
 import { installAttackGuard, installDeathMovementSuppression, normalizeAttackGuardMode } from './client-movement-guard.js';
 
 const nativeRequire = createRequire(import.meta.url);
@@ -844,6 +844,7 @@ async function createBotClient({ timeoutMs = SPAWN_TIMEOUT_MS } = {}) {
       host: config.host, port: config.port, username: config.username,
       version: config.version, auth: 'offline', hideErrors: true,
     });
+    try { installVelocityPacketNormalizer(client); } catch {}
     client.loadPlugin(pathfinder);
     await waitForSpawn(client, timeoutMs);
     return client;

@@ -8,6 +8,10 @@ import {
   stateIsFinite,
   nonfiniteFields,
   installPhysicsGuard,
+  installVelocityPacketNormalizer,
+  normalizeVelocityPacket,
+  normalizeExplosionPacket,
+  sanitizeEntityVelocities,
   rateLimitDecision,
   DEFAULT_STALL_MS,
   CONSECUTIVE_BAD_LIMIT,
@@ -391,4 +395,79 @@ test('death/respawn transition ignores nonfinite state ticks and resets stale ep
   }
   assert.equal(repeated.length, 1);
   assert.equal(repeated[0].reason, 'nonfinite_bot_state');
+});
+
+test('velocity packet normalizer fixes MC 1.20.4 vec3i16 packets before mineflayer listeners', () => {
+  const client = new EventEmitter();
+  const bot = makeBot();
+  bot._client = client;
+  bot.entities = {
+    2: { velocity: new FakeVec3(Number.NaN, 0, Number.POSITIVE_INFINITY) },
+  };
+  bot.entity.velocity = new FakeVec3(Number.NaN, Number.NaN, 0);
+
+  // Register a Mineflayer entities.js-style listener BEFORE installing our normalizer.
+  let lastEntityVel = null;
+  const entitiesListener = packet => {
+    const notchVel = new FakeVec3(packet.velocityX, packet.velocityY, packet.velocityZ);
+    lastEntityVel = new FakeVec3(notchVel.x / 8000, notchVel.y / 8000, notchVel.z / 8000);
+    bot.entity.velocity = lastEntityVel;
+  };
+  let lastExplosion = null;
+  const explosionListener = packet => {
+    lastExplosion = { ...packet };
+  };
+  client.on('entity_velocity', entitiesListener);
+  client.on('spawn_entity', entitiesListener);
+  client.on('explosion', explosionListener);
+
+  const first = installVelocityPacketNormalizer(bot);
+  const second = installVelocityPacketNormalizer(bot);
+  assert.equal(first.installed, true);
+  assert.equal(second, first, 'normalizer install must be idempotent per client');
+  assert.deepEqual(
+    [bot.entity.velocity.x, bot.entity.velocity.y, bot.entity.velocity.z],
+    [0, 0, 0],
+  );
+  assert.deepEqual(
+    [bot.entities[2].velocity.x, bot.entities[2].velocity.y, bot.entities[2].velocity.z],
+    [0, 0, 0],
+  );
+
+  // Verify entity_velocity with nested vec3i16 produces exact finite velocity.
+  client.emit('entity_velocity', { entityId: 1, velocity: { x: 1600, y: 3200, z: -800 } });
+  assert.deepEqual([lastEntityVel.x, lastEntityVel.y, lastEntityVel.z], [0.2, 0.4, -0.1]);
+
+  // Verify spawn_entity with nested vec3i16 produces exact finite velocity.
+  client.emit('spawn_entity', { entityId: 9, velocity: { x: 800, y: -1600, z: 2400 } });
+  assert.deepEqual([lastEntityVel.x, lastEntityVel.y, lastEntityVel.z], [0.1, -0.2, 0.3]);
+
+  // Legacy flat packet stays unchanged.
+  const legacy = { entityId: 1, velocityX: 400, velocityY: 0, velocityZ: -400 };
+  assert.equal(normalizeVelocityPacket(legacy), false);
+  assert.deepEqual([legacy.velocityX, legacy.velocityY, legacy.velocityZ], [400, 0, -400]);
+
+  // Malformed packet with missing/nonfinite velocity falls back to zero.
+  const malformed = { entityId: 1, velocity: { x: Number.NaN, y: 1, z: Number.POSITIVE_INFINITY } };
+  assert.equal(normalizeVelocityPacket(malformed), true);
+  assert.deepEqual([malformed.velocityX, malformed.velocityY, malformed.velocityZ], [0, 0, 0]);
+  assert.deepEqual(malformed.velocity, { x: 0, y: 1, z: 0 });
+
+  // Malformed explosion packets have nonfinite axes zeroed.
+  const exp = { playerMotionX: Number.NaN, playerMotionY: 0.5, playerMotionZ: 0, playerKnockback: { x: 0.1, y: Number.NaN, z: -0.2 } };
+  client.emit('explosion', exp);
+  assert.equal(lastExplosion.playerMotionX, 0);
+  assert.equal(lastExplosion.playerMotionY, 0.5);
+  assert.equal(lastExplosion.playerKnockback.y, 0);
+  assert.equal(normalizeExplosionPacket({ playerMotionX: 0.1, playerMotionY: 0.2, playerMotionZ: 0 }), false);
+
+  // sanitizeEntityVelocities handles missing entities cleanly.
+  assert.equal(sanitizeEntityVelocities({ entity: { velocity: new FakeVec3(1, Number.NaN, 2) } }), true);
+
+  // uninstall removes exactly our listeners while keeping Mineflayer's listeners.
+  const countBefore = client.listenerCount('entity_velocity');
+  first.uninstall();
+  assert.equal(client.listenerCount('entity_velocity'), countBefore - 1);
+  assert.equal(client.listenerCount('spawn_entity'), 1);
+  assert.equal(client.listenerCount('explosion'), 1);
 });

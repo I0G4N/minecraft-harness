@@ -79,9 +79,9 @@ class LongRunConfigurationTests(unittest.TestCase):
         final_cfg = load_config(configs_dir / 'minecraft-paper-final-20261022.yaml')
         self.assertEqual(final_cfg['budgets']['max_web_calls'], 2000)
 
-        for name, expected_wall, expected_calls, expected_turns, expected_reviews in (
-            ('minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml', 525600, 10000000, 100000, 100000),
-            ('minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml', 4, 60, 8, 8),
+        for name, expected_wall, expected_calls, expected_turns, expected_reviews, expected_effort in (
+            ('minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml', 525600, 10000000, 100000, 100000, 'high'),
+            ('minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml', 4, 60, 8, 8, 'medium'),
         ):
             with self.subTest(zhizengzeng_config=name):
                 zcfg = load_config(configs_dir / name)
@@ -90,7 +90,7 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(zcfg['model']['model'], 'deepseek-v4.1-flash-1214')
                 self.assertEqual(
                     zcfg['model']['extra_body'],
-                    {'thinking': {'type': 'enabled'}, 'reasoning_effort': 'medium'},
+                    {'thinking': {'type': 'enabled'}, 'reasoning_effort': expected_effort},
                 )
                 self.assertEqual(zcfg['model']['timeout_s'], 300)
                 self.assertEqual(zcfg['runtime']['container_runtime'], 'podman')

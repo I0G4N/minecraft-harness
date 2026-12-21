@@ -119,7 +119,9 @@ const TOOL_SPECS = [
 export default function minecraftToolsExtension(pi) {
 	const bootstrap = getBootstrap();
 	registerProxyProvider(pi);
-	registerCompactionHygiene(pi);
+	registerCompactionHygiene(pi, {
+		stateRoot: bootstrap ? bootstrap.state_root : null,
+	});
 	registerTeamMemory(pi, {
 		enabled: Boolean(bootstrap && bootstrap.shared_memory === true && bootstrap.team_memory_root),
 		teamMemoryRoot: bootstrap ? bootstrap.team_memory_root : null,

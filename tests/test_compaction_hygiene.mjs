@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -8,6 +11,9 @@ import {
 	MAX_PREVIOUS_SUMMARY_CHARS,
 	MAX_READ_FILES,
 	TAIL_KEEP_CHARS,
+	TELEMETRY_FILENAME,
+	TELEMETRY_MARKER,
+	formatRunTelemetryBlock,
 	registerCompactionHygiene,
 	sanitizeCompactionPreparation,
 } from "../pi_runtime/extensions/compaction-hygiene.js";
@@ -258,7 +264,7 @@ test("hygiene instruction preserves 5 domain-neutral sections without harness or
 	]) {
 		assert.ok(instruction.includes(required), `missing: ${required}`);
 	}
-	const lowered = instruction.toLowerCase();
+	const lowered = `${instruction}\n${formatRunTelemetryBlock({ startedAtMs: 0, compactionCount: 3, execCalls: 20, shortExecCalls: 8, execErrors: 2 }, 30 * 60000)}`.toLowerCase();
 	for (const forbidden of [
 		"artifact", "evidence", "events_read", "history_read", "artifact_read",
 		"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
@@ -270,5 +276,126 @@ test("hygiene instruction preserves 5 domain-neutral sections without harness or
 		"farm", "lava", "portal",
 	]) {
 		assert.ok(!lowered.includes(forbidden), `forbidden term in instruction: ${forbidden}`);
+	}
+});
+
+test("compaction #1 with empty/undefined previousSummary injects hygiene + telemetry and is idempotent", () => {
+	const telemetryBlock = formatRunTelemetryBlock(
+		{ startedAtMs: 1000, compactionCount: 1, execCalls: 0, shortExecCalls: 0, execErrors: 0 },
+		1000 + 45 * 60000,
+	);
+	for (const initial of ["", undefined]) {
+		const prep = {
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			messagesToSummarize: [{ role: "user", content: "first slice" }],
+			turnPrefixMessages: [],
+			previousSummary: initial,
+		};
+		sanitizeCompactionPreparation(prep, { telemetryBlock });
+		const first = prep.previousSummary;
+		assert.ok(first.startsWith("(No prior summary yet.)"));
+		assert.ok(first.includes(TELEMETRY_MARKER));
+		assert.ok(first.includes("elapsed 45m | compaction #1 | execs 0"));
+		assert.ok(first.includes(HYGIENE_MARKER));
+		assert.equal(first.split(HYGIENE_MARKER).length - 1, 1);
+
+		// Re-running with the same input keeps a single telemetry + hygiene block.
+		sanitizeCompactionPreparation(prep, { telemetryBlock });
+		assert.equal(prep.previousSummary, first);
+		assert.equal(prep.previousSummary.split(TELEMETRY_MARKER).length - 1, 1);
+		assert.equal(prep.previousSummary.split(HYGIENE_MARKER).length - 1, 1);
+	}
+});
+
+test("telemetry persists across restarts, counts mc exec durations/errors, and freezes per compaction epoch", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-telemetry-"));
+	try {
+		let clock = 1_000_000;
+		const makeFakePi = () => {
+			const handlers = new Map();
+			return {
+				on(name, fn) {
+					if (!handlers.has(name)) handlers.set(name, []);
+					handlers.get(name).push(fn);
+				},
+				emit(name, payload) {
+					let out;
+					for (const fn of handlers.get(name) || []) {
+						const res = fn(payload);
+						if (res !== undefined) out = res;
+					}
+					return out;
+				},
+			};
+		};
+
+		const pi1 = makeFakePi();
+		registerCompactionHygiene(pi1, { stateRoot: dir, now: () => clock });
+		pi1.emit("session_start", {});
+
+		// 1. Short exec (<5s), success.
+		pi1.emit("tool_call", { toolCallId: "e1", toolName: "bash", input: { command: "mc exec --file a.js" } });
+		clock += 2000;
+		pi1.emit("tool_result", {
+			toolCallId: "e1",
+			content: [{ type: "text", text: "ok" }],
+			structuredContent: { exit_code: 0, wall_time_seconds: 1.8 },
+		});
+
+		// 2. Long exec (>=5s), failed exit_code.
+		pi1.emit("tool_call", { toolCallId: "e2", toolName: "bash", input: { command: "mc exec --file b.js" } });
+		clock += 12000;
+		pi1.emit("tool_result", {
+			toolCallId: "e2",
+			content: [{ type: "text", text: "Status: failed" }],
+			structuredContent: { exit_code: 1, wall_time_seconds: 12.0 },
+		});
+
+		// Non-mc bash call must not be counted.
+		pi1.emit("tool_call", { toolCallId: "b1", toolName: "bash", input: { command: "ls -la" } });
+		pi1.emit("tool_result", { toolCallId: "b1", content: [{ type: "text", text: "files" }] });
+
+		// Compaction #1 before + commit.
+		clock = 1_000_000 + 60 * 60000;
+		const prep1 = {
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			messagesToSummarize: [{ role: "user", content: "slice" }],
+			turnPrefixMessages: [],
+			previousSummary: undefined,
+		};
+		pi1.emit("session_before_compact", { preparation: prep1 });
+		assert.ok(prep1.previousSummary.includes("elapsed 60m | compaction #1 | execs 2 (short <5s: 1, 50%; errors: 1)"));
+		pi1.emit("session_compact", {});
+
+		assert.ok(fs.existsSync(path.join(dir, TELEMETRY_FILENAME)));
+
+		// Second instance simulates restart/resume and must keep startedAtMs + counts.
+		clock = 1_000_000 + 120 * 60000;
+		const pi2 = makeFakePi();
+		registerCompactionHygiene(pi2, { stateRoot: dir, now: () => clock });
+		pi2.emit("session_start", {});
+
+		const c1 = { role: "compactionSummary", fromId: "c-1", timestamp: clock, summary: "## Goal\nWin." };
+		const ctx1 = pi2.emit("context", { messages: [c1] });
+		assert.ok(ctx1.messages[0].summary.includes("elapsed 120m | compaction #1 | execs 2 (short <5s: 1, 50%; errors: 1)"));
+
+		// Advance clock + add an exec mid-epoch: context output for same fromId MUST remain frozen.
+		clock += 30 * 60000;
+		pi2.emit("tool_call", { toolCallId: "e3", toolName: "bash", input: { command: "mc exec --file c.js" } });
+		pi2.emit("tool_result", { toolCallId: "e3", isError: true, content: [{ type: "text", text: "Error: boom" }] });
+		const ctx1Repeat = pi2.emit("context", { messages: [c1] });
+		assert.equal(ctx1Repeat.messages[0].summary, ctx1.messages[0].summary);
+
+		// Already injected summary is idempotent.
+		const already = { ...c1, summary: ctx1.messages[0].summary };
+		assert.equal(pi2.emit("context", { messages: [already] }), undefined);
+
+		// New compaction epoch refreshes elapsed & counts.
+		pi2.emit("session_compact", {});
+		const c2 = { role: "compactionSummary", fromId: "c-2", timestamp: clock, summary: "## Goal\nContinue." };
+		const ctx2 = pi2.emit("context", { messages: [c2] });
+		assert.ok(ctx2.messages[0].summary.includes("elapsed 150m | compaction #2 | execs 3 (short <5s: 2, 67%; errors: 2)"));
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

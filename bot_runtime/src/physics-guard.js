@@ -27,6 +27,140 @@ const finiteNumber = value => typeof value === 'number' && Number.isFinite(value
 const finiteVector = vector => Boolean(vector)
   && finiteNumber(vector.x) && finiteNumber(vector.y) && finiteNumber(vector.z);
 
+const activeVelocityNormalizers = new WeakMap();
+
+function zeroNonfiniteAxes(vector) {
+  if (!vector || typeof vector !== 'object') return false;
+  let repaired = false;
+  for (const axis of ['x', 'y', 'z']) {
+    if (!finiteNumber(vector[axis])) {
+      try {
+        vector[axis] = 0;
+        repaired = true;
+      } catch { /* ignore immutable vectors */ }
+    }
+  }
+  return repaired;
+}
+
+/**
+ * Normalize Mineflayer entity_velocity / spawn_entity packets for MC 1.20.4.
+ *
+ * minecraft-data decodes `vec3i16` into `packet.velocity = { x, y, z }`, while
+ * mineflayer/lib/plugins/entities.js reads `packet.velocityX/Y/Z` on versions
+ * below 1.21.9, producing Vec3(NaN, NaN, NaN) on spawn/knockback.
+ */
+export function normalizeVelocityPacket(packet) {
+  if (!packet || typeof packet !== 'object') return false;
+  if (finiteNumber(packet.velocityX)
+      && finiteNumber(packet.velocityY)
+      && finiteNumber(packet.velocityZ)) {
+    return false;
+  }
+  const nested = packet.velocity;
+  if (nested && typeof nested === 'object'
+      && finiteNumber(nested.x) && finiteNumber(nested.y) && finiteNumber(nested.z)) {
+    packet.velocityX = nested.x;
+    packet.velocityY = nested.y;
+    packet.velocityZ = nested.z;
+    return true;
+  }
+  packet.velocityX = 0;
+  packet.velocityY = 0;
+  packet.velocityZ = 0;
+  if (nested && typeof nested === 'object') {
+    zeroNonfiniteAxes(nested);
+  }
+  return true;
+}
+
+/** Repair nonfinite knockback/motion fields on clientbound explosion packets. */
+export function normalizeExplosionPacket(packet) {
+  if (!packet || typeof packet !== 'object') return false;
+  let repaired = false;
+  for (const key of ['playerMotionX', 'playerMotionY', 'playerMotionZ']) {
+    if (key in packet && !finiteNumber(packet[key])) {
+      packet[key] = 0;
+      repaired = true;
+    }
+  }
+  if (packet.playerKnockback && typeof packet.playerKnockback === 'object') {
+    if (zeroNonfiniteAxes(packet.playerKnockback)) repaired = true;
+  }
+  return repaired;
+}
+
+/** Zero any nonfinite velocity components on the bot and tracked entities. */
+export function sanitizeEntityVelocities(bot) {
+  let repaired = false;
+  try {
+    if (zeroNonfiniteAxes(bot?.entity?.velocity)) repaired = true;
+  } catch { /* best effort */ }
+  try {
+    const entities = bot?.entities;
+    if (entities && typeof entities === 'object') {
+      for (const entity of Object.values(entities)) {
+        if (zeroNonfiniteAxes(entity?.velocity)) repaired = true;
+      }
+    }
+  } catch { /* best effort */ }
+  return repaired;
+}
+
+/**
+ * Install idempotent prependListener normalizers on `bot._client` so MC 1.20.4
+ * `vec3i16` velocity packets are populated into `velocityX/Y/Z` before
+ * Mineflayer's entity listeners consume them.
+ */
+export function installVelocityPacketNormalizer(bot) {
+  sanitizeEntityVelocities(bot);
+  const client = bot?._client;
+  if (!client || (typeof client.prependListener !== 'function' && typeof client.on !== 'function')) {
+    return { installed: false, uninstall() {} };
+  }
+  const existing = activeVelocityNormalizers.get(client);
+  if (existing) return existing;
+
+  const attach = (event, handler) => {
+    try {
+      if (typeof client.prependListener === 'function') client.prependListener(event, handler);
+      else client.on(event, handler);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const listeners = [
+    ['entity_velocity', normalizeVelocityPacket],
+    ['spawn_entity', normalizeVelocityPacket],
+    ['explosion', normalizeExplosionPacket],
+  ];
+  const attached = [];
+  for (const [event, handler] of listeners) {
+    if (attach(event, handler)) attached.push([event, handler]);
+  }
+  let uninstalled = false;
+  const handle = {
+    installed: attached.length > 0,
+    uninstall() {
+      if (uninstalled) return;
+      uninstalled = true;
+      for (const [event, handler] of attached) {
+        try {
+          if (typeof client.removeListener === 'function') client.removeListener(event, handler);
+          else if (typeof client.off === 'function') client.off(event, handler);
+        } catch { /* ignore */ }
+      }
+      if (activeVelocityNormalizers.get(client) === handle) {
+        activeVelocityNormalizers.delete(client);
+      }
+    },
+  };
+  if (handle.installed) activeVelocityNormalizers.set(client, handle);
+  return handle;
+}
+
 /** Snapshot the client-visible physics state of a Mineflayer entity. */
 export function clientState(entity) {
   const position = entity?.position;
@@ -413,6 +547,9 @@ export function installPhysicsGuard(bot, options = {}) {
     } catch { /* watchdog must never throw */ }
   };
 
+  // Normalize MC 1.20.4 vec3i16 velocity packets before Mineflayer reads them.
+  const velocityNormalizer = installVelocityPacketNormalizer(bot);
+
   // Wrap bot.physics.simulatePlayer when available; a bot without physics (or
   // without the plugin) still gets the watchdog and is otherwise a no-op.
   try {
@@ -446,6 +583,7 @@ export function installPhysicsGuard(bot, options = {}) {
     uninstall() {
       if (uninstalled) return;
       uninstalled = true;
+      try { velocityNormalizer?.uninstall?.(); } catch { /* ignore */ }
       try {
         if (timer !== null) clearInterval(timer);
         timer = null;

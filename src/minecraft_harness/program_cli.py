@@ -16,6 +16,18 @@ import httpx
 
 
 _PENDING_STATUSES = frozenset({"queued", "accepted", "running"})
+_DEFAULT_PROGRAM_TIMEOUT_MS = 180000
+
+
+def _default_timeout_ms() -> int:
+    raw = os.environ.get("MC_PROGRAM_TIMEOUT_MS")
+    if raw is None or not str(raw).strip():
+        return _DEFAULT_PROGRAM_TIMEOUT_MS
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return _DEFAULT_PROGRAM_TIMEOUT_MS
+    return value if value >= 10 else _DEFAULT_PROGRAM_TIMEOUT_MS
 
 
 def _resolve_wait_ms(args) -> int:
@@ -232,7 +244,7 @@ def main(argv=None):
     for command in ("exec", "submit"):
         execute = commands.add_parser(command)
         execute.add_argument("--file", required=True, type=Path)
-        execute.add_argument("--timeout-ms", type=int, default=60000)
+        execute.add_argument("--timeout-ms", type=int, default=_default_timeout_ms())
         execute.add_argument("--wait-ms", type=int, default=None if command == "exec" else 0)
         execute.add_argument("--request-id")
         execute.add_argument("--json", action="store_true", help="print the raw JSON result")

@@ -11,6 +11,9 @@
  * compaction pipeline (preserving mcproxy auth, retries, streaming, telemetry).
  */
 
+import fs from "node:fs";
+import path from "node:path";
+
 export const MAX_PREVIOUS_SUMMARY_CHARS = 10000;
 export const HEAD_KEEP_CHARS = 2500;
 export const TAIL_KEEP_CHARS = 7000;
@@ -18,12 +21,22 @@ export const MAX_READ_FILES = 16;
 export const MAX_MODIFIED_FILES = 24;
 export const HYGIENE_MARKER = "<!-- compaction-hygiene:start -->";
 export const HYGIENE_END_MARKER = "<!-- compaction-hygiene:end -->";
+export const TELEMETRY_MARKER = "<!-- run-telemetry:start -->";
+export const TELEMETRY_END_MARKER = "<!-- run-telemetry:end -->";
+export const TELEMETRY_FILENAME = "compaction_telemetry.json";
 
+const MAX_ACTIVE_EXECS = 64;
+const MAX_TELEMETRY_EPOCHS = 8;
+const SHORT_EXEC_MS = 5000;
+const BASH_MC_EXEC_RE = /\bmc\s+(?:exec|submit)\b/;
+const EXEC_FAILURE_TEXT_RE = /(?:^|\n)(?:Status:\s*(?:failed|timed_out)|Error:\s)/;
 const MEMORY_PATH_RE = /(?:^|\/)memory\//;
 const READ_FILES_BLOCK_RE = /<read-files>[\s\S]*?<\/read-files>/gi;
 const MODIFIED_FILES_BLOCK_RE = /<modified-files>[\s\S]*?<\/modified-files>/gi;
 const HYGIENE_BLOCK_RE =
 	/\n*<!-- compaction-hygiene:start -->[\s\S]*?<!-- compaction-hygiene:end -->/g;
+const TELEMETRY_BLOCK_RE =
+	/\n*<!-- run-telemetry:start -->[\s\S]*?<!-- run-telemetry:end -->/g;
 const LEGACY_HYGIENE_LINE_RE =
 	/\n*<!-- compaction-hygiene -->\nKeep the updated summary concise[^\n]*/g;
 const OMITTED_BANNER = "\n\n[... earlier superseded summary history omitted to prevent bloat ...]\n\n";
@@ -32,10 +45,161 @@ const HYGIENE_INSTRUCTION =
 	"Keep the updated summary concise (under ~8,000 characters): consolidate and drop " +
 	"superseded intermediate steps, resolved temporary errors, and obsolete temporary " +
 	"coordinates/rules. Preserve these sections clearly: (1) Overall Goal & Phase, " +
-	"(2) Permanent Lessons & Constraints, (3) Reusable Helpers & Shared Files " +
-	"(paths under ~/memory/team/ and ~/memory/private/), (4) Current Blockers / " +
-	"Repeated Failures, and (5) Current State, Inventory/Locations & Immediate Next Steps.\n" +
+	"(2) Permanent Lessons & Constraints (separate verified durable baselines from " +
+	"temporary workarounds), (3) Reusable Helpers & Shared Files (paths under " +
+	"~/memory/team/ and ~/memory/private/), (4) Current Blockers / Repeated Failures " +
+	"(audit elapsed time vs. phase advancement; retire any workaround that stopped " +
+	"advancing the objective; note if teammates are crowded on one bottleneck instead " +
+	"of independent sub-tasks), and (5) Current State, Inventory/Locations & Immediate " +
+	"Next Steps (prioritize the highest-leverage structural fix or phase transition).\n" +
 	`${HYGIENE_END_MARKER}`;
+
+function safeNowMs(nowFn) {
+	try {
+		const value = Number(nowFn());
+		return Number.isFinite(value) && value >= 0 ? value : Date.now();
+	} catch {
+		return Date.now();
+	}
+}
+
+function nonNegInt(value, fallback = 0) {
+	const num = Number(value);
+	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : fallback;
+}
+
+function setBoundedMap(map, key, value, maxSize) {
+	if (map.has(key)) {
+		map.delete(key);
+	}
+	map.set(key, value);
+	while (map.size > maxSize) {
+		const oldestKey = map.keys().next().value;
+		map.delete(oldestKey);
+	}
+}
+
+export function formatRunTelemetryBlock(telemetry, nowMs = Date.now()) {
+	const data = telemetry && typeof telemetry === "object" ? telemetry : {};
+	const currentMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+	const startedAtMs = Number.isFinite(Number(data.startedAtMs)) ? Number(data.startedAtMs) : currentMs;
+	const elapsedMin = Math.max(0, Math.round((currentMs - startedAtMs) / 60000));
+	const compactionNum = nonNegInt(data.compactionCount, 0);
+	const execCalls = nonNegInt(data.execCalls, 0);
+	const shortExecCalls = nonNegInt(data.shortExecCalls, 0);
+	const execErrors = nonNegInt(data.execErrors, 0);
+	const execSummary =
+		execCalls === 0
+			? "execs 0"
+			: `execs ${execCalls} (short <5s: ${shortExecCalls}, ${Math.round((100 * shortExecCalls) / execCalls)}%; errors: ${execErrors})`;
+	return (
+		`${TELEMETRY_MARKER}\n` +
+		`[Session clock: elapsed ${elapsedMin}m | compaction #${compactionNum} | ${execSummary}]\n` +
+		`${TELEMETRY_END_MARKER}`
+	);
+}
+
+function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
+	const filePath =
+		typeof stateRoot === "string" && stateRoot.trim()
+			? path.join(stateRoot.trim(), TELEMETRY_FILENAME)
+			: null;
+
+	const defaultState = () => ({
+		startedAtMs: safeNowMs(now),
+		compactionCount: 0,
+		execCalls: 0,
+		shortExecCalls: 0,
+		execErrors: 0,
+		lastCompactionAtMs: null,
+	});
+
+	let state = defaultState();
+
+	const persist = () => {
+		if (!filePath) {
+			return;
+		}
+		try {
+			fs.mkdirSync(path.dirname(filePath), { recursive: true });
+			const tmpPath = `${filePath}.tmp.${process.pid}`;
+			fs.writeFileSync(tmpPath, JSON.stringify(state) + "\n", "utf8");
+			fs.renameSync(tmpPath, filePath);
+		} catch {
+			/* telemetry persistence is best-effort and must never disrupt compaction */
+		}
+	};
+
+	const load = () => {
+		if (!filePath) {
+			return state;
+		}
+		try {
+			const raw = fs.readFileSync(filePath, "utf8");
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === "object") {
+				const startedAtMs = Number(parsed.startedAtMs);
+				const lastCompact = Number(parsed.lastCompactionAtMs);
+				state = {
+					startedAtMs: Number.isFinite(startedAtMs) && startedAtMs >= 0 ? startedAtMs : safeNowMs(now),
+					compactionCount: nonNegInt(parsed.compactionCount, 0),
+					execCalls: nonNegInt(parsed.execCalls, 0),
+					shortExecCalls: nonNegInt(parsed.shortExecCalls, 0),
+					execErrors: nonNegInt(parsed.execErrors, 0),
+					lastCompactionAtMs: Number.isFinite(lastCompact) && lastCompact >= 0 ? lastCompact : null,
+				};
+				return state;
+			}
+		} catch {
+			/* missing or corrupt telemetry file initializes cleanly */
+		}
+		state = defaultState();
+		persist();
+		return state;
+	};
+
+	load();
+
+	return {
+		load,
+		snapshot: () => ({ ...state }),
+		recordExec(durationMs, isError) {
+			state.execCalls += 1;
+			if (Number.isFinite(durationMs) && durationMs < SHORT_EXEC_MS) {
+				state.shortExecCalls += 1;
+			}
+			if (isError) {
+				state.execErrors += 1;
+			}
+			persist();
+		},
+		recordCompaction(atMs) {
+			state.compactionCount += 1;
+			state.lastCompactionAtMs = Number.isFinite(atMs) ? atMs : safeNowMs(now);
+			persist();
+		},
+	};
+}
+
+function resultTextContainsExecFailure(content) {
+	if (typeof content === "string") {
+		return EXEC_FAILURE_TEXT_RE.test(content);
+	}
+	if (Array.isArray(content)) {
+		for (const part of content) {
+			if (
+				part &&
+				typeof part === "object" &&
+				part.type === "text" &&
+				typeof part.text === "string" &&
+				EXEC_FAILURE_TEXT_RE.test(part.text)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 function touchRecent(list, path) {
 	const existing = list.indexOf(path);
@@ -190,51 +354,142 @@ function sanitizeFileOps(preparation) {
 	return { readCount: boundedRead.length, modifiedCount: boundedModified.length };
 }
 
-function sanitizePreviousSummary(preparation) {
-	if (typeof preparation.previousSummary !== "string" || !preparation.previousSummary.trim()) {
-		return 0;
-	}
-	let cleaned = preparation.previousSummary
+function sanitizePreviousSummary(preparation, { telemetryBlock = "" } = {}) {
+	const willSummarizeHistory =
+		Array.isArray(preparation.messagesToSummarize) &&
+		preparation.messagesToSummarize.length > 0;
+	const raw = typeof preparation.previousSummary === "string" ? preparation.previousSummary : "";
+	let cleaned = raw
 		.replace(READ_FILES_BLOCK_RE, "")
 		.replace(MODIFIED_FILES_BLOCK_RE, "")
 		.replace(HYGIENE_BLOCK_RE, "")
+		.replace(TELEMETRY_BLOCK_RE, "")
 		.replace(LEGACY_HYGIENE_LINE_RE, "")
 		.trim()
 		.replace(/\n{3,}/g, "\n\n");
 
 	if (!cleaned) {
-		preparation.previousSummary = "";
-		return 0;
+		if (!willSummarizeHistory) {
+			if (typeof preparation.previousSummary === "string") {
+				preparation.previousSummary = "";
+			}
+			return 0;
+		}
+		const updated = ["(No prior summary yet.)", telemetryBlock, HYGIENE_INSTRUCTION]
+			.filter(Boolean)
+			.join("\n\n");
+		preparation.previousSummary = updated;
+		return updated.length;
 	}
 	if (cleaned.length > MAX_PREVIOUS_SUMMARY_CHARS) {
 		const head = cleaned.slice(0, HEAD_KEEP_CHARS).trimEnd();
 		const tail = cleaned.slice(-TAIL_KEEP_CHARS).trimStart();
 		cleaned = `${head}${OMITTED_BANNER}${tail}`;
 	}
-	const willSummarizeHistory =
-		Array.isArray(preparation.messagesToSummarize) &&
-		preparation.messagesToSummarize.length > 0;
 	const updated = willSummarizeHistory
-		? `${cleaned}\n\n${HYGIENE_INSTRUCTION}`
+		? [cleaned, telemetryBlock, HYGIENE_INSTRUCTION].filter(Boolean).join("\n\n")
 		: cleaned;
 	preparation.previousSummary = updated;
 	return updated.length;
 }
 
-export function sanitizeCompactionPreparation(preparation) {
+export function sanitizeCompactionPreparation(preparation, options = {}) {
 	if (!preparation || typeof preparation !== "object") {
 		return { readCount: 0, modifiedCount: 0, summaryChars: 0 };
 	}
 	const { readCount, modifiedCount } = sanitizeFileOps(preparation);
-	const summaryChars = sanitizePreviousSummary(preparation);
+	const summaryChars = sanitizePreviousSummary(preparation, options);
 	return { readCount, modifiedCount, summaryChars };
 }
 
-export function registerCompactionHygiene(pi) {
-	pi.on("session_before_compact", (event) => {
-		if (event && event.preparation) {
-			sanitizeCompactionPreparation(event.preparation);
+export function registerCompactionHygiene(pi, { stateRoot = null, now = Date.now } = {}) {
+	const tracker = createTelemetryTracker({ stateRoot, now });
+	const activeExecStarts = new Map();
+	const telemetryByEpoch = new Map();
+
+	pi.on("session_start", () => {
+		tracker.load();
+		activeExecStarts.clear();
+		telemetryByEpoch.clear();
+		return undefined;
+	});
+
+	pi.on("tool_call", (event) => {
+		if (!event || typeof event !== "object" || event.toolCallId === undefined) {
+			return undefined;
+		}
+		if (
+			event.toolName === "bash" &&
+			event.input &&
+			typeof event.input.command === "string" &&
+			BASH_MC_EXEC_RE.test(event.input.command)
+		) {
+			setBoundedMap(activeExecStarts, event.toolCallId, safeNowMs(now), MAX_ACTIVE_EXECS);
 		}
 		return undefined;
+	});
+
+	pi.on("tool_result", (event) => {
+		if (!event || typeof event !== "object" || event.toolCallId === undefined) {
+			return undefined;
+		}
+		if (!activeExecStarts.has(event.toolCallId)) {
+			return undefined;
+		}
+		const startedAt = activeExecStarts.get(event.toolCallId);
+		activeExecStarts.delete(event.toolCallId);
+		const wallSeconds = Number(event.structuredContent?.wall_time_seconds);
+		const durationMs = Number.isFinite(wallSeconds) && wallSeconds >= 0
+			? wallSeconds * 1000
+			: Math.max(0, safeNowMs(now) - startedAt);
+		const exitCode = event.structuredContent?.exit_code;
+		const isError =
+			event.isError === true ||
+			(typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0) ||
+			resultTextContainsExecFailure(event.content);
+		tracker.recordExec(durationMs, isError);
+		return undefined;
+	});
+
+	pi.on("session_before_compact", (event) => {
+		if (event && event.preparation) {
+			const snap = tracker.snapshot();
+			const telemetryBlock = formatRunTelemetryBlock(
+				{ ...snap, compactionCount: snap.compactionCount + 1 },
+				safeNowMs(now),
+			);
+			sanitizeCompactionPreparation(event.preparation, { telemetryBlock });
+		}
+		return undefined;
+	});
+
+	pi.on("session_compact", () => {
+		tracker.recordCompaction(safeNowMs(now));
+		return undefined;
+	});
+
+	pi.on("context", (event) => {
+		if (!event || !Array.isArray(event.messages) || event.messages.length === 0) {
+			return undefined;
+		}
+		const first = event.messages[0];
+		if (!first || typeof first !== "object" || first.role !== "compactionSummary" || typeof first.summary !== "string") {
+			return undefined;
+		}
+		if (first.summary.includes(TELEMETRY_MARKER)) {
+			return undefined;
+		}
+		const epochKey = `compact:${String(first.fromId || first.timestamp || "0")}`;
+		let block = telemetryByEpoch.get(epochKey);
+		if (!block) {
+			block = formatRunTelemetryBlock(tracker.snapshot(), safeNowMs(now));
+			setBoundedMap(telemetryByEpoch, epochKey, block, MAX_TELEMETRY_EPOCHS);
+		}
+		return {
+			messages: [
+				{ ...first, summary: `${first.summary}\n\n${block}` },
+				...event.messages.slice(1),
+			],
+		};
 	});
 }

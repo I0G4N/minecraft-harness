@@ -296,6 +296,140 @@ export function resolveTeamRelPath(filePath, teamRoot, cwd = process.cwd()) {
 	return toPosixRel(relative);
 }
 
+const BASH_SCRIPT_WRITE_RE =
+	/\b(?:open\s*\(|write_text|writeFile|appendFile|rename|replace\s*\(|shutil\.|fs\.)/;
+const BASH_REDIR_TARGET_RE = /(?:^|[\s;|&(])(?:\d*>>?)(?!&)\s*(['"]?)([^\s;|&)'"<>]+)\1/g;
+const BASH_TEE_RE = /\btee\b((?:\s+-[a-zA-Z]+|\s+(['"]?)[^\s;|&)'"<>]+\2)*)/g;
+const BASH_DEST_CMD_RE = /\b(?:mv|cp|install)\b([^\n;|&]+)/g;
+const BASH_MUTATE_CMD_RE = /\b(?:touch|rm|sed)\b([^\n;|&]+)/g;
+const BASH_QUOTED_PATH_RE = /(['"])([^'"\n]*memory\/team\/[^'"\n]+)\1/g;
+
+function stripHeredocBodies(command) {
+	const lines = command.split("\n");
+	const kept = [];
+	let endMarker = null;
+	for (const line of lines) {
+		if (endMarker !== null) {
+			if (line.trim() === endMarker) {
+				endMarker = null;
+			}
+			continue;
+		}
+		kept.push(line);
+		const match = line.match(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/);
+		if (match) {
+			endMarker = match[2];
+		}
+	}
+	return kept.join("\n");
+}
+
+function cleanBashCandidate(raw) {
+	if (typeof raw !== "string") {
+		return "";
+	}
+	let cleaned = raw.trim();
+	if (
+		(cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+		(cleaned.startsWith("'") && cleaned.endsWith("'"))
+	) {
+		cleaned = cleaned.slice(1, -1);
+	}
+	return cleaned.replace(/[;&|)]+$/g, "");
+}
+
+function splitShellSegments(command) {
+	return command
+		.split(/\n|&&|\|\||;/)
+		.map((seg) => seg.trim())
+		.filter(Boolean);
+}
+
+function addResolvedTeamPath(out, candidate, teamMemoryRoot, cwd) {
+	const cleaned = cleanBashCandidate(candidate);
+	if (!cleaned || cleaned.startsWith("&") || cleaned === "/dev/null" || !cleaned.includes("memory/team/")) {
+		return;
+	}
+	const rel = resolveTeamRelPath(cleaned, teamMemoryRoot, cwd);
+	if (rel) {
+		out.add(rel);
+	}
+}
+
+function tokenizeSimpleArgs(argText) {
+	const tokens = [];
+	const re = /'([^']*)'|"([^"]*)"|(\S+)/g;
+	let match;
+	while ((match = re.exec(argText)) !== null) {
+		tokens.push(match[1] ?? match[2] ?? match[3] ?? "");
+	}
+	return tokens;
+}
+
+/**
+ * Extract explicit `memory/team/<relPath>` write targets from a bash command,
+ * even when `mc exec` / `mc submit` is chained in the same shell invocation.
+ */
+export function extractSelfTeamWritePathsFromBash(command, teamMemoryRoot, cwd) {
+	const targets = new Set();
+	if (typeof command !== "string" || !command || !command.includes("memory/team/")) {
+		return targets;
+	}
+	const stripped = stripHeredocBodies(command);
+
+	// 1. Redirections (`>`, `>>`) anywhere outside heredoc bodies.
+	BASH_REDIR_TARGET_RE.lastIndex = 0;
+	let match;
+	while ((match = BASH_REDIR_TARGET_RE.exec(stripped)) !== null) {
+		addResolvedTeamPath(targets, match[2], teamMemoryRoot, cwd);
+	}
+
+	// 2. Command-level writes (`tee`, `mv`, `cp`, `install`, `touch`, `rm`, `sed -i`, inline scripts).
+	for (const segment of splitShellSegments(stripped)) {
+		if (!segment.includes("memory/team/")) {
+			continue;
+		}
+		BASH_TEE_RE.lastIndex = 0;
+		while ((match = BASH_TEE_RE.exec(segment)) !== null) {
+			for (const tok of tokenizeSimpleArgs(match[1] || "")) {
+				if (tok.startsWith("-")) {
+					continue;
+				}
+				addResolvedTeamPath(targets, tok, teamMemoryRoot, cwd);
+			}
+		}
+
+		BASH_DEST_CMD_RE.lastIndex = 0;
+		while ((match = BASH_DEST_CMD_RE.exec(segment)) !== null) {
+			const args = tokenizeSimpleArgs(match[1] || "").filter((tok) => tok && !tok.startsWith("-"));
+			const dest = args.length > 0 ? args[args.length - 1] : "";
+			addResolvedTeamPath(targets, dest, teamMemoryRoot, cwd);
+		}
+
+		BASH_MUTATE_CMD_RE.lastIndex = 0;
+		while ((match = BASH_MUTATE_CMD_RE.exec(segment)) !== null) {
+			const full = match[0];
+			if (/^sed\b/.test(full) && !/\s-i\b|\s--in-place\b/.test(full)) {
+				continue;
+			}
+			for (const tok of tokenizeSimpleArgs(match[1] || "")) {
+				if (tok.startsWith("-")) {
+					continue;
+				}
+				addResolvedTeamPath(targets, tok, teamMemoryRoot, cwd);
+			}
+		}
+
+		if (/\b(?:python\d*|node)\b/.test(segment) && BASH_SCRIPT_WRITE_RE.test(segment)) {
+			BASH_QUOTED_PATH_RE.lastIndex = 0;
+			while ((match = BASH_QUOTED_PATH_RE.exec(segment)) !== null) {
+				addResolvedTeamPath(targets, match[2], teamMemoryRoot, cwd);
+			}
+		}
+	}
+	return targets;
+}
+
 /**
  * Heuristic check for bash commands that likely mutate `memory/team/` directly
  * (as opposed to invoking `mc exec`/`mc submit` or read-only shell commands).
@@ -307,10 +441,19 @@ export function isLikelySelfTeamWriteBash(command) {
 	if (!command.includes("memory/team")) {
 		return false;
 	}
-	if (BASH_MC_EXEC_RE.test(command)) {
-		return false;
+	const stripped = stripHeredocBodies(command);
+	for (const segment of splitShellSegments(stripped)) {
+		if (!segment.includes("memory/team")) {
+			continue;
+		}
+		if (BASH_MC_EXEC_RE.test(segment)) {
+			continue;
+		}
+		if (BASH_WRITE_RE.test(segment)) {
+			return true;
+		}
 	}
-	return BASH_WRITE_RE.test(command);
+	return false;
 }
 
 function appendTextBlock(content, addition, markerToAvoid = "") {
@@ -406,9 +549,15 @@ function extractCallMeta(toolName, input, teamMemoryRoot, cwd) {
 		name === "read" || name === "write" || name === "edit"
 			? resolveTeamRelPath(args.path, teamMemoryRoot, cwd)
 			: null;
-	const likelySelfBashWrite =
-		name === "bash" ? isLikelySelfTeamWriteBash(args.command) : false;
-	return { toolName: name, teamRelPath, likelySelfBashWrite };
+	const command = name === "bash" && typeof args.command === "string" ? args.command : "";
+	const selfBashPaths =
+		name === "bash" ? extractSelfTeamWritePathsFromBash(command, teamMemoryRoot, cwd) : new Set();
+	const likelySelfBashWildcard =
+		name === "bash" &&
+		selfBashPaths.size === 0 &&
+		!BASH_MC_EXEC_RE.test(command) &&
+		isLikelySelfTeamWriteBash(command);
+	return { toolName: name, teamRelPath, selfBashPaths, likelySelfBashWildcard };
 }
 
 /**
@@ -537,8 +686,13 @@ export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null 
 			) {
 				continue;
 			}
-			if (meta.toolName === "bash" && meta.likelySelfBashWrite) {
-				continue;
+			if (meta.toolName === "bash") {
+				if (meta.selfBashPaths && meta.selfBashPaths.has(change.relPath)) {
+					continue;
+				}
+				if (meta.likelySelfBashWildcard) {
+					continue;
+				}
 			}
 			pendingExternal.set(change.relPath, change);
 		}

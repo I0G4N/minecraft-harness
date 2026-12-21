@@ -217,3 +217,43 @@ class RenderProgramTextTests(unittest.TestCase):
                 rc = main(["--url", "http://runtime.test", "--agent", "alice", "--token-env", "TEST_PLAYER_TOKEN", "exec", "--file", str(source)])
             self.assertEqual(rc, 2)
             self.assertIn("ValueError: runtime URL, player ID and player-token environment variable are required", stderr.getvalue())
+
+    def test_default_timeout_ms_is_180000_and_honors_env(self):
+        from minecraft_harness.program_cli import _default_timeout_ms
+
+        captured_timeouts = []
+
+        async def handle(request):
+            if request.url.path.endswith("/sessions/alice"):
+                return httpx.Response(200, json={"run_id": "run", "world_epoch": 0})
+            if request.method == "POST":
+                body = json.loads(request.content)
+                captured_timeouts.append(body.get("timeout_ms"))
+                return httpx.Response(202, json={"status": "succeeded", "execution_id": "ok", "result": 1})
+            return httpx.Response(200, json={"status": "succeeded", "execution_id": "ok", "result": 1})
+
+        original_client = httpx.AsyncClient
+
+        def client_factory(**kwargs):
+            return original_client(**kwargs, transport=httpx.MockTransport(handle))
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MC_PROGRAM_TIMEOUT_MS", None)
+            self.assertEqual(_default_timeout_ms(), 180000)
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "action.js"
+                source.write_text("return 1")
+                stdout = io.StringIO()
+                with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": "tok"}, clear=False), \
+                     patch("minecraft_harness.program_cli.httpx.AsyncClient", client_factory), \
+                     patch("sys.stdout", stdout):
+                    rc = main(["--url", "http://runtime.test", "--agent", "alice", "--token-env", "TEST_PLAYER_TOKEN", "exec", "--file", str(source)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured_timeouts[-1], 180000)
+
+        with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "90000"}, clear=False):
+            self.assertEqual(_default_timeout_ms(), 90000)
+        with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "abc"}, clear=False):
+            self.assertEqual(_default_timeout_ms(), 180000)
+        with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "0"}, clear=False):
+            self.assertEqual(_default_timeout_ms(), 180000)

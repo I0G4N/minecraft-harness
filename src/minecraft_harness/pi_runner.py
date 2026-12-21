@@ -654,11 +654,12 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             f"team-shared files live in ~/memory/team ({spec.team_memory_root}). "
             "Use read, write, edit, or bash; keep files compact and phase-scoped "
             "(prune outdated cautions when conditions change).",
-            "- Shared memory layout: keep permanent lessons, verified constraints, and paths to "
+            "- Shared memory layout: keep permanent lessons, verified durable baselines, and paths to "
             "reusable ~/memory/team/ helpers in ~/memory/team/PINNED.md (concise, under ~6 KB; "
-            "automatically re-shown after compaction). Keep live state in per-topic or per-player "
-            "files updated cleanly via temp-file replace rather than appending unbounded logs or "
-            "concurrently overwriting one monolithic file.",
+            "automatically re-shown after compaction); distinguish temporary workarounds from "
+            "permanent fixes and prune or retire workarounds that no longer advance the objective. "
+            "Keep live state in per-topic or per-player files updated cleanly via temp-file replace "
+            "rather than appending unbounded logs or concurrently overwriting one monolithic file.",
         ])
     else:
         lines.extend([
@@ -693,34 +694,36 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
     if shared:
         lines.extend([
             "- Closed-loop programs & shared helpers: package each sub-task into a self-contained "
-            "20-60s run (observe -> multi-step loop with local retry/fallback -> verify -> clean "
-            "up active controls/goals in `finally`) rather than 1-5s atomic probes or exiting on "
-            "the first local error. Store verified reusable helpers or background monitors under "
-            "~/memory/team/ (indexed in ~/memory/team/PINNED.md) so any teammate can install them "
-            "onto `globalThis` via `mc exec --file ~/memory/team/<file>.js` or bundle them before "
-            "running; overwrite/reuse scratch script paths.",
+            "30-180s run (observe -> multi-step loop with local retry/fallback -> verify -> clean "
+            "up active controls/goals in `finally`) rather than spending a turn on 1-5s atomic probes, "
+            "install-only calls, or exiting on the first local error. Store verified reusable helpers "
+            "or background monitors under ~/memory/team/ (indexed in ~/memory/team/PINNED.md) and "
+            "load or reuse `globalThis` helpers inline at the start of a substantive run (or via "
+            "`mc exec --file ~/memory/team/<file>.js`); overwrite/reuse scratch script paths.",
             "- Chat hygiene: keep game chat rare, concise, and high-signal (one short message under "
             "~150 chars for key updates only); put detailed state or coordinates in ~/memory/team/ "
-            "and avoid polling teammates for status replies.",
+            "and avoid polling teammates for status replies. Split into independent non-overlapping "
+            "sub-tasks via ~/memory/team/ rather than crowding the same local bottleneck or "
+            "coordinating every step in chat.",
         ])
     else:
         lines.extend([
-            "- Closed-loop programs & helpers: package each sub-task into a self-contained 20-60s "
+            "- Closed-loop programs & helpers: package each sub-task into a self-contained 30-180s "
             "run (observe -> multi-step loop with local retry/fallback -> verify -> clean up active "
-            "controls/goals in `finally`) rather than 1-5s atomic probes or exiting on the first "
-            "local error. Store verified reusable helpers or background monitors under "
-            "~/memory/private/ and reuse `globalThis` helpers across runs; overwrite/reuse scratch "
-            "script paths.",
+            "controls/goals in `finally`) rather than spending a turn on 1-5s atomic probes, "
+            "install-only calls, or exiting on the first local error. Store verified reusable helpers "
+            "or background monitors under ~/memory/private/ and load or reuse `globalThis` helpers "
+            "inline at the start of substantive runs; overwrite/reuse scratch script paths.",
             "- Chat hygiene: keep game chat rare, concise, and high-signal (one short message under "
             "~150 chars for key updates only); avoid polling for status replies.",
         ])
 
     lines.append(
-        "- Strategy adaptation: when repeated attempts in the same local area or approach stop "
-        "advancing the overall objective, step back to diagnose the structural root cause "
-        "(missing durable baseline, repeated single-point failure, or stale assumptions), record "
-        "the permanent lesson in memory, and switch strategy rather than repeating short recovery "
-        "loops."
+        "- Strategy adaptation: when repeated attempts in the same local area, sub-task, or "
+        "workaround stop advancing the overall objective, step back to diagnose the structural "
+        "root cause (missing durable baseline, repeated single-point failure, or stale "
+        "assumptions), record the permanent lesson in memory, retire the ineffective workaround, "
+        "and switch to a higher-leverage approach rather than repeating short recovery loops."
     )
 
     known_tools = set(PI_BUILTIN_TOOLS) | set(PI_MEMORY_TOOLS) | set(PI_WEB_TOOLS)
@@ -1418,6 +1421,9 @@ def _child_environment(spec: PiSpec, *, home: Path, bin_dir: Path,
         environment[key] = value
     if spec.broker_socket and "MC_RUNTIME_SOCKET" not in environment:
         environment["MC_RUNTIME_SOCKET"] = spec.broker_socket
+    raw_program_timeout_ms = spec.agent_config.get("program_timeout_ms") if isinstance(spec.agent_config, Mapping) else None
+    if not isinstance(raw_program_timeout_ms, bool) and isinstance(raw_program_timeout_ms, int) and raw_program_timeout_ms >= 10:
+        environment["MC_PROGRAM_TIMEOUT_MS"] = str(raw_program_timeout_ms)
     if preload_guard is not None:
         # Post-exec constructor sets PR_SET_DUMPABLE=0 in the Pi CLI and in
         # every process it spawns (bash/tools); preserve any inherited preload.
@@ -1705,6 +1711,7 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
                 if (spec.shared_memory and spec.team_memory_root is not None)
                 else None
             ),
+            "state_root": str(spec.state_root),
         }
     except BaseException:
         if bridge is not None:

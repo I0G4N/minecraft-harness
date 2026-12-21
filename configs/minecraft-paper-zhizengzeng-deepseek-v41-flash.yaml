@@ -42,11 +42,10 @@ model:
   extra_body:
     thinking:
       type: enabled
-    # Calibrated across s6 (max: ~1,827 reasoning tokens/call, P90 28-38s), s8
-    # (medium: avg 1,139 reasoning tokens/call, P90 26.9s), and s9 (low: fast
-    # calls but stalled strategically). Pairing medium with Plan-A hygiene,
-    # 200-char chat clip, and compaction-immune persistent team memory.
-    reasoning_effort: medium
+    # Calibrated across s6 (max), s8 (medium), s9 (low), and s12 (medium):
+    # raising to high with 180s default exec timeout and compaction bottleneck
+    # audits to improve multi-step planning and reduce short-loop thrashing.
+    reasoning_effort: high
   timeout_s: 300
 collaboration:
   game_chat: true
@@ -79,7 +78,7 @@ runtime:
   runner_container_memory_mb: 1024
   runner_container_cpus: 1.0
   runner_container_read_only: true
-  program_timeout_default_s: 60
+  program_timeout_default_s: 180
   program_timeout_max_s: 194400
   response_max_bytes: 268435456
   max_background_jobs: 8

@@ -12,6 +12,7 @@ import {
 	TEAM_SNAPSHOT_START,
 	buildTeamMemorySnapshot,
 	diffSnapshots,
+	extractSelfTeamWritePathsFromBash,
 	formatExternalChangeHint,
 	isLikelySelfTeamWriteBash,
 	registerTeamMemory,
@@ -257,6 +258,78 @@ test("tool_call/tool_result notify once on external updates, suppress self-write
 			}, { cwd: wsDir });
 			assert.ok(r6);
 			assert.ok(r6.content[0].text.includes("helper.js"));
+
+			// 7. Chained heredoc write + mc exec suppresses ONLY the self-written file.
+			const chainedHeredoc = "cat > ~/memory/team/player1.md <<'EOF'\nhi\nEOF\nmc exec --file run.js";
+			assert.deepEqual([...extractSelfTeamWritePathsFromBash(chainedHeredoc, teamDir, wsDir)], ["player1.md"]);
+			pi.emit("tool_call", { toolCallId: "t7", toolName: "bash", input: { command: chainedHeredoc } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "player1.md"), "hi\n");
+			assert.equal(
+				pi.emit("tool_result", {
+					toolCallId: "t7",
+					toolName: "bash",
+					input: { command: chainedHeredoc },
+					content: [{ type: "text", text: "ok" }],
+				}, { cwd: wsDir }),
+				undefined,
+			);
+
+			// 8. Chained heredoc write + teammate update to another file STILL notifies the teammate file.
+			pi.emit("tool_call", { toolCallId: "t8", toolName: "bash", input: { command: chainedHeredoc } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "player1.md"), "hi v2\n");
+			fs.writeFileSync(path.join(teamDir, "p2lib.js"), "export const v = 2;\n");
+			const r8 = pi.emit("tool_result", {
+				toolCallId: "t8",
+				toolName: "bash",
+				input: { command: chainedHeredoc },
+				content: [{ type: "text", text: "ok" }],
+			}, { cwd: wsDir });
+			assert.ok(r8);
+			assert.ok(r8.content[0].text.includes("[Note: shared memory updated by teammate: p2lib.js"));
+			assert.ok(!r8.content[0].text.includes("player1.md"));
+
+			// 9. Chained mv and tee + mc exec suppress their explicit targets.
+			const mvCmd = "mv /tmp/s.tmp ~/memory/team/status.md && mc exec --file run.js";
+			assert.deepEqual([...extractSelfTeamWritePathsFromBash(mvCmd, teamDir, wsDir)], ["status.md"]);
+			pi.emit("tool_call", { toolCallId: "t9", toolName: "bash", input: { command: mvCmd } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "status.md"), "moved\n");
+			assert.equal(
+				pi.emit("tool_result", {
+					toolCallId: "t9",
+					toolName: "bash",
+					input: { command: mvCmd },
+					content: [{ type: "text", text: "ok" }],
+				}, { cwd: wsDir }),
+				undefined,
+			);
+
+			const teeCmd = "printf hi | tee -a ~/memory/team/notes.md && mc exec --file run.js";
+			assert.deepEqual([...extractSelfTeamWritePathsFromBash(teeCmd, teamDir, wsDir)], ["notes.md"]);
+			pi.emit("tool_call", { toolCallId: "t10", toolName: "bash", input: { command: teeCmd } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "notes.md"), "hi\n");
+			assert.equal(
+				pi.emit("tool_result", {
+					toolCallId: "t10",
+					toolName: "bash",
+					input: { command: teeCmd },
+					content: [{ type: "text", text: "ok" }],
+				}, { cwd: wsDir }),
+				undefined,
+			);
+
+			// 10. Read-only mc exec of a team helper while teammate edits it STILL notifies.
+			const runHelperCmd = "mc exec --file ~/memory/team/helper.js";
+			assert.deepEqual([...extractSelfTeamWritePathsFromBash(runHelperCmd, teamDir, wsDir)], []);
+			pi.emit("tool_call", { toolCallId: "t11", toolName: "bash", input: { command: runHelperCmd } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "helper.js"), "export function helper() { return 2; }\n");
+			const r11 = pi.emit("tool_result", {
+				toolCallId: "t11",
+				toolName: "bash",
+				input: { command: runHelperCmd },
+				content: [{ type: "text", text: "ok" }],
+			}, { cwd: wsDir });
+			assert.ok(r11);
+			assert.ok(r11.content[0].text.includes("helper.js"));
 		} finally {
 			if (prevHome === undefined) {
 				delete process.env.HOME;
