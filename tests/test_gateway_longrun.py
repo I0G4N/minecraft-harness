@@ -12,7 +12,13 @@ from unittest.mock import patch
 import httpx
 
 from minecraft_harness.config import validate_config
-from minecraft_harness.execution.gateway import ExecutionGateway, RuntimeReliabilityError, RuntimeUnavailable, _tagged_processes
+from minecraft_harness.execution.gateway import (
+    EXEC_TELEMETRY_FILENAME,
+    ExecutionGateway,
+    RuntimeReliabilityError,
+    RuntimeUnavailable,
+    _tagged_processes,
+)
 from minecraft_harness.recorder import Recorder
 
 
@@ -353,3 +359,119 @@ class GatewayLongrunTests(unittest.IsolatedAsyncioTestCase):
                    if event['kind'] == 'runtime_shutdown_retry']
         self.assertGreaterEqual(len(retries), 1)
         self.assertEqual(retries[0]['payload']['agent_id'], 'alice')
+
+    async def test_exec_telemetry_tracks_durations_chat_and_deduplicates_across_paths(self):
+        config = validate_config({})['runtime']
+        gateway = ExecutionGateway(config, self.recorder, ['alice'], self.path)
+        gateway.url = 'http://runtime.test'
+        gateway.token = 'test-token'
+        gateway.world_epoch = 0
+        session = {
+            'agent_id': 'alice',
+            'username': 'alice',
+            'run_id': self.recorder.run_id,
+            'session_id': 'sess-telemetry',
+            'world_epoch': 0,
+            'runtime_epoch': 1,
+            'paused': False,
+            'closed': False,
+        }
+        gateway.sessions['alice'] = session
+
+        # Without agents/alice directory, telemetry must not create directories or files.
+        rec_skip = {
+            'execution_id': '00000000-0000-0000-0000-000000000000',
+            'request_id': 'r0',
+            'status': 'succeeded',
+            'started_at': '2026-12-21T10:00:00.000Z',
+            'finished_at': '2026-12-21T10:00:01.000Z',
+            'world_epoch': 0,
+            'runtime_epoch': 1,
+        }
+        gateway._record_exec_telemetry('alice', rec_skip)
+        self.assertFalse((self.path / 'agents' / 'alice').exists())
+
+        agent_dir = self.path / 'agents' / 'alice'
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        telemetry_path = agent_dir / EXEC_TELEMETRY_FILENAME
+
+        rec1 = {
+            'execution_id': '11111111-1111-1111-1111-111111111111',
+            'request_id': 'r1',
+            'status': 'succeeded',
+            'started_at': '2026-12-21T10:00:00.000Z',
+            'finished_at': '2026-12-21T10:00:02.500Z',
+            'world_epoch': 0,
+            'runtime_epoch': 1,
+        }
+        rec2 = {
+            'execution_id': '22222222-2222-2222-2222-222222222222',
+            'request_id': 'r2',
+            'status': 'failed',
+            'started_at': '2026-12-21T10:01:00.000Z',
+            'finished_at': '2026-12-21T10:01:12.000Z',
+            'world_epoch': 0,
+            'runtime_epoch': 1,
+        }
+
+        async def mock_transport(request):
+            path, method = request.url.path, request.method
+            if method == 'POST' and path.endswith('/programs'):
+                body = json.loads(request.content)
+                return httpx.Response(202, json={
+                    'execution_id': rec1['execution_id'] if body['request_id'] == 'r1' else rec2['execution_id'],
+                    'request_id': body['request_id'],
+                    'request_sequence': body['request_sequence'],
+                    'status': 'queued',
+                    **gateway._identity(session),
+                })
+            if method == 'POST' and path.endswith('/events/ack'):
+                body = json.loads(request.content)
+                return httpx.Response(200, json={**session, 'acked_cursor': body.get('cursor', 0)})
+            return httpx.Response(404, json={'error': 'unexpected'})
+
+        await gateway.client.aclose()
+        gateway.client = httpx.AsyncClient(transport=httpx.MockTransport(mock_transport), trust_env=False)
+        try:
+            await gateway.submit('alice', 'bot.chat("hi")', 60000, 'r1')
+            await gateway.submit('alice', 'return 1', 60000, 'r2')
+            # Observe rec1 via _observe_finished first.
+            await gateway._observe_finished('alice', rec1)
+
+            def ev(cursor, kind, payload):
+                return {
+                    'session_id': session['session_id'],
+                    'run_id': session['run_id'],
+                    'world_epoch': 0,
+                    'runtime_epoch': 1,
+                    'cursor': cursor,
+                    'kind': kind,
+                    'payload': payload,
+                }
+
+            batch = {
+                **session,
+                'next_cursor': 5,
+                'has_more': False,
+                'events': [
+                    ev(1, 'bot_chat', ['alice', 'hi']),
+                    ev(2, 'bot_chat', ['bob', 'peer msg']),
+                    ev(3, 'bot_chat', ['alice', 'done']),
+                    ev(4, 'execution_succeeded', {'record': rec1}),
+                    ev(5, 'execution_failed', {'record': rec2}),
+                ],
+            }
+            await gateway._commit_ack('alice', session, batch)
+            # Replaying the exact same batch must not double-count executions or chat.
+            await gateway._commit_ack('alice', session, batch)
+        finally:
+            await gateway.client.aclose()
+
+        data = json.loads(telemetry_path.read_text(encoding='utf-8'))
+        self.assertEqual(data['execCalls'], 2)
+        self.assertEqual(data['shortExecCalls'], 1)
+        self.assertEqual(data['execErrors'], 1)
+        self.assertEqual(data['totalDurationMs'], 14500)
+        self.assertEqual(data['recentDurationsMs'], [2500, 12000])
+        self.assertEqual(data['chatExecCalls'], 1)
+        self.assertEqual(data['chatSentCount'], 2)

@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+	MAX_CODE_INDEX_FILES,
 	MAX_INDEX_FILES,
 	MAX_PINNED_CHARS,
 	PINNED_FILENAME,
@@ -366,6 +367,133 @@ test("rendered snapshot and change hint are domain-neutral without harness or ga
 			"farm", "lava", "portal",
 		]) {
 			assert.ok(!combined.includes(forbidden), `forbidden term: ${forbidden}`);
+		}
+	});
+});
+
+test("buildTeamMemorySnapshot highlights shared code modules with age even when >MAX_INDEX_FILES notes exist", () => {
+	withTempDir((root) => {
+		const nowMs = 1_800_000_000_000;
+		const libPath = path.join(root, "lib.js");
+		fs.writeFileSync(libPath, "export const helper = 1;\n", "utf8");
+		const oldSec = (nowMs - 7.5 * 3_600_000) / 1000;
+		fs.utimesSync(libPath, oldSec, oldSec);
+
+		const runShPath = path.join(root, "run.sh");
+		fs.writeFileSync(runShPath, "#!/bin/sh\necho ok\n", "utf8");
+		const recentSec = (nowMs - 20 * 60_000) / 1000;
+		fs.utimesSync(runShPath, recentSec, recentSec);
+
+		for (let i = 0; i < MAX_INDEX_FILES + 5; i += 1) {
+			const p = path.join(root, `note_${i}.md`);
+			fs.writeFileSync(p, "newer note\n", "utf8");
+			const noteSec = (nowMs - 10_000 - i * 1000) / 1000;
+			fs.utimesSync(p, noteSec, noteSec);
+		}
+		assert.ok(MAX_CODE_INDEX_FILES > 0);
+		const snap = buildTeamMemorySnapshot(root, { nowMs });
+		assert.ok(snap.includes("Shared code modules under ~/memory/team/ (2 file(s)):"));
+		assert.ok(snap.includes("- ~/memory/team/lib.js ("));
+		assert.ok(snap.includes("updated 7.5h ago)"));
+		assert.ok(snap.includes("- ~/memory/team/run.sh ("));
+		assert.ok(snap.includes("updated 20m ago)"));
+
+		// Verify frozen epoch snapshot stays stable with injected `now`.
+		const pi = createFakePi();
+		let clock = nowMs;
+		registerTeamMemory(pi, { enabled: true, teamMemoryRoot: root, now: () => clock });
+		const initMsg = { role: "user", timestamp: 500, content: [{ type: "text", text: "Go." }] };
+		const r1 = pi.emit("context", { type: "context", messages: [initMsg] });
+		clock += 3_600_000;
+		const r2 = pi.emit("context", { type: "context", messages: [initMsg] });
+		assert.equal(r2.messages[0].content[0].text, r1.messages[0].content[0].text);
+	});
+});
+
+test("skips staging filenames while keeping new.md, and suppresses python3 heredoc and multiline -c self-echo", () => {
+	withTempDir((root) => {
+		const fakeHome = path.join(root, "home");
+		const teamDir = path.join(root, "team");
+		const wsDir = path.join(root, "workspace");
+		fs.mkdirSync(path.join(fakeHome, "memory"), { recursive: true });
+		fs.mkdirSync(teamDir, { recursive: true });
+		fs.mkdirSync(path.join(wsDir, "memory"), { recursive: true });
+		fs.symlinkSync(teamDir, path.join(fakeHome, "memory", "team"));
+		fs.symlinkSync(teamDir, path.join(wsDir, "memory", "team"));
+
+		const prevHome = process.env.HOME;
+		process.env.HOME = fakeHome;
+		try {
+			for (const skip of ["PINNED.new.md", "player3.md.new", "PINNED.new", "PINNED.md.bak", "draft.part"]) {
+				fs.writeFileSync(path.join(teamDir, skip), "temp", "utf8");
+			}
+			fs.writeFileSync(path.join(teamDir, "new.md"), "legit", "utf8");
+			const scanned = scanTeamMemoryDir(teamDir);
+			for (const skip of ["PINNED.new.md", "player3.md.new", "PINNED.new", "PINNED.md.bak", "draft.part"]) {
+				assert.ok(!scanned.has(skip), `should skip ${skip}`);
+			}
+			assert.ok(scanned.has("new.md"), "must keep new.md");
+
+			// Exact s13 player3 L913 regression case.
+			const l913Cmd = [
+				"cat > ~/memory/team/PINNED.new.md <<'EOF'",
+				"# Notes",
+				"EOF",
+				"python3 - <<'PY'",
+				"p='~/memory/team/PINNED.md'",
+				"s=open('~/memory/team/PINNED.new.md').read()",
+				"open(p,'w').write(s)",
+				"open('~/memory/team/player3.md','w').write('''# player3''')",
+				"PY",
+			].join("\n");
+			const targets = extractSelfTeamWritePathsFromBash(l913Cmd, teamDir, wsDir);
+			assert.ok(targets.has("PINNED.md"), "PINNED.md must be suppressed");
+			assert.ok(targets.has("player3.md"), "player3.md must be suppressed");
+
+			const pi = createFakePi();
+			registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir });
+			pi.emit("tool_call", { toolCallId: "py1", toolName: "bash", input: { command: l913Cmd } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "PINNED.md"), "updated pinned\n", "utf8");
+			fs.writeFileSync(path.join(teamDir, "player3.md"), "updated p3\n", "utf8");
+			fs.writeFileSync(path.join(teamDir, "player2.md"), "teammate note\n", "utf8");
+			const res = pi.emit("tool_result", {
+				toolCallId: "py1",
+				toolName: "bash",
+				input: { command: l913Cmd },
+				content: [{ type: "text", text: "ok" }],
+			}, { cwd: wsDir });
+			assert.ok(res);
+			assert.ok(res.content[0].text.includes("player2.md"));
+			assert.ok(!res.content[0].text.includes("PINNED.md"));
+			assert.ok(!res.content[0].text.includes("player3.md"));
+
+			// Multi-line python3 -c write suppression.
+			const multilineCmd = "python3 -c \"p='~/memory/team/status.md'\nopen(p, 'w').write('ok')\"";
+			assert.ok(extractSelfTeamWritePathsFromBash(multilineCmd, teamDir, wsDir).has("status.md"));
+
+			// Read-only python3 heredoc must NOT suppress teammate updates.
+			const readOnlyPy = [
+				"python3 - <<'PY'",
+				"print(open('~/memory/team/PINNED.md').read())",
+				"PY",
+			].join("\n");
+			assert.equal(extractSelfTeamWritePathsFromBash(readOnlyPy, teamDir, wsDir).size, 0);
+			pi.emit("tool_call", { toolCallId: "py2", toolName: "bash", input: { command: readOnlyPy } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "PINNED.md"), "teammate pinned v2\n", "utf8");
+			const roRes = pi.emit("tool_result", {
+				toolCallId: "py2",
+				toolName: "bash",
+				input: { command: readOnlyPy },
+				content: [{ type: "text", text: "printed" }],
+			}, { cwd: wsDir });
+			assert.ok(roRes);
+			assert.ok(roRes.content[0].text.includes("PINNED.md"));
+		} finally {
+			if (prevHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = prevHome;
+			}
 		}
 	});
 });

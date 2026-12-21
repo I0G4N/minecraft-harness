@@ -231,6 +231,20 @@ class PaperPlayerPromptTests(unittest.TestCase):
         self.assertIn("Use mc_execute for synchronous execution", strict)
         self.assertIn("unfinished async work forces a runtime reset", strict)
 
+    def test_prompt_default_timeout_reflects_config(self):
+        base = {"profile": "paper_aligned", "goal": GOAL, "peers": ["player2"], "agent_id": "player1"}
+        self.assertIn("timeout that you choose (60 seconds by default)", paper_player_prompt(base))
+        for cfg in (
+            {**base, "program_timeout_ms": 180000},
+            {**base, "program_timeout_default_s": 180},
+        ):
+            rendered = paper_player_prompt(cfg)
+            lowered = rendered.lower()
+            self.assertIn("timeout that you choose (180 seconds by default)", lowered)
+            for term in HARNESS_TERMS:
+                with self.subTest(cfg=cfg, term=term):
+                    self.assertNotIn(term, lowered)
+
 
 class PaperObserverPromptTests(unittest.TestCase):
     def setUp(self):

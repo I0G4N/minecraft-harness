@@ -88,6 +88,16 @@ def _paper_reference_root(config: dict) -> str:
     return "/reference"
 
 
+def _paper_default_timeout_s(config: dict) -> int:
+    raw_s = config.get("program_timeout_default_s")
+    if not isinstance(raw_s, bool) and isinstance(raw_s, (int, float)) and raw_s >= 1:
+        return int(round(raw_s))
+    raw_ms = config.get("program_timeout_ms")
+    if not isinstance(raw_ms, bool) and isinstance(raw_ms, (int, float)) and raw_ms >= 1000:
+        return int(round(raw_ms / 1000.0))
+    return 60
+
+
 def _paper_environment(config: dict) -> str:
     """Short environment description from §2.1; contains no game strategy."""
     workspace_clause = (
@@ -101,11 +111,12 @@ def _paper_environment(config: dict) -> str:
         else "you also have a persistent private memory. "
     )
     reference_root = _paper_reference_root(config)
+    timeout_s = _paper_default_timeout_s(config)
     return (
         "You interact with the game only through a command-line client: write each JavaScript "
         "program to a file in your workspace and run it with `mc exec --file <path>`. The client "
         "sends the program to your own Mineflayer bot on the game server, waits up to a timeout "
-        "that you choose (60 seconds by default), and prints what the program logged and "
+        f"that you choose ({timeout_s} seconds by default), and prints what the program logged and "
         "returned. The program runs as the body of an asynchronous function that receives the "
         "bot, with the pathfinding plugin loaded and no helpers added. It can load the built-in "
         "modules of Node.js and the installed Mineflayer packages, but it cannot start processes "
@@ -220,6 +231,7 @@ def _strict_player_prompt(config: dict) -> str:
         if config.get("chat_delivery") == "program_output" else
         "Chat reaches every bot; new chat and other game events are delivered as durable events. "
     )
+    timeout_s = _paper_default_timeout_s(config)
     return (
         f"Prompt version: {STRICT_PROMPT_VERSION}. Agent: {config['agent_id']}. " + PRINCIPLES +
         f"Objective: {config.get('goal', 'Explore the assigned experiment objective')}. "
@@ -234,7 +246,7 @@ def _strict_player_prompt(config: dict) -> str:
            "returns. ") +
         "bot, globals, console, require and lifecycle helpers are provided; the pathfinding plugin "
         "is loaded and no game helpers are added. "
-        "A program runs until it finishes or reaches the timeout you choose (60 seconds by "
+        f"A program runs until it finishes or reaches the timeout you choose ({timeout_s} seconds by "
         "default); values stored on globals persist between programs and are lost on a world or "
         "runtime reset. " + workspace + chat_channel +
         "The game server records chat, deaths and advancements and the harness archives that log. "

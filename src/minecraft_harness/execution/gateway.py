@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from datetime import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -21,6 +24,45 @@ from ..recorder import TransportGapError
 from .broker import SubmissionBroker
 
 TERMINAL = {"succeeded", "failed", "timed_out", "cancelled", "interrupted", "rejected", "invalidated"}
+
+EXEC_TELEMETRY_FILENAME = "exec_telemetry.json"
+_EXEC_TELEMETRY_MAX_DURATIONS = 64
+_EXEC_TELEMETRY_MAX_SEEN_IDS = 128
+_EXEC_TELEMETRY_MAX_SUBMISSION_CHAT = 512
+_SHORT_EXEC_MS = 5000
+_BOT_CHAT_RE = re.compile(r"\bbot\.chat\s*\(")
+_TERMINAL_EVENT_KINDS = frozenset({
+    "execution_succeeded",
+    "execution_failed",
+    "execution_timed_out",
+    "execution_cancelled",
+    "execution_interrupted",
+})
+
+
+def _nonneg_int(value, fallback=0):
+    if isinstance(value, bool):
+        return fallback
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return num if num >= 0 else fallback
+
+
+def _parse_exec_duration_ms(record):
+    if not isinstance(record, dict):
+        return None
+    started = record.get("started_at")
+    finished = record.get("finished_at")
+    if not isinstance(started, str) or not isinstance(finished, str):
+        return None
+    try:
+        t0 = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+        return max(0, int(round((t1 - t0).total_seconds() * 1000)))
+    except ValueError:
+        return None
 
 
 class RuntimeUnavailable(RuntimeError):
@@ -80,6 +122,107 @@ class ExecutionGateway:
         self.recovery_lock = asyncio.Lock()
         self.cli_broker = None
         self.completion_lock = asyncio.Lock()
+        self._submission_has_chat = OrderedDict()
+        self._agent_telemetry = {}
+
+    def _agent_telemetry_path(self, agent_id):
+        agent_dir = self.run_dir / "agents" / agent_id
+        if not agent_dir.is_dir():
+            return None
+        return agent_dir / EXEC_TELEMETRY_FILENAME
+
+    def _load_agent_telemetry(self, agent_id):
+        cached = self._agent_telemetry.get(agent_id)
+        if cached is not None:
+            return cached
+        state = {
+            "version": 1,
+            "execCalls": 0,
+            "shortExecCalls": 0,
+            "execErrors": 0,
+            "totalDurationMs": 0,
+            "recentDurationsMs": [],
+            "chatExecCalls": 0,
+            "chatSentCount": 0,
+            "seenExecIds": [],
+        }
+        path = self._agent_telemetry_path(agent_id)
+        if path is not None:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            if isinstance(raw, dict):
+                state["execCalls"] = _nonneg_int(raw.get("execCalls"), 0)
+                state["shortExecCalls"] = _nonneg_int(raw.get("shortExecCalls"), 0)
+                state["execErrors"] = _nonneg_int(raw.get("execErrors"), 0)
+                state["totalDurationMs"] = _nonneg_int(raw.get("totalDurationMs"), 0)
+                state["chatExecCalls"] = _nonneg_int(raw.get("chatExecCalls"), 0)
+                state["chatSentCount"] = _nonneg_int(raw.get("chatSentCount"), 0)
+                durations = raw.get("recentDurationsMs")
+                if isinstance(durations, list):
+                    state["recentDurationsMs"] = [
+                        _nonneg_int(d) for d in durations if not isinstance(d, bool) and isinstance(d, (int, float)) and d >= 0
+                    ][-_EXEC_TELEMETRY_MAX_DURATIONS:]
+                seen = raw.get("seenExecIds")
+                if isinstance(seen, list):
+                    state["seenExecIds"] = [
+                        s for s in seen if isinstance(s, str) and s
+                    ][-_EXEC_TELEMETRY_MAX_SEEN_IDS:]
+        self._agent_telemetry[agent_id] = state
+        return state
+
+    def _persist_agent_telemetry(self, agent_id, state):
+        path = self._agent_telemetry_path(agent_id)
+        if path is None:
+            return
+        tmp_path = path.parent / f".{EXEC_TELEMETRY_FILENAME}.tmp.{os.getpid()}"
+        try:
+            tmp_path.write_text(json.dumps(state) + "\n", encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    def _record_exec_telemetry(self, agent_id, record):
+        if not isinstance(record, dict) or record.get("status") not in TERMINAL:
+            return
+        exec_id = record.get("execution_id")
+        if not isinstance(exec_id, str) or not exec_id:
+            return
+        if self._agent_telemetry_path(agent_id) is None:
+            return
+        state = self._load_agent_telemetry(agent_id)
+        if exec_id in state["seenExecIds"]:
+            return
+        state["seenExecIds"].append(exec_id)
+        if len(state["seenExecIds"]) > _EXEC_TELEMETRY_MAX_SEEN_IDS:
+            del state["seenExecIds"][:-_EXEC_TELEMETRY_MAX_SEEN_IDS]
+        state["execCalls"] += 1
+        if record.get("status") != "succeeded":
+            state["execErrors"] += 1
+        dur_ms = _parse_exec_duration_ms(record)
+        if dur_ms is not None:
+            state["totalDurationMs"] += dur_ms
+            if dur_ms < _SHORT_EXEC_MS:
+                state["shortExecCalls"] += 1
+            state["recentDurationsMs"].append(dur_ms)
+            if len(state["recentDurationsMs"]) > _EXEC_TELEMETRY_MAX_DURATIONS:
+                del state["recentDurationsMs"][:-_EXEC_TELEMETRY_MAX_DURATIONS]
+        req_id = record.get("request_id")
+        has_chat = self._submission_has_chat.pop((agent_id, req_id), False) if req_id else False
+        if has_chat:
+            state["chatExecCalls"] += 1
+        self._persist_agent_telemetry(agent_id, state)
+
+    def _record_chat_sent_telemetry(self, agent_id, count):
+        if count <= 0 or self._agent_telemetry_path(agent_id) is None:
+            return
+        state = self._load_agent_telemetry(agent_id)
+        state["chatSentCount"] += count
+        self._persist_agent_telemetry(agent_id, state)
 
     def sync_run_deadline(self, *, deadline=None, remaining_run_ms=None):
         """Synchronize the run wall-clock deadline used for background job TTLs."""
@@ -387,6 +530,7 @@ class ExecutionGateway:
         events = result.get("events")
         if not isinstance(events, list) or result.get("session_id") != session["session_id"]:
             raise RuntimeReliabilityError("invalid/mixed runtime event page")
+        prev_cursor = await self._record("transport_cursor", agent, session["session_id"])
         try:
             cursor = await self._record("ingest_transport", agent, session["session_id"], events)
         except TransportGapError as exc:
@@ -394,8 +538,22 @@ class ExecutionGateway:
         if result.get("next_cursor") != cursor:
             raise RuntimeReliabilityError("runtime event page cursor differs from committed journal")
         self.node_cursors[agent] = cursor
+        self_chat_count = 0
+        self_name = session.get("username") or agent
         for event in events:
             self._observe_runtime_epoch(agent, event.get('session_id'), event.get('runtime_epoch'))
+            ev_cursor = event.get("cursor")
+            if isinstance(ev_cursor, int) and not isinstance(ev_cursor, bool) and ev_cursor > prev_cursor:
+                kind = event.get("kind")
+                payload = event.get("payload")
+                if kind == "bot_chat":
+                    if isinstance(payload, list) and payload and payload[0] == self_name:
+                        self_chat_count += 1
+                elif kind in _TERMINAL_EVENT_KINDS:
+                    if isinstance(payload, dict) and isinstance(payload.get("record"), dict):
+                        self._record_exec_telemetry(agent, payload["record"])
+        if self_chat_count > 0:
+            self._record_chat_sent_telemetry(agent, self_chat_count)
         self._check(result, session, allow_expired=closing)
         ack = await self._request("POST", f"/v1/sessions/{agent}/events/ack", {**self._identity(session), "cursor": cursor}, agent)
         self._check(ack, session, allow_expired=closing)
@@ -412,6 +570,10 @@ class ExecutionGateway:
         if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 10 <= timeout_ms <= self.config["program_timeout_max_s"] * 1000:
             raise ValueError("program timeout must be an integer from 10 ms through the configured maximum")
         request_id = request_id or uuid.uuid4().hex
+        self._submission_has_chat[(agent_id, request_id)] = bool(_BOT_CHAT_RE.search(source))
+        self._submission_has_chat.move_to_end((agent_id, request_id))
+        while len(self._submission_has_chat) > _EXEC_TELEMETRY_MAX_SUBMISSION_CHAT:
+            self._submission_has_chat.popitem(last=False)
         digest = hashlib.sha256(json.dumps([source, timeout_ms], ensure_ascii=False).encode()).hexdigest()
         async with self.locks[agent_id]:
             await self.admission.wait()
@@ -469,6 +631,7 @@ class ExecutionGateway:
                 await self._record("state_event", key, True, "execution_finished", record,
                                    actor_id=agent_id, execution_id=record["execution_id"],
                                    world_epoch=record.get("world_epoch", self.world_epoch), runtime_epoch=record.get("runtime_epoch") or 0)
+                self._record_exec_telemetry(agent_id, record)
         return record
 
     async def execute(self, agent_id, source, timeout_ms=60000, request_id=None):

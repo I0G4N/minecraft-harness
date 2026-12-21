@@ -12,6 +12,7 @@ import {
 	MAX_READ_FILES,
 	TAIL_KEEP_CHARS,
 	TELEMETRY_FILENAME,
+	EXEC_TELEMETRY_FILENAME,
 	TELEMETRY_MARKER,
 	formatRunTelemetryBlock,
 	registerCompactionHygiene,
@@ -395,6 +396,125 @@ test("telemetry persists across restarts, counts mc exec durations/errors, and f
 		const c2 = { role: "compactionSummary", fromId: "c-2", timestamp: clock, summary: "## Goal\nContinue." };
 		const ctx2 = pi2.emit("context", { messages: [c2] });
 		assert.ok(ctx2.messages[0].summary.includes("elapsed 150m | compaction #2 | execs 3 (short <5s: 2, 67%; errors: 2)"));
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("formatRunTelemetryBlock renders duration and chat stats cleanly without forbidden terms", () => {
+	const block = formatRunTelemetryBlock(
+		{
+			startedAtMs: 0,
+			compactionCount: 4,
+			execCalls: 42,
+			shortExecCalls: 12,
+			execErrors: 2,
+			totalDurationMs: 525000,
+			recentDurationsMs: [10000, 15000],
+			chatExecCalls: 28,
+			chatSentCount: 35,
+		},
+		90 * 60000,
+	);
+	assert.ok(block.includes("elapsed 90m | compaction #4 | execs 42 (short <5s: 12, 29%; errors: 2)"));
+	assert.ok(block.includes("dur med 12.5s, avg 12.5s"));
+	assert.ok(block.includes("chat: 67% of execs (35 msgs)"));
+	const lowered = block.toLowerCase();
+	for (const forbidden of [
+		"artifact", "evidence", "events_read", "history_read", "artifact_read",
+		"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
+		"mc_jobs", "mc_job_cancel", "ledger", "epoch", "harness", "supervisor",
+		"leftover", "runtime reset", "deterministic evaluator", "context_compacted",
+		"runtime_epoch", "world_epoch",
+		"minecraft", "ender", "dragon", "blaze", "fortress", "nether", "stronghold",
+		"diamond", "shield", "bed", "gold", "piglin", "enderman", "village", "chest",
+		"farm", "lava", "portal",
+	]) {
+		assert.ok(!lowered.includes(forbidden), `forbidden term in telemetry block: ${forbidden}`);
+	}
+});
+
+test("authoritative exec_telemetry.json overrides wrapper-blind bash counts and freezes per epoch", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-ext-telemetry-"));
+	try {
+		let clock = 2_000_000;
+		const makeFakePi = () => {
+			const handlers = new Map();
+			return {
+				on(name, fn) {
+					if (!handlers.has(name)) handlers.set(name, []);
+					handlers.get(name).push(fn);
+				},
+				emit(name, payload) {
+					let out;
+					for (const fn of handlers.get(name) || []) {
+						const res = fn(payload);
+						if (res !== undefined) out = res;
+					}
+					return out;
+				},
+			};
+		};
+
+		// Simulate wrapper script (`./run.sh`) so local bash hook sees 0 mc exec calls.
+		const pi = makeFakePi();
+		registerCompactionHygiene(pi, { stateRoot: dir, now: () => clock });
+		pi.emit("session_start", {});
+		pi.emit("tool_call", { toolCallId: "w1", toolName: "bash", input: { command: "./run.sh body.js" } });
+		pi.emit("tool_result", { toolCallId: "w1", content: [{ type: "text", text: "ok" }] });
+
+		fs.writeFileSync(
+			path.join(dir, EXEC_TELEMETRY_FILENAME),
+			JSON.stringify({
+				version: 1,
+				execCalls: 42,
+				shortExecCalls: 12,
+				execErrors: 2,
+				totalDurationMs: 525000,
+				recentDurationsMs: [10000, 15000],
+				chatExecCalls: 28,
+				chatSentCount: 35,
+			}) + "\n",
+			"utf8",
+		);
+
+		clock += 60 * 60000;
+		const prep = {
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			messagesToSummarize: [{ role: "user", content: "slice" }],
+			turnPrefixMessages: [],
+			previousSummary: "## Goal\nWin.",
+		};
+		pi.emit("session_before_compact", { preparation: prep });
+		assert.ok(prep.previousSummary.includes("execs 42 (short <5s: 12, 29%; errors: 2)"));
+		assert.ok(prep.previousSummary.includes("dur med 12.5s, avg 12.5s"));
+		assert.ok(prep.previousSummary.includes("chat: 67% of execs (35 msgs)"));
+		assert.ok(prep.previousSummary.includes("re-evaluable negative assumptions"));
+		assert.ok(prep.previousSummary.includes("promote proven helpers into ~/memory/team/"));
+		assert.ok(prep.previousSummary.includes("chat overhead"));
+
+		pi.emit("session_compact", {});
+		const c1 = { role: "compactionSummary", fromId: "ext-1", timestamp: clock, summary: "## Goal\nContinue." };
+		const ctx1 = pi.emit("context", { messages: [c1] });
+		assert.ok(ctx1.messages[0].summary.includes("execs 42"));
+
+		// Mutate exec_telemetry.json mid-epoch -> context for same epoch stays frozen.
+		fs.writeFileSync(
+			path.join(dir, EXEC_TELEMETRY_FILENAME),
+			JSON.stringify({
+				version: 1,
+				execCalls: 99,
+				shortExecCalls: 20,
+				execErrors: 5,
+				totalDurationMs: 990000,
+				recentDurationsMs: [10000],
+				chatExecCalls: 50,
+				chatSentCount: 80,
+			}) + "\n",
+			"utf8",
+		);
+		const ctx1Repeat = pi.emit("context", { messages: [c1] });
+		assert.equal(ctx1Repeat.messages[0].summary, ctx1.messages[0].summary);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}

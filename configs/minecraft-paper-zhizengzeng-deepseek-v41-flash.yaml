@@ -75,7 +75,10 @@ runtime:
   runner_container_image: minecraft-harness-workspace:local
   runner_container_python: /usr/bin/python3.11
   runner_container_network: podman
-  runner_container_memory_mb: 1024
+  # s13 cgroup/memory.stat showed flat anon RSS (~175 MB, zero leak), while heavy
+  # shell loops built ~500 MB reclaimable Linux page/slab cache; 2048 MB gives
+  # headroom against reclaim thrash over 24h+ runs.
+  runner_container_memory_mb: 2048
   runner_container_cpus: 1.0
   runner_container_read_only: true
   program_timeout_default_s: 180

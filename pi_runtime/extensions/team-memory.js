@@ -22,6 +22,7 @@ import path from "node:path";
 export const PINNED_FILENAME = "PINNED.md";
 export const MAX_PINNED_CHARS = 6000;
 export const MAX_INDEX_FILES = 24;
+export const MAX_CODE_INDEX_FILES = 12;
 export const MAX_CHANGED_HINT_FILES = 5;
 export const MAX_SCAN_ENTRIES = 64;
 export const TEAM_SNAPSHOT_START = "<shared-memory-snapshot>";
@@ -30,9 +31,31 @@ export const TEAM_SNAPSHOT_END = "</shared-memory-snapshot>";
 const MAX_SNAPSHOT_EPOCHS = 8;
 const MAX_ACTIVE_CALLS = 64;
 const PINNED_READ_MARGIN_BYTES = 1024;
+const CODE_MODULE_RE = /\.(?:m?js|cjs|sh|py)$/i;
+const STAGING_NEW_RE = /^.+\.new(?:\.[^.]+)?$/i;
 const BASH_MC_EXEC_RE = /\bmc\s+(?:exec|submit)\b/;
 const BASH_WRITE_RE =
 	/(?:>|\bmv\b|\bcp\b|\btee\b|\bsed\s+-i|\brm\b|\btouch\b|\bpython\d*\b|\bnode\b|\binstall\b)/;
+
+function safeNowMs(nowFn) {
+	try {
+		const value = Number(nowFn());
+		return Number.isFinite(value) && value >= 0 ? value : Date.now();
+	} catch {
+		return Date.now();
+	}
+}
+
+function formatAge(ageMs) {
+	const ms = Math.max(0, Number(ageMs) || 0);
+	if (ms < 60_000) {
+		return "<1m ago";
+	}
+	if (ms < 120 * 60_000) {
+		return `${Math.round(ms / 60_000)}m ago`;
+	}
+	return `${(ms / 3_600_000).toFixed(1)}h ago`;
+}
 
 function shouldSkipName(name) {
 	return (
@@ -40,7 +63,10 @@ function shouldSkipName(name) {
 		name.startsWith(".") ||
 		name.endsWith(".tmp") ||
 		name.endsWith(".swp") ||
-		name.endsWith("~")
+		name.endsWith(".bak") ||
+		name.endsWith(".part") ||
+		name.endsWith("~") ||
+		STAGING_NEW_RE.test(name)
 	);
 }
 
@@ -183,7 +209,8 @@ function readPinnedContent(rootDir) {
  * Build a deterministic snapshot of `~/memory/team/` (directory index +
  * optional size-capped `PINNED.md`). Returns `""` when no files are present.
  */
-export function buildTeamMemorySnapshot(rootDir) {
+export function buildTeamMemorySnapshot(rootDir, { nowMs = Date.now() } = {}) {
+	const currentNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
 	const scanned = scanTeamMemoryDir(rootDir);
 	if (scanned.size === 0) {
 		return "";
@@ -202,6 +229,21 @@ export function buildTeamMemorySnapshot(rootDir) {
 	const omitted = entries.length - shown.length;
 	if (omitted > 0) {
 		lines.push(`(+${omitted} more)`);
+	}
+
+	const codeEntries = entries.filter((item) => CODE_MODULE_RE.test(item.relPath));
+	if (codeEntries.length > 0) {
+		const shownCode = codeEntries.slice(0, MAX_CODE_INDEX_FILES);
+		lines.push("");
+		lines.push(`Shared code modules under ~/memory/team/ (${codeEntries.length} file(s)):`);
+		for (const item of shownCode) {
+			const age = formatAge(currentNowMs - item.mtimeMs);
+			lines.push(`- ~/memory/team/${item.relPath} (${formatBytes(item.size)}, updated ${age})`);
+		}
+		const omittedCode = codeEntries.length - shownCode.length;
+		if (omittedCode > 0) {
+			lines.push(`(+${omittedCode} more)`);
+		}
 	}
 
 	if (scanned.has(PINNED_FILENAME)) {
@@ -297,21 +339,30 @@ export function resolveTeamRelPath(filePath, teamRoot, cwd = process.cwd()) {
 }
 
 const BASH_SCRIPT_WRITE_RE =
-	/\b(?:open\s*\(|write_text|writeFile|appendFile|rename|replace\s*\(|shutil\.|fs\.)/;
+	/\b(?:write_text|writeFile|appendFile|rename|replace\s*\(|shutil\.|fs\.(?:write|append|rename|unlink|rm|cp|copy))|\.write(?:lines)?\s*\(|\bopen\s*\([^)\n]*,\s*['"][^'"]*[wa+x]/;
+const BASH_INLINE_SCRIPT_RE = /\b(?:python\d*\s+-c|node\s+-e)\s+(['"])([\s\S]*?)\1/g;
 const BASH_REDIR_TARGET_RE = /(?:^|[\s;|&(])(?:\d*>>?)(?!&)\s*(['"]?)([^\s;|&)'"<>]+)\1/g;
 const BASH_TEE_RE = /\btee\b((?:\s+-[a-zA-Z]+|\s+(['"]?)[^\s;|&)'"<>]+\2)*)/g;
 const BASH_DEST_CMD_RE = /\b(?:mv|cp|install)\b([^\n;|&]+)/g;
 const BASH_MUTATE_CMD_RE = /\b(?:touch|rm|sed)\b([^\n;|&]+)/g;
 const BASH_QUOTED_PATH_RE = /(['"])([^'"\n]*memory\/team\/[^'"\n]+)\1/g;
 
-function stripHeredocBodies(command) {
+function splitShellAndInterpreterHeredocs(command) {
 	const lines = command.split("\n");
 	const kept = [];
+	const scriptBodies = [];
 	let endMarker = null;
+	let activeScriptBody = null;
 	for (const line of lines) {
 		if (endMarker !== null) {
 			if (line.trim() === endMarker) {
+				if (activeScriptBody !== null) {
+					scriptBodies.push(activeScriptBody.join("\n"));
+					activeScriptBody = null;
+				}
 				endMarker = null;
+			} else if (activeScriptBody !== null) {
+				activeScriptBody.push(line);
 			}
 			continue;
 		}
@@ -319,9 +370,17 @@ function stripHeredocBodies(command) {
 		const match = line.match(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/);
 		if (match) {
 			endMarker = match[2];
+			activeScriptBody = /\b(?:python\d*|node)\b/.test(line) ? [] : null;
 		}
 	}
-	return kept.join("\n");
+	if (activeScriptBody !== null && activeScriptBody.length > 0) {
+		scriptBodies.push(activeScriptBody.join("\n"));
+	}
+	return { stripped: kept.join("\n"), scriptBodies };
+}
+
+function stripHeredocBodies(command) {
+	return splitShellAndInterpreterHeredocs(command).stripped;
 }
 
 function cleanBashCandidate(raw) {
@@ -375,7 +434,7 @@ export function extractSelfTeamWritePathsFromBash(command, teamMemoryRoot, cwd) 
 	if (typeof command !== "string" || !command || !command.includes("memory/team/")) {
 		return targets;
 	}
-	const stripped = stripHeredocBodies(command);
+	const { stripped, scriptBodies } = splitShellAndInterpreterHeredocs(command);
 
 	// 1. Redirections (`>`, `>>`) anywhere outside heredoc bodies.
 	BASH_REDIR_TARGET_RE.lastIndex = 0;
@@ -427,6 +486,26 @@ export function extractSelfTeamWritePathsFromBash(command, teamMemoryRoot, cwd) 
 			}
 		}
 	}
+
+	// 3. Interpreter heredocs (`python3 - <<'PY'`, `node <<'JS'`) and multi-line inline scripts.
+	const inspectScriptBody = (body) => {
+		if (!body.includes("memory/team/") || !BASH_SCRIPT_WRITE_RE.test(body)) {
+			return;
+		}
+		BASH_QUOTED_PATH_RE.lastIndex = 0;
+		while ((match = BASH_QUOTED_PATH_RE.exec(body)) !== null) {
+			addResolvedTeamPath(targets, match[2], teamMemoryRoot, cwd);
+		}
+	};
+	for (const body of scriptBodies) {
+		inspectScriptBody(body);
+	}
+	BASH_INLINE_SCRIPT_RE.lastIndex = 0;
+	let scriptMatch;
+	while ((scriptMatch = BASH_INLINE_SCRIPT_RE.exec(stripped)) !== null) {
+		inspectScriptBody(scriptMatch[2]);
+	}
+
 	return targets;
 }
 
@@ -564,7 +643,7 @@ function extractCallMeta(toolName, input, teamMemoryRoot, cwd) {
  * Register shared-memory snapshot injection and external-change hints on `pi`.
  * Returns `false` without registering any hooks when shared memory is disabled.
  */
-export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null } = {}) {
+export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null, now = Date.now } = {}) {
 	if (!enabled || typeof teamMemoryRoot !== "string" || !teamMemoryRoot.trim()) {
 		return false;
 	}
@@ -576,7 +655,7 @@ export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null 
 
 	const getFrozenEpochSnapshot = (epochKey, { clearOnEmpty = false } = {}) => {
 		if (!snapshotByEpoch.has(epochKey)) {
-			const block = buildTeamMemorySnapshot(rootDir);
+			const block = buildTeamMemorySnapshot(rootDir, { nowMs: safeNowMs(now) });
 			setBoundedCache(snapshotByEpoch, epochKey, block, MAX_SNAPSHOT_EPOCHS);
 			if (block || clearOnEmpty) {
 				knownFiles = scanTeamMemoryDir(rootDir);

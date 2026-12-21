@@ -24,11 +24,14 @@ export const HYGIENE_END_MARKER = "<!-- compaction-hygiene:end -->";
 export const TELEMETRY_MARKER = "<!-- run-telemetry:start -->";
 export const TELEMETRY_END_MARKER = "<!-- run-telemetry:end -->";
 export const TELEMETRY_FILENAME = "compaction_telemetry.json";
+export const EXEC_TELEMETRY_FILENAME = "exec_telemetry.json";
+export const MAX_RECENT_DURATIONS = 64;
 
 const MAX_ACTIVE_EXECS = 64;
 const MAX_TELEMETRY_EPOCHS = 8;
 const SHORT_EXEC_MS = 5000;
 const BASH_MC_EXEC_RE = /\bmc\s+(?:exec|submit)\b/;
+const BASH_BOT_CHAT_RE = /\bbot\.chat\s*\(/;
 const EXEC_FAILURE_TEXT_RE = /(?:^|\n)(?:Status:\s*(?:failed|timed_out)|Error:\s)/;
 const MEMORY_PATH_RE = /(?:^|\/)memory\//;
 const READ_FILES_BLOCK_RE = /<read-files>[\s\S]*?<\/read-files>/gi;
@@ -42,16 +45,17 @@ const LEGACY_HYGIENE_LINE_RE =
 const OMITTED_BANNER = "\n\n[... earlier superseded summary history omitted to prevent bloat ...]\n\n";
 const HYGIENE_INSTRUCTION =
 	`${HYGIENE_MARKER}\n` +
-	"Keep the updated summary concise (under ~8,000 characters): consolidate and drop " +
-	"superseded intermediate steps, resolved temporary errors, and obsolete temporary " +
-	"coordinates/rules. Preserve these sections clearly: (1) Overall Goal & Phase, " +
-	"(2) Permanent Lessons & Constraints (separate verified durable baselines from " +
-	"temporary workarounds), (3) Reusable Helpers & Shared Files (paths under " +
-	"~/memory/team/ and ~/memory/private/), (4) Current Blockers / Repeated Failures " +
-	"(audit elapsed time vs. phase advancement; retire any workaround that stopped " +
-	"advancing the objective; note if teammates are crowded on one bottleneck instead " +
-	"of independent sub-tasks), and (5) Current State, Inventory/Locations & Immediate " +
-	"Next Steps (prioritize the highest-leverage structural fix or phase transition).\n" +
+	"Keep the updated summary concise (under ~8,000 characters): drop superseded steps, " +
+	"resolved errors, and obsolete temporary coordinates/rules. Preserve these sections: " +
+	"(1) Overall Goal & Phase, (2) Permanent Lessons & Constraints (separate verified " +
+	"invariants from temporary workarounds or re-evaluable negative assumptions—re-check " +
+	"early 'unavailable' conclusions when conditions change), (3) Reusable Helpers & Shared " +
+	"Files (paths under ~/memory/team/ and ~/memory/private/; promote proven helpers into " +
+	"~/memory/team/), (4) Current Blockers / Repeated Failures (audit elapsed time, exec " +
+	"duration, and chat overhead vs. progress; retire workarounds or stale assumptions that " +
+	"stopped advancing the objective; note if teammates crowd one bottleneck instead of " +
+	"independent sub-tasks), and (5) Current State, Inventory/Locations & Immediate Next " +
+	"Steps (prioritize the highest-leverage structural fix or phase transition).\n" +
 	`${HYGIENE_END_MARKER}`;
 
 function safeNowMs(nowFn) {
@@ -79,6 +83,21 @@ function setBoundedMap(map, key, value, maxSize) {
 	}
 }
 
+function sanitizeDurations(raw) {
+	if (!Array.isArray(raw)) {
+		return [];
+	}
+	return raw
+		.map((v) => Number(v))
+		.filter((v) => Number.isFinite(v) && v >= 0)
+		.slice(-MAX_RECENT_DURATIONS);
+}
+
+function formatSec(ms) {
+	const s = Math.max(0, Number(ms) || 0) / 1000;
+	return s >= 100 ? `${Math.round(s)}s` : `${s.toFixed(1)}s`;
+}
+
 export function formatRunTelemetryBlock(telemetry, nowMs = Date.now()) {
 	const data = telemetry && typeof telemetry === "object" ? telemetry : {};
 	const currentMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
@@ -88,22 +107,50 @@ export function formatRunTelemetryBlock(telemetry, nowMs = Date.now()) {
 	const execCalls = nonNegInt(data.execCalls, 0);
 	const shortExecCalls = nonNegInt(data.shortExecCalls, 0);
 	const execErrors = nonNegInt(data.execErrors, 0);
+	const totalDurationMs = nonNegInt(data.totalDurationMs, 0);
+	const recentDurations = sanitizeDurations(data.recentDurationsMs);
+	const chatExecCalls = nonNegInt(data.chatExecCalls, 0);
+	const chatSentCount = nonNegInt(data.chatSentCount, 0);
 	const execSummary =
 		execCalls === 0
 			? "execs 0"
 			: `execs ${execCalls} (short <5s: ${shortExecCalls}, ${Math.round((100 * shortExecCalls) / execCalls)}%; errors: ${execErrors})`;
+	const parts = [`elapsed ${elapsedMin}m`, `compaction #${compactionNum}`, execSummary];
+	if (execCalls > 0 && (recentDurations.length > 0 || totalDurationMs > 0)) {
+		const avgMs =
+			totalDurationMs > 0
+				? totalDurationMs / execCalls
+				: recentDurations.reduce((a, b) => a + b, 0) / recentDurations.length;
+		if (recentDurations.length > 0) {
+			const sorted = [...recentDurations].sort((a, b) => a - b);
+			const mid = Math.floor(sorted.length / 2);
+			const medMs =
+				sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+			parts.push(`dur med ${formatSec(medMs)}, avg ${formatSec(avgMs)}`);
+		} else {
+			parts.push(`dur avg ${formatSec(avgMs)}`);
+		}
+	}
+	if (execCalls > 0 && chatExecCalls > 0 && chatSentCount > 0) {
+		parts.push(
+			`chat: ${Math.min(100, Math.round((100 * chatExecCalls) / execCalls))}% of execs (${chatSentCount} msgs)`,
+		);
+	} else if (execCalls > 0 && chatExecCalls > 0) {
+		parts.push(`chat: ${Math.min(100, Math.round((100 * chatExecCalls) / execCalls))}% of execs`);
+	} else if (chatSentCount > 0) {
+		parts.push(`chat: ${chatSentCount} msgs`);
+	}
 	return (
 		`${TELEMETRY_MARKER}\n` +
-		`[Session clock: elapsed ${elapsedMin}m | compaction #${compactionNum} | ${execSummary}]\n` +
+		`[Session clock: ${parts.join(" | ")}]\n` +
 		`${TELEMETRY_END_MARKER}`
 	);
 }
 
 function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
-	const filePath =
-		typeof stateRoot === "string" && stateRoot.trim()
-			? path.join(stateRoot.trim(), TELEMETRY_FILENAME)
-			: null;
+	const root = typeof stateRoot === "string" && stateRoot.trim() ? stateRoot.trim() : null;
+	const filePath = root ? path.join(root, TELEMETRY_FILENAME) : null;
+	const extFilePath = root ? path.join(root, EXEC_TELEMETRY_FILENAME) : null;
 
 	const defaultState = () => ({
 		startedAtMs: safeNowMs(now),
@@ -111,10 +158,38 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 		execCalls: 0,
 		shortExecCalls: 0,
 		execErrors: 0,
+		totalDurationMs: 0,
+		recentDurationsMs: [],
+		chatExecCalls: 0,
+		chatSentCount: 0,
 		lastCompactionAtMs: null,
 	});
 
 	let state = defaultState();
+
+	const readExternalExecTelemetry = () => {
+		if (!extFilePath) {
+			return null;
+		}
+		try {
+			const raw = fs.readFileSync(extFilePath, "utf8");
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === "object") {
+				return {
+					execCalls: nonNegInt(parsed.execCalls, 0),
+					shortExecCalls: nonNegInt(parsed.shortExecCalls, 0),
+					execErrors: nonNegInt(parsed.execErrors, 0),
+					totalDurationMs: nonNegInt(parsed.totalDurationMs, 0),
+					recentDurationsMs: sanitizeDurations(parsed.recentDurationsMs),
+					chatExecCalls: nonNegInt(parsed.chatExecCalls, 0),
+					chatSentCount: nonNegInt(parsed.chatSentCount, 0),
+				};
+			}
+		} catch {
+			/* optional authoritative telemetry file may not exist */
+		}
+		return null;
+	};
 
 	const persist = () => {
 		if (!filePath) {
@@ -146,6 +221,10 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					execCalls: nonNegInt(parsed.execCalls, 0),
 					shortExecCalls: nonNegInt(parsed.shortExecCalls, 0),
 					execErrors: nonNegInt(parsed.execErrors, 0),
+					totalDurationMs: nonNegInt(parsed.totalDurationMs, 0),
+					recentDurationsMs: sanitizeDurations(parsed.recentDurationsMs),
+					chatExecCalls: nonNegInt(parsed.chatExecCalls, 0),
+					chatSentCount: nonNegInt(parsed.chatSentCount, 0),
 					lastCompactionAtMs: Number.isFinite(lastCompact) && lastCompact >= 0 ? lastCompact : null,
 				};
 				return state;
@@ -162,14 +241,40 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 
 	return {
 		load,
-		snapshot: () => ({ ...state }),
-		recordExec(durationMs, isError) {
+		snapshot: () => {
+			const ext = readExternalExecTelemetry();
+			const merged = { ...state, recentDurationsMs: [...state.recentDurationsMs] };
+			if (ext && (ext.execCalls > 0 || ext.chatSentCount > 0)) {
+				if (ext.execCalls > 0) {
+					merged.execCalls = ext.execCalls;
+					merged.shortExecCalls = ext.shortExecCalls;
+					merged.execErrors = ext.execErrors;
+					merged.totalDurationMs = ext.totalDurationMs;
+					merged.recentDurationsMs = [...ext.recentDurationsMs];
+					merged.chatExecCalls = ext.chatExecCalls;
+				}
+				merged.chatSentCount = ext.chatSentCount;
+			}
+			return merged;
+		},
+		recordExec(durationMs, isError, { hasChat = false } = {}) {
 			state.execCalls += 1;
-			if (Number.isFinite(durationMs) && durationMs < SHORT_EXEC_MS) {
-				state.shortExecCalls += 1;
+			if (Number.isFinite(durationMs) && durationMs >= 0) {
+				const rounded = Math.round(durationMs);
+				state.totalDurationMs += rounded;
+				state.recentDurationsMs.push(rounded);
+				if (state.recentDurationsMs.length > MAX_RECENT_DURATIONS) {
+					state.recentDurationsMs.splice(0, state.recentDurationsMs.length - MAX_RECENT_DURATIONS);
+				}
+				if (durationMs < SHORT_EXEC_MS) {
+					state.shortExecCalls += 1;
+				}
 			}
 			if (isError) {
 				state.execErrors += 1;
+			}
+			if (hasChat) {
+				state.chatExecCalls += 1;
 			}
 			persist();
 		},
@@ -424,7 +529,15 @@ export function registerCompactionHygiene(pi, { stateRoot = null, now = Date.now
 			typeof event.input.command === "string" &&
 			BASH_MC_EXEC_RE.test(event.input.command)
 		) {
-			setBoundedMap(activeExecStarts, event.toolCallId, safeNowMs(now), MAX_ACTIVE_EXECS);
+			setBoundedMap(
+				activeExecStarts,
+				event.toolCallId,
+				{
+					startedAt: safeNowMs(now),
+					hasChat: BASH_BOT_CHAT_RE.test(event.input.command),
+				},
+				MAX_ACTIVE_EXECS,
+			);
 		}
 		return undefined;
 	});
@@ -436,7 +549,9 @@ export function registerCompactionHygiene(pi, { stateRoot = null, now = Date.now
 		if (!activeExecStarts.has(event.toolCallId)) {
 			return undefined;
 		}
-		const startedAt = activeExecStarts.get(event.toolCallId);
+		const entry = activeExecStarts.get(event.toolCallId);
+		const startedAt = typeof entry === "object" && entry !== null ? entry.startedAt : Number(entry);
+		const hasChat = typeof entry === "object" && entry !== null ? Boolean(entry.hasChat) : false;
 		activeExecStarts.delete(event.toolCallId);
 		const wallSeconds = Number(event.structuredContent?.wall_time_seconds);
 		const durationMs = Number.isFinite(wallSeconds) && wallSeconds >= 0
@@ -447,7 +562,7 @@ export function registerCompactionHygiene(pi, { stateRoot = null, now = Date.now
 			event.isError === true ||
 			(typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0) ||
 			resultTextContainsExecFailure(event.content);
-		tracker.recordExec(durationMs, isError);
+		tracker.recordExec(durationMs, isError, { hasChat });
 		return undefined;
 	});
 
