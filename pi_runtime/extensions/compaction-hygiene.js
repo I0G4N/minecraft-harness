@@ -51,11 +51,10 @@ const HYGIENE_INSTRUCTION =
 	"invariants from temporary workarounds or re-evaluable negative assumptions—re-check " +
 	"early 'unavailable' conclusions when conditions change), (3) Reusable Helpers & Shared " +
 	"Files (paths under ~/memory/team/ and ~/memory/private/; promote proven helpers into " +
-	"~/memory/team/), (4) Current Blockers / Repeated Failures (audit elapsed time, exec " +
+	"reusable files), (4) Current Blockers / Repeated Failures (audit elapsed time, exec " +
 	"duration, and chat overhead vs. progress; retire workarounds or stale assumptions that " +
-	"stopped advancing the objective; note if teammates crowd one bottleneck instead of " +
-	"independent sub-tasks), and (5) Current State, Inventory/Locations & Immediate Next " +
-	"Steps (prioritize the highest-leverage structural fix or phase transition).\n" +
+	"stopped advancing the objective), and (5) Current State, Inventory/Locations & Immediate " +
+	"Next Steps (prioritize the highest-leverage structural fix or phase transition).\n" +
 	`${HYGIENE_END_MARKER}`;
 
 function safeNowMs(nowFn) {
@@ -111,6 +110,7 @@ export function formatRunTelemetryBlock(telemetry, nowMs = Date.now()) {
 	const recentDurations = sanitizeDurations(data.recentDurationsMs);
 	const chatExecCalls = nonNegInt(data.chatExecCalls, 0);
 	const chatSentCount = nonNegInt(data.chatSentCount, 0);
+	const deathCount = nonNegInt(data.deathCount, 0);
 	const execSummary =
 		execCalls === 0
 			? "execs 0"
@@ -140,6 +140,9 @@ export function formatRunTelemetryBlock(telemetry, nowMs = Date.now()) {
 	} else if (chatSentCount > 0) {
 		parts.push(`chat: ${chatSentCount} msgs`);
 	}
+	if (deathCount > 0) {
+		parts.push(`deaths: ${deathCount}`);
+	}
 	return (
 		`${TELEMETRY_MARKER}\n` +
 		`[Session clock: ${parts.join(" | ")}]\n` +
@@ -162,6 +165,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 		recentDurationsMs: [],
 		chatExecCalls: 0,
 		chatSentCount: 0,
+		deathCount: 0,
 		lastCompactionAtMs: null,
 	});
 
@@ -183,6 +187,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					recentDurationsMs: sanitizeDurations(parsed.recentDurationsMs),
 					chatExecCalls: nonNegInt(parsed.chatExecCalls, 0),
 					chatSentCount: nonNegInt(parsed.chatSentCount, 0),
+					deathCount: nonNegInt(parsed.deathCount, 0),
 				};
 			}
 		} catch {
@@ -225,6 +230,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					recentDurationsMs: sanitizeDurations(parsed.recentDurationsMs),
 					chatExecCalls: nonNegInt(parsed.chatExecCalls, 0),
 					chatSentCount: nonNegInt(parsed.chatSentCount, 0),
+					deathCount: nonNegInt(parsed.deathCount, 0),
 					lastCompactionAtMs: Number.isFinite(lastCompact) && lastCompact >= 0 ? lastCompact : null,
 				};
 				return state;
@@ -244,7 +250,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 		snapshot: () => {
 			const ext = readExternalExecTelemetry();
 			const merged = { ...state, recentDurationsMs: [...state.recentDurationsMs] };
-			if (ext && (ext.execCalls > 0 || ext.chatSentCount > 0)) {
+			if (ext && (ext.execCalls > 0 || ext.chatSentCount > 0 || ext.deathCount > 0)) {
 				if (ext.execCalls > 0) {
 					merged.execCalls = ext.execCalls;
 					merged.shortExecCalls = ext.shortExecCalls;
@@ -254,6 +260,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					merged.chatExecCalls = ext.chatExecCalls;
 				}
 				merged.chatSentCount = ext.chatSentCount;
+				merged.deathCount = ext.deathCount;
 			}
 			return merged;
 		},

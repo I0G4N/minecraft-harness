@@ -57,6 +57,25 @@ function readOnlyFs(fs) {
 }
 const leftoverScopes = new Set();
 const pendingChat = [];
+const pendingBackgroundLogs = [];
+let pendingBackgroundLogsDropped = 0;
+const MAX_BACKGROUND_LOG_MESSAGES = 16;
+const MAX_BACKGROUND_LOG_BYTES = 2048;
+const pendingRuntimeNotices = [];
+function recordBackgroundLog(message) {
+  const text = String(message ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
+  if (!text) return;
+  const last = pendingBackgroundLogs[pendingBackgroundLogs.length - 1];
+  if (last && last.message === text) {
+    last.count += 1;
+    return;
+  }
+  pendingBackgroundLogs.push({ message: text, count: 1 });
+  while (pendingBackgroundLogs.length > MAX_BACKGROUND_LOG_MESSAGES) {
+    const removed = pendingBackgroundLogs.shift();
+    pendingBackgroundLogsDropped += removed.count || 1;
+  }
+}
 const DEFAULT_MAX_CHAT_DELIVERY_MESSAGES = 20;
 const DEFAULT_MAX_CHAT_DELIVERY_BYTES = 8192;
 const MAX_CHAT_DELIVERY_MESSAGES = Math.max(
@@ -178,6 +197,10 @@ function scopedLogger() {
   return Object.fromEntries(['log', 'info', 'warn', 'error', 'debug'].map(level => [level, (...values) => {
     const scope = scopes.getStore();
     if (!scope || scope.closed) return;
+    if (scope.completed && leftoverScopes.has(scope)) {
+      const bgText = values.slice(0, 32).map(value => typeof value === 'string' ? value.slice(0, 240) : JSON.stringify(serialize(value, 240))).join(' ');
+      recordBackgroundLog(bgText);
+    }
     if (pendingSends >= 48 || scope.logCount >= (config.maxLogs ?? 128) || scope.logBytes >= (config.maxLogBytes ?? 262144)) { scope.logsSuppressed++; return; }
     const text = values.slice(0, 32).map(value => typeof value === 'string' ? value.slice(0, 16384) : JSON.stringify(serialize(value, 4096))).join(' ');
     const limit = Math.min(16384, Math.max(0, (config.maxLogBytes ?? 262144) - scope.logBytes));
@@ -1145,9 +1168,21 @@ async function performSoftReset(reason, detail) {
   //    background job so no program callback can touch the old generation after
   //    the bump. Cleanup keeps the exact "Execution has ended" fencing: closed
   //    scopes make instrumented methods throw.
+  let clearedTimers = 0;
+  let clearedListeners = 0;
   for (const leftover of [...leftoverScopes]) {
+    clearedTimers += leftover.timers.size;
+    clearedListeners += leftover.listeners.length;
     try { cleanup(leftover); } catch {}
     leftoverScopes.delete(leftover);
+  }
+  pendingBackgroundLogs.length = 0;
+  pendingBackgroundLogsDropped = 0;
+  if (clearedTimers > 0 || clearedListeners > 0) {
+    pendingRuntimeNotices.push(
+      `[runtime] Bot reconnected (${String(reason ?? 'reset')}); ${clearedTimers} background timer(s) and ${clearedListeners} listener(s) were cleared while globalThis values persisted.`
+    );
+    while (pendingRuntimeNotices.length > 4) pendingRuntimeNotices.shift();
   }
   for (const job of jobs.values()) {
     if (job.closed) continue;
@@ -1972,6 +2007,37 @@ async function execute(message) {
           }
           if (omitted > 0) {
             logger.log('[chat] (... ' + omitted + ' earlier teammate message(s) omitted)');
+          }
+          for (let i = kept.length - 1; i >= 0; i -= 1) {
+            logger.log(kept[i]);
+          }
+        }
+        if (pendingRuntimeNotices.length) {
+          for (const notice of pendingRuntimeNotices.splice(0)) {
+            logger.log(notice);
+          }
+        }
+        if (pendingBackgroundLogs.length || pendingBackgroundLogsDropped) {
+          const drained = pendingBackgroundLogs.splice(0);
+          let omitted = pendingBackgroundLogsDropped;
+          pendingBackgroundLogsDropped = 0;
+          const kept = [];
+          let usedBytes = 0;
+          for (let i = drained.length - 1; i >= 0; i -= 1) {
+            const item = drained[i];
+            const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
+            const line = '[bg] ' + item.message + suffix;
+            const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+            const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_BACKGROUND_LOG_BYTES);
+            if (fitsBytes) {
+              kept.push(line);
+              usedBytes += lineBytes;
+            } else {
+              omitted += item.count || 1;
+            }
+          }
+          if (omitted > 0) {
+            logger.log('[bg] (... ' + omitted + ' earlier background log(s) omitted)');
           }
           for (let i = kept.length - 1; i >= 0; i -= 1) {
             logger.log(kept[i]);

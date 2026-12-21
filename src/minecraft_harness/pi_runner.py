@@ -653,18 +653,14 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
     if shared:
         lines.extend([
             f"- Workspace & docs: working directory is {spec.workspace_root} "
-            "(private to your container—teammates cannot read your /workspace); "
+            "(private to your container); "
             f"Mineflayer and pathfinding docs are under {spec.reference_root}.",
             f"- Private & shared memory: private notes live in ~/memory/private ({private_dir}); "
             f"team-shared files live in ~/memory/team ({spec.team_memory_root}). "
-            "Use read, write, edit, or bash; keep files compact and phase-scoped "
-            "(prune outdated cautions when conditions change).",
-            "- Shared memory layout: keep permanent lessons, verified durable baselines, and paths to "
-            "reusable ~/memory/team/ helpers in ~/memory/team/PINNED.md (concise, under ~6 KB; "
-            "automatically re-shown after compaction); distinguish temporary workarounds from "
-            "permanent fixes and prune or retire workarounds that no longer advance the objective. "
-            "Keep live state in per-topic or per-player files updated cleanly via temp-file replace "
-            "rather than appending unbounded logs or concurrently overwriting one monolithic file.",
+            "Use read, write, edit, or bash; keep notes compact and prune outdated cautions "
+            "when conditions change.",
+            "- Shared memory snapshot: if ~/memory/team/PINNED.md exists (up to ~6 KB), its "
+            "contents and the ~/memory/team/ file index are shown at start and after compaction.",
         ])
     else:
         lines.extend([
@@ -700,31 +696,21 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
     )
 
     if shared:
-        lines.extend([
-            "- Closed-loop programs & shared helpers: package each sub-task into a self-contained "
-            "30-180s run (observe -> multi-step loop with local retry/fallback -> verify -> clean "
-            "up active controls/goals in `finally`) rather than spending a turn on 1-5s atomic probes, "
-            "install-only calls, or exiting on the first local error. Store verified reusable helpers "
-            "or background monitors under ~/memory/team/ (indexed in ~/memory/team/PINNED.md) and "
-            "load or reuse `globalThis` helpers inline at the start of a substantive run (or via "
-            "`mc exec --file ~/memory/team/<file>.js`); overwrite/reuse scratch script paths.",
-            "- Chat hygiene: keep game chat rare, concise, and high-signal (one short message under "
-            "~150 chars for key updates only); put detailed state or coordinates in ~/memory/team/ "
-            "and avoid polling teammates for status replies. Split into independent non-overlapping "
-            "sub-tasks via ~/memory/team/ rather than crowding the same local bottleneck or "
-            "coordinating every step in chat.",
-        ])
+        lines.append(
+            "- Closed-loop programs & helpers: package each sub-task into a self-contained run "
+            "(observe -> multi-step loop with local retry/fallback -> verify) rather than spending "
+            "a turn on 1-5s atomic probes or exiting on the first local error. Reuse verified "
+            "helpers or persistent background monitors via `globalThis` or saved files under "
+            "~/memory/private/ or ~/memory/team/; overwrite/reuse scratch script paths."
+        )
     else:
-        lines.extend([
-            "- Closed-loop programs & helpers: package each sub-task into a self-contained 30-180s "
-            "run (observe -> multi-step loop with local retry/fallback -> verify -> clean up active "
-            "controls/goals in `finally`) rather than spending a turn on 1-5s atomic probes, "
-            "install-only calls, or exiting on the first local error. Store verified reusable helpers "
-            "or background monitors under ~/memory/private/ and load or reuse `globalThis` helpers "
-            "inline at the start of substantive runs; overwrite/reuse scratch script paths.",
-            "- Chat hygiene: keep game chat rare, concise, and high-signal (one short message under "
-            "~150 chars for key updates only); avoid polling for status replies.",
-        ])
+        lines.append(
+            "- Closed-loop programs & helpers: package each sub-task into a self-contained run "
+            "(observe -> multi-step loop with local retry/fallback -> verify) rather than spending "
+            "a turn on 1-5s atomic probes or exiting on the first local error. Reuse verified "
+            "helpers or persistent background monitors via `globalThis` or saved files under "
+            "~/memory/private/; overwrite/reuse scratch script paths."
+        )
 
     lines.append(
         "- Strategy adaptation: when repeated attempts in the same local area, sub-task, or "

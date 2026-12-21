@@ -635,3 +635,74 @@ test('agent-facing bot.chat clips overlong messages to 200 chars with a warning 
   assert.equal(bobChats[0], '[chat] alice: short hello world');
   assert.equal(bobChats[1], '[chat] alice: ' + 'x'.repeat(197) + '...');
 });
+
+test('retained leftover background timer delivers [bg] logs to next execution after creating program completes', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const start = await f.wait(base, (await f.submit(base, `
+    globalThis.__bgTimer = setInterval(() => console.log('guard ok'), 20);
+    return 'started';
+  `)).execution_id);
+  assert.equal(start.status, 'succeeded', JSON.stringify(start.error));
+  await delay(110);
+
+  const check = await f.wait(base, (await f.submit(base, `
+    clearInterval(globalThis.__bgTimer);
+    return 'checked';
+  `)).execution_id);
+  assert.equal(check.status, 'succeeded', JSON.stringify(check.error));
+  const bgLogs = (check.logs || []).map(l => l.message).filter(m => m.startsWith('[bg]'));
+  assert.ok(bgLogs.some(m => m === '[bg] guard ok' || /^\[bg\] guard ok \(x\d+\)$/.test(m)), JSON.stringify(check.logs));
+});
+
+test('softReset clears retained leftover timers and surfaces [runtime] notice while preserving globalThis', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const start = await f.wait(base, (await f.submit(base, `
+    globalThis.guardFlag = 'still-here';
+    setInterval(() => console.log('stale tick'), 25);
+    return 'armed';
+  `)).execution_id);
+  assert.equal(start.status, 'succeeded', JSON.stringify(start.error));
+  await delay(40);
+
+  const boom = await f.wait(base, (await f.submit(base, `
+    Promise.reject(new Error('synthetic_soft_reset'));
+    await bot.fake.wait(300);
+    return 'survived';
+  `, { timeout_ms: 4000 })).execution_id);
+  assert.ok(boom.status === 'failed' || boom.status === 'succeeded', JSON.stringify(boom));
+
+  // Wait for soft reset completion event.
+  let ready = false;
+  for (let i = 0; i < 40; i += 1) {
+    const events = (await f.req('GET', `${base}/events?limit=1000`)).body.events;
+    if (events.some(e => e.kind === 'runtime_soft_reset_ready')) {
+      ready = true;
+      break;
+    }
+    await delay(100);
+  }
+  assert.equal(ready, true, 'expected runtime_soft_reset_ready');
+
+  const after = await f.wait(base, (await f.submit(base, `
+    return globalThis.guardFlag;
+  `)).execution_id);
+  assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
+  assert.equal(after.result, 'still-here');
+  const notices = (after.logs || []).map(l => l.message).filter(m => m.startsWith('[runtime]'));
+  assert.ok(
+    notices.some(m => /\[runtime\] Bot reconnected \(.*\); 1 background timer\(s\) and \d+ listener\(s\) were cleared while globalThis values persisted\./.test(m)),
+    JSON.stringify(after.logs),
+  );
+});

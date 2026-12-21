@@ -286,7 +286,7 @@ export function formatExternalChangeHint(changes) {
 	const items = shown.map((c) => `${c.relPath} (${formatBytes(c.size)})`).join(", ");
 	const omitted = sorted.length - shown.length;
 	const extra = omitted > 0 ? ` (+${omitted} more)` : "";
-	return `[Note: shared memory updated by teammate: ${items}${extra}; read ~/memory/team/ to sync]`;
+	return `[Note: shared memory updated by teammate: ${items}${extra}]`;
 }
 
 function safeRealpathOrResolve(targetPath) {
@@ -643,10 +643,11 @@ function extractCallMeta(toolName, input, teamMemoryRoot, cwd) {
  * Register shared-memory snapshot injection and external-change hints on `pi`.
  * Returns `false` without registering any hooks when shared memory is disabled.
  */
-export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null, now = Date.now } = {}) {
+export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null, externalChangeHints = false, now = Date.now } = {}) {
 	if (!enabled || typeof teamMemoryRoot !== "string" || !teamMemoryRoot.trim()) {
 		return false;
 	}
+	const hintsEnabled = Boolean(externalChangeHints);
 	const rootDir = teamMemoryRoot.trim();
 	let knownFiles = scanTeamMemoryDir(rootDir);
 	const snapshotByEpoch = new Map();
@@ -720,79 +721,81 @@ export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null,
 		return undefined;
 	});
 
-	pi.on("tool_call", (event, ctx) => {
-		if (!event || typeof event !== "object") {
+	if (hintsEnabled) {
+		pi.on("tool_call", (event, ctx) => {
+			if (!event || typeof event !== "object") {
+				return undefined;
+			}
+			const pre = scanTeamMemoryDir(rootDir);
+			recordExternalDiff(knownFiles, pre);
+			knownFiles = pre;
+			if (event.toolCallId !== undefined) {
+				const cwd = ctx && typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
+				setBoundedCache(
+					activeToolCalls,
+					event.toolCallId,
+					extractCallMeta(event.toolName, event.input, rootDir, cwd),
+					MAX_ACTIVE_CALLS,
+				);
+			}
 			return undefined;
-		}
-		const pre = scanTeamMemoryDir(rootDir);
-		recordExternalDiff(knownFiles, pre);
-		knownFiles = pre;
-		if (event.toolCallId !== undefined) {
+		});
+
+		pi.on("tool_result", (event, ctx) => {
+			if (!event || typeof event !== "object") {
+				return undefined;
+			}
 			const cwd = ctx && typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
-			setBoundedCache(
-				activeToolCalls,
-				event.toolCallId,
-				extractCallMeta(event.toolName, event.input, rootDir, cwd),
-				MAX_ACTIVE_CALLS,
-			);
-		}
-		return undefined;
-	});
-
-	pi.on("tool_result", (event, ctx) => {
-		if (!event || typeof event !== "object") {
-			return undefined;
-		}
-		const cwd = ctx && typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
-		let meta = null;
-		if (event.toolCallId !== undefined && activeToolCalls.has(event.toolCallId)) {
-			meta = activeToolCalls.get(event.toolCallId);
-			activeToolCalls.delete(event.toolCallId);
-		} else {
-			meta = extractCallMeta(event.toolName, event.input, rootDir, cwd);
-		}
-		const post = scanTeamMemoryDir(rootDir);
-		const during = diffSnapshots(knownFiles, post);
-		knownFiles = post;
-
-		if (meta.toolName === "read" && meta.teamRelPath) {
-			pendingExternal.delete(meta.teamRelPath);
-		}
-		for (const change of during) {
-			if (
-				(meta.toolName === "write" || meta.toolName === "edit") &&
-				meta.teamRelPath === change.relPath
-			) {
-				continue;
+			let meta = null;
+			if (event.toolCallId !== undefined && activeToolCalls.has(event.toolCallId)) {
+				meta = activeToolCalls.get(event.toolCallId);
+				activeToolCalls.delete(event.toolCallId);
+			} else {
+				meta = extractCallMeta(event.toolName, event.input, rootDir, cwd);
 			}
-			if (meta.toolName === "bash") {
-				if (meta.selfBashPaths && meta.selfBashPaths.has(change.relPath)) {
+			const post = scanTeamMemoryDir(rootDir);
+			const during = diffSnapshots(knownFiles, post);
+			knownFiles = post;
+
+			if (meta.toolName === "read" && meta.teamRelPath) {
+				pendingExternal.delete(meta.teamRelPath);
+			}
+			for (const change of during) {
+				if (
+					(meta.toolName === "write" || meta.toolName === "edit") &&
+					meta.teamRelPath === change.relPath
+				) {
 					continue;
 				}
-				if (meta.likelySelfBashWildcard) {
-					continue;
+				if (meta.toolName === "bash") {
+					if (meta.selfBashPaths && meta.selfBashPaths.has(change.relPath)) {
+						continue;
+					}
+					if (meta.likelySelfBashWildcard) {
+						continue;
+					}
 				}
+				pendingExternal.set(change.relPath, change);
 			}
-			pendingExternal.set(change.relPath, change);
-		}
-		if (pendingExternal.size === 0) {
-			return undefined;
-		}
-		const hint = formatExternalChangeHint([...pendingExternal.values()]);
-		pendingExternal.clear();
-		if (!hint) {
-			return undefined;
-		}
-		const nextContent = appendTextBlock(event.content, hint);
-		if (nextContent === null) {
-			return undefined;
-		}
-		const patch = { content: nextContent };
-		if (event.structuredContent !== undefined) {
-			patch.structuredContent = event.structuredContent;
-		}
-		return patch;
-	});
+			if (pendingExternal.size === 0) {
+				return undefined;
+			}
+			const hint = formatExternalChangeHint([...pendingExternal.values()]);
+			pendingExternal.clear();
+			if (!hint) {
+				return undefined;
+			}
+			const nextContent = appendTextBlock(event.content, hint);
+			if (nextContent === null) {
+				return undefined;
+			}
+			const patch = { content: nextContent };
+			if (event.structuredContent !== undefined) {
+				patch.structuredContent = event.structuredContent;
+			}
+			return patch;
+		});
+	}
 
 	return true;
 }

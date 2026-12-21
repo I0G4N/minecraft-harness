@@ -413,12 +413,14 @@ test("formatRunTelemetryBlock renders duration and chat stats cleanly without fo
 			recentDurationsMs: [10000, 15000],
 			chatExecCalls: 28,
 			chatSentCount: 35,
+			deathCount: 9,
 		},
 		90 * 60000,
 	);
 	assert.ok(block.includes("elapsed 90m | compaction #4 | execs 42 (short <5s: 12, 29%; errors: 2)"));
 	assert.ok(block.includes("dur med 12.5s, avg 12.5s"));
 	assert.ok(block.includes("chat: 67% of execs (35 msgs)"));
+	assert.ok(block.includes("deaths: 9"));
 	const lowered = block.toLowerCase();
 	for (const forbidden of [
 		"artifact", "evidence", "events_read", "history_read", "artifact_read",
@@ -474,6 +476,7 @@ test("authoritative exec_telemetry.json overrides wrapper-blind bash counts and 
 				recentDurationsMs: [10000, 15000],
 				chatExecCalls: 28,
 				chatSentCount: 35,
+				deathCount: 9,
 			}) + "\n",
 			"utf8",
 		);
@@ -489,9 +492,12 @@ test("authoritative exec_telemetry.json overrides wrapper-blind bash counts and 
 		assert.ok(prep.previousSummary.includes("execs 42 (short <5s: 12, 29%; errors: 2)"));
 		assert.ok(prep.previousSummary.includes("dur med 12.5s, avg 12.5s"));
 		assert.ok(prep.previousSummary.includes("chat: 67% of execs (35 msgs)"));
+		assert.ok(prep.previousSummary.includes("deaths: 9"));
 		assert.ok(prep.previousSummary.includes("re-evaluable negative assumptions"));
-		assert.ok(prep.previousSummary.includes("promote proven helpers into ~/memory/team/"));
+		assert.ok(prep.previousSummary.includes("promote proven helpers into reusable files"));
 		assert.ok(prep.previousSummary.includes("chat overhead"));
+		assert.ok(!prep.previousSummary.includes("teammates crowd"));
+		assert.ok(!prep.previousSummary.includes("independent sub-tasks"));
 
 		pi.emit("session_compact", {});
 		const c1 = { role: "compactionSummary", fromId: "ext-1", timestamp: clock, summary: "## Goal\nContinue." };

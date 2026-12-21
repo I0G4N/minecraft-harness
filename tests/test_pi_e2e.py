@@ -502,7 +502,7 @@ class PiE2ERuntimeTests(_PiE2EBase):
         for phrase in PAPER_PROMPT_PHRASES:
             self.assertIn(phrase, prompt_text)
         self.assertIn(GOAL_TOKEN, prompt_text)
-        self.assertIn("Built-in tools: read, write, edit, bash", prompt_text)
+        self.assertIn("Built-in tools & persistence: read, write, edit, bash", prompt_text)
         for forbidden in FORBIDDEN_PROMPT_TERMS:
             self.assertNotIn(forbidden, prompt_text, forbidden)
         tool_names = {item.get("function", {}).get("name")

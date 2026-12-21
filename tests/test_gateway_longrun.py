@@ -451,7 +451,7 @@ class GatewayLongrunTests(unittest.IsolatedAsyncioTestCase):
 
             batch = {
                 **session,
-                'next_cursor': 5,
+                'next_cursor': 6,
                 'has_more': False,
                 'events': [
                     ev(1, 'bot_chat', ['alice', 'hi']),
@@ -459,10 +459,11 @@ class GatewayLongrunTests(unittest.IsolatedAsyncioTestCase):
                     ev(3, 'bot_chat', ['alice', 'done']),
                     ev(4, 'execution_succeeded', {'record': rec1}),
                     ev(5, 'execution_failed', {'record': rec2}),
+                    ev(6, 'bot_death', {'cause': 'zombie'}),
                 ],
             }
             await gateway._commit_ack('alice', session, batch)
-            # Replaying the exact same batch must not double-count executions or chat.
+            # Replaying the exact same batch must not double-count executions, chat, or deaths.
             await gateway._commit_ack('alice', session, batch)
         finally:
             await gateway.client.aclose()
@@ -475,3 +476,4 @@ class GatewayLongrunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['recentDurationsMs'], [2500, 12000])
         self.assertEqual(data['chatExecCalls'], 1)
         self.assertEqual(data['chatSentCount'], 2)
+        self.assertEqual(data['deathCount'], 1)

@@ -625,12 +625,20 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Always verify state before continuing.", json.dumps(first_user_1))
         # KV-cache safety: first user message stays byte-for-byte identical after external write.
         self.assertEqual(first_user_1, first_user_2)
+        # Pure green-zone passive shared memory: no mid-turn teammate sync poke by default.
         tool_msgs = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
         self.assertTrue(tool_msgs, requests[1]["messages"])
-        self.assertIn(
-            "[Note: shared memory updated by teammate: helper.js",
-            json.dumps(tool_msgs[-1]),
-        )
+        self.assertNotIn("shared memory updated by teammate", json.dumps(tool_msgs[-1]))
+        self.assertNotIn("read ~/memory/team/ to sync", json.dumps(tool_msgs[-1]))
+        # Collaboration-neutral appendix check.
+        sys_prompt = json.dumps(requests[0]["messages"][0])
+        for removed in (
+            "Split into independent",
+            "Chat hygiene",
+            "per-player files",
+            "clean up active controls/goals in `finally`",
+        ):
+            self.assertNotIn(removed, sys_prompt)
 
     async def test_real_pi_shared_memory_false_disables_team_memory_hooks(self):
         team_dir = self.root / "memory" / "team"
@@ -951,21 +959,21 @@ class PrctlGuardTests(unittest.TestCase):
         prompt = _system_prompt(spec)
         lowered = prompt.lower()
         self.assertNotIn("your player identity is", lowered)
-        self.assertIn("teammates cannot read your /workspace", lowered)
-        self.assertIn("keep files compact and phase-scoped", lowered)
-        self.assertIn("temp-file replace", lowered)
-        self.assertIn("phase-scoped", lowered)
+        self.assertIn("(private to your container)", lowered)
+        self.assertIn("keep notes compact and prune outdated cautions", lowered)
         self.assertIn("pinned.md", lowered)
-        self.assertIn("durable baselines", lowered)
+        self.assertIn("shared memory snapshot:", lowered)
+        self.assertIn("closed-loop programs & helpers:", lowered)
+        self.assertIn("persistent background monitors", lowered)
         self.assertIn("retire", lowered)
-        self.assertIn("30-180s", lowered)
-        self.assertIn("finally", lowered)
-        self.assertIn("mc exec --file ~/memory/team/<file>.js", lowered)
         self.assertIn("overwrite/reuse scratch script paths", lowered)
-        self.assertIn("keep game chat rare, concise, and high-signal", lowered)
-        self.assertIn("avoid polling teammates", lowered)
-        self.assertIn("independent non-overlapping", lowered)
         self.assertIn("strategy adaptation", lowered)
+        self.assertNotIn("teammates cannot read your /workspace", lowered)
+        self.assertNotIn("clean up active controls/goals", lowered)
+        self.assertNotIn("chat hygiene", lowered)
+        self.assertNotIn("split into independent", lowered)
+        self.assertNotIn("independent non-overlapping", lowered)
+        self.assertNotIn("avoid polling teammates", lowered)
         self.assertIn("(async function(bot, require, console, globalThis)", prompt)
         self.assertIn("do not redeclare", lowered)
         self.assertIn("not workspace files", lowered)

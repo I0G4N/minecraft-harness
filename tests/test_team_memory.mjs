@@ -181,7 +181,7 @@ test("tool_call/tool_result notify once on external updates, suppress self-write
 			assert.equal(isLikelySelfTeamWriteBash("mc exec --file run.js # memory/team"), false);
 
 			const pi = createFakePi();
-			assert.equal(registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir }), true);
+			assert.equal(registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir, externalChangeHints: true }), true);
 
 			// 1. Self-write via write tool -> suppressed.
 			const selfWritePath = path.join(teamDir, "self.md");
@@ -221,7 +221,7 @@ test("tool_call/tool_result notify once on external updates, suppress self-write
 			assert.ok(r3);
 			assert.deepEqual(r3.structuredContent, structured);
 			assert.ok(r3.content[0].text.includes("[Note: shared memory updated by teammate: peer.md"));
-			assert.ok(r3.content[0].text.includes("read ~/memory/team/ to sync]"));
+			assert.ok(!r3.content[0].text.includes("read ~/memory/team/ to sync"));
 
 			// 4. Next tool result without new external edits -> no repeat hint.
 			pi.emit("tool_call", { toolCallId: "t4", toolName: "bash", input: { command: "echo again" } }, { cwd: wsDir });
@@ -341,6 +341,31 @@ test("tool_call/tool_result notify once on external updates, suppress self-write
 	});
 });
 
+test("registerTeamMemory is passive by default (snapshot only, zero mid-turn hints)", () => {
+	withTempDir((root) => {
+		const pinnedPath = path.join(root, PINNED_FILENAME);
+		fs.writeFileSync(pinnedPath, "Shared baseline.\n", "utf8");
+		fs.writeFileSync(path.join(root, "lib.js"), "export const v = 1;\n", "utf8");
+		const pi = createFakePi();
+		assert.equal(registerTeamMemory(pi, { enabled: true, teamMemoryRoot: root }), true);
+		assert.ok(pi.handlers.has("session_start"));
+		assert.ok(pi.handlers.has("context"));
+		assert.ok(!pi.handlers.has("tool_call"));
+		assert.ok(!pi.handlers.has("tool_result"));
+
+		const initialMsg = { role: "user", timestamp: 1, content: [{ type: "text", text: "Start." }] };
+		const ctxOut = pi.emit("context", { type: "context", messages: [initialMsg] });
+		assert.ok(ctxOut.messages[0].content[0].text.includes("Shared baseline."));
+		assert.ok(ctxOut.messages[0].content[0].text.includes("Shared code modules under ~/memory/team/"));
+
+		fs.writeFileSync(path.join(root, "peer.md"), "update\n", "utf8");
+		assert.equal(
+			pi.emit("tool_result", { toolCallId: "x1", toolName: "bash", input: { command: "echo hi" }, content: [{ type: "text", text: "hi" }] }),
+			undefined,
+		);
+	});
+});
+
 test("registerTeamMemory is a no-op when disabled", () => {
 	withTempDir((root) => {
 		const pi = createFakePi();
@@ -451,7 +476,7 @@ test("skips staging filenames while keeping new.md, and suppresses python3 hered
 			assert.ok(targets.has("player3.md"), "player3.md must be suppressed");
 
 			const pi = createFakePi();
-			registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir });
+			registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir, externalChangeHints: true });
 			pi.emit("tool_call", { toolCallId: "py1", toolName: "bash", input: { command: l913Cmd } }, { cwd: wsDir });
 			fs.writeFileSync(path.join(teamDir, "PINNED.md"), "updated pinned\n", "utf8");
 			fs.writeFileSync(path.join(teamDir, "player3.md"), "updated p3\n", "utf8");

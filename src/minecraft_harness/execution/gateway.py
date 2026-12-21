@@ -144,6 +144,7 @@ class ExecutionGateway:
             "recentDurationsMs": [],
             "chatExecCalls": 0,
             "chatSentCount": 0,
+            "deathCount": 0,
             "seenExecIds": [],
         }
         path = self._agent_telemetry_path(agent_id)
@@ -159,6 +160,7 @@ class ExecutionGateway:
                 state["totalDurationMs"] = _nonneg_int(raw.get("totalDurationMs"), 0)
                 state["chatExecCalls"] = _nonneg_int(raw.get("chatExecCalls"), 0)
                 state["chatSentCount"] = _nonneg_int(raw.get("chatSentCount"), 0)
+                state["deathCount"] = _nonneg_int(raw.get("deathCount"), 0)
                 durations = raw.get("recentDurationsMs")
                 if isinstance(durations, list):
                     state["recentDurationsMs"] = [
@@ -222,6 +224,13 @@ class ExecutionGateway:
             return
         state = self._load_agent_telemetry(agent_id)
         state["chatSentCount"] += count
+        self._persist_agent_telemetry(agent_id, state)
+
+    def _record_death_telemetry(self, agent_id, count):
+        if count <= 0 or self._agent_telemetry_path(agent_id) is None:
+            return
+        state = self._load_agent_telemetry(agent_id)
+        state["deathCount"] += count
         self._persist_agent_telemetry(agent_id, state)
 
     def sync_run_deadline(self, *, deadline=None, remaining_run_ms=None):
@@ -539,6 +548,7 @@ class ExecutionGateway:
             raise RuntimeReliabilityError("runtime event page cursor differs from committed journal")
         self.node_cursors[agent] = cursor
         self_chat_count = 0
+        death_count = 0
         self_name = session.get("username") or agent
         for event in events:
             self._observe_runtime_epoch(agent, event.get('session_id'), event.get('runtime_epoch'))
@@ -549,11 +559,15 @@ class ExecutionGateway:
                 if kind == "bot_chat":
                     if isinstance(payload, list) and payload and payload[0] == self_name:
                         self_chat_count += 1
+                elif kind == "bot_death":
+                    death_count += 1
                 elif kind in _TERMINAL_EVENT_KINDS:
                     if isinstance(payload, dict) and isinstance(payload.get("record"), dict):
                         self._record_exec_telemetry(agent, payload["record"])
         if self_chat_count > 0:
             self._record_chat_sent_telemetry(agent, self_chat_count)
+        if death_count > 0:
+            self._record_death_telemetry(agent, death_count)
         self._check(result, session, allow_expired=closing)
         ack = await self._request("POST", f"/v1/sessions/{agent}/events/ack", {**self._identity(session), "cursor": cursor}, agent)
         self._check(ack, session, allow_expired=closing)
