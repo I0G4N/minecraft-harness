@@ -15,10 +15,16 @@
   const QUALITY_ORDER = ['fast', 'balanced', 'native'];
 
   const ITEM_ZH = {
-    dirt: '泥土', cobblestone: '圆石', oak_planks: '橡木板', birch_planks: '白桦木板', spruce_planks: '云杉木板',
-    oak_log: '橡木原木', birch_log: '白桦原木', stick: '木棍', crafting_table: '工作台', furnace: '熔炉',
-    chest: '箱子', torch: '火把', coal: '煤炭', charcoal: '木炭', iron_ingot: '铁锭', raw_iron: '粗铁',
-    gold_ingot: '金锭', diamond: '钻石', obsidian: '黑曜石', flint: '燧石', flint_and_steel: '打火石',
+    dirt: '泥土', cobblestone: '圆石', stone: '石头', stone_bricks: '石砖', stone_brick_slab: '石砖台阶',
+    stone_slab: '石头台阶', cobbled_deepslate: '深板岩圆石', deepslate: '深板岩', magma_block: '岩浆块',
+    oak_planks: '橡木板', birch_planks: '白桦木板', spruce_planks: '云杉木板',
+    oak_log: '橡木原木', birch_log: '白桦原木', oak_sapling: '橡树树苗', stick: '木棍',
+    crafting_table: '工作台', furnace: '熔炉', chest: '箱子', torch: '火把', coal: '煤炭', charcoal: '木炭',
+    iron_ingot: '铁锭', raw_iron: '粗铁', iron_nugget: '铁粒',
+    gold_ingot: '金锭', raw_gold: '粗金', gold_nugget: '金粒',
+    copper_ingot: '铜锭', raw_copper: '粗铜',
+    diamond: '钻石', obsidian: '黑曜石', crying_obsidian: '哭泣的黑曜石', flint: '燧石',
+    flint_and_steel: '打火石', fire_charge: '火焰弹',
     bucket: '铁桶', water_bucket: '水桶', lava_bucket: '岩浆桶', shield: '盾牌', bow: '弓', arrow: '箭',
     wooden_pickaxe: '木镐', wooden_sword: '木剑', wooden_axe: '木斧', wooden_shovel: '木锹',
     stone_pickaxe: '石镐', stone_sword: '石剑', stone_axe: '石斧', stone_shovel: '石锹',
@@ -27,9 +33,14 @@
     iron_helmet: '铁头盔', iron_chestplate: '铁胸甲', iron_leggings: '铁护腿', iron_boots: '铁靴子',
     diamond_helmet: '钻石头盔', diamond_chestplate: '钻石胸甲', diamond_leggings: '钻石护腿', diamond_boots: '钻石靴子',
     ender_pearl: '末影珍珠', blaze_rod: '烈焰棒', blaze_powder: '烈焰粉', ender_eye: '末影之眼',
-    apple: '苹果', bread: '面包', wheat: '小麦', beef: '生牛肉', cooked_beef: '牛排', porkchop: '生猪排',
-    cooked_porkchop: '熟猪排', mutton: '生羊肉', cooked_mutton: '熟羊肉', chicken: '生鸡肉', cooked_chicken: '熟鸡肉',
-    granite: '花岗岩', diorite: '闪长岩', andesite: '安山岩', gravel: '沙砾', sand: '沙子', netherrack: '下界岩',
+    end_crystal: '末影水晶', ghast_tear: '恶魂之泪', magma_cream: '岩浆膏', glowstone_dust: '萤石粉', quartz: '下界石英',
+    apple: '苹果', golden_apple: '金苹果', bread: '面包', wheat: '小麦', wheat_seeds: '小麦种子',
+    beef: '生牛肉', cooked_beef: '牛排', porkchop: '生猪排', cooked_porkchop: '熟猪排',
+    mutton: '生羊肉', cooked_mutton: '熟羊肉', chicken: '生鸡肉', cooked_chicken: '熟鸡肉',
+    rotten_flesh: '腐肉', bone: '骨头', string: '线', gunpowder: '火药', feather: '羽毛', leather: '皮革',
+    white_wool: '白色羊毛', white_bed: '白色床', red_bed: '红色床',
+    granite: '花岗岩', diorite: '闪长岩', andesite: '安山岩', gravel: '沙砾', sand: '沙子',
+    netherrack: '下界岩', nether_bricks: '下界砖', soul_sand: '灵魂沙',
   };
 
   const ARMOR_POINTS = {
@@ -90,34 +101,221 @@
   if (state.isThumb) document.body.classList.add('is-thumb');
   if (!state.showHud) document.body.classList.add('hide-hud');
 
-  // Item texture fallback helper (auto-cascades items -> blocks -> _front -> _top)
+  // Full MC 1.20.4 item texture resolver (aliases + side/front/top + structural base fallback)
   const BLOCK_FIRST = new Set([
     'dirt', 'cobblestone', 'stone', 'oak_planks', 'birch_planks', 'spruce_planks', 'jungle_planks', 'acacia_planks',
-    'oak_log', 'birch_log', 'spruce_log', 'crafting_table', 'furnace', 'obsidian', 'granite', 'diorite', 'andesite',
-    'gravel', 'sand', 'netherrack', 'nether_bricks', 'stone_bricks', 'end_stone', 'torch', 'oak_sapling', 'hay_block',
-    'bookshelf', 'cobbled_deepslate', 'deepslate', 'iron_ore', 'coal_ore', 'diamond_ore', 'copper_ore', 'gold_ore',
+    'dark_oak_planks', 'mangrove_planks', 'cherry_planks', 'crimson_planks', 'warped_planks', 'bamboo_planks',
+    'oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log',
+    'crafting_table', 'furnace', 'obsidian', 'crying_obsidian', 'granite', 'diorite', 'andesite',
+    'gravel', 'sand', 'red_sand', 'netherrack', 'nether_bricks', 'soul_sand', 'soul_soil', 'stone_bricks',
+    'end_stone', 'torch', 'oak_sapling', 'hay_block', 'bookshelf', 'cobbled_deepslate', 'deepslate',
+    'iron_ore', 'coal_ore', 'diamond_ore', 'copper_ore', 'gold_ore', 'deepslate_iron_ore', 'deepslate_coal_ore',
+    'deepslate_diamond_ore', 'deepslate_copper_ore', 'deepslate_gold_ore', 'magma_block', 'grass_block',
+    'tuff', 'blackstone', 'basalt', 'moss_block', 'clay', 'glowstone',
   ]);
-  function itemCandidates(name) {
-    if (!name) return [];
-    if (name === 'shield') return ['/mc-textures/items/empty_armor_slot_shield.png'];
-    if (name === 'furnace') return ['/mc-textures/blocks/furnace_front.png'];
-    if (name === 'crafting_table') return ['/mc-textures/blocks/crafting_table_front.png'];
-    if (name === 'chest') return ['/ui-assets/oak_planks.png'];
-    if (name.endsWith('_bed')) return ['/mc-textures/items/red_bed.png', '/mc-textures/blocks/oak_planks.png'];
-    if (BLOCK_FIRST.has(name)) {
-      return [
-        `/mc-textures/blocks/${name}.png`,
-        `/mc-textures/blocks/${name}_front.png`,
-        `/mc-textures/blocks/${name}_top.png`,
-        `/mc-textures/items/${name}.png`,
-      ];
+  const ITEM_ALIASES = {
+    shield: ['items/empty_armor_slot_shield.png'],
+    furnace: ['blocks/furnace_front.png'],
+    blast_furnace: ['blocks/blast_furnace_front.png'],
+    smoker: ['blocks/smoker_front.png'],
+    crafting_table: ['blocks/crafting_table_front.png'],
+    chest: ['blocks/oak_planks.png'],
+    trapped_chest: ['blocks/oak_planks.png'],
+    ender_chest: ['blocks/obsidian.png'],
+    magma_block: ['blocks/magma.png'],
+    short_grass: ['blocks/grass.png'],
+    tall_grass: ['blocks/tall_grass_top.png'],
+    large_fern: ['blocks/large_fern_top.png'],
+    moss_carpet: ['blocks/moss_block.png'],
+    enchanted_golden_apple: ['items/golden_apple.png'],
+    compass: ['items/compass_16.png'],
+    recovery_compass: ['items/recovery_compass_16.png'],
+    clock: ['items/clock_00.png'],
+    crossbow: ['items/crossbow_standby.png'],
+    grass_block: ['blocks/grass_block_side.png'],
+    mycelium: ['blocks/mycelium_side.png'],
+    podzol: ['blocks/podzol_side.png'],
+    crimson_nylium: ['blocks/crimson_nylium_side.png'],
+    warped_nylium: ['blocks/warped_nylium_side.png'],
+    snow_block: ['blocks/snow.png'],
+    snow: ['blocks/snow.png'],
+    dirt_path: ['blocks/dirt_path_side.png'],
+    farmland: ['blocks/farmland_moist.png'],
+    cactus: ['blocks/cactus_side.png'],
+    hay_block: ['blocks/hay_block_side.png'],
+    bone_block: ['blocks/bone_block_side.png'],
+    basalt: ['blocks/basalt_side.png'],
+    polished_basalt: ['blocks/polished_basalt_side.png'],
+    ancient_debris: ['blocks/ancient_debris_side.png'],
+    quartz_block: ['blocks/quartz_block_side.png'],
+    chiseled_quartz_block: ['blocks/chiseled_quartz_block.png'],
+    quartz_pillar: ['blocks/quartz_pillar.png'],
+    smooth_quartz: ['blocks/quartz_block_bottom.png'],
+    dried_kelp_block: ['blocks/dried_kelp_side.png'],
+    pumpkin: ['blocks/pumpkin_side.png'],
+    carved_pumpkin: ['blocks/carved_pumpkin.png'],
+    jack_o_lantern: ['blocks/jack_o_lantern.png'],
+    melon: ['blocks/melon_side.png'],
+    tnt: ['blocks/tnt_side.png'],
+    barrel: ['blocks/barrel_side.png'],
+    beehive: ['blocks/beehive_front.png'],
+    bee_nest: ['blocks/bee_nest_front.png'],
+    composter: ['blocks/composter_side.png'],
+    lectern: ['blocks/lectern_front.png'],
+    loom: ['blocks/loom_front.png'],
+    cartography_table: ['blocks/cartography_table_side1.png'],
+    fletching_table: ['blocks/fletching_table_front.png'],
+    smithing_table: ['blocks/smithing_table_front.png'],
+    stonecutter: ['blocks/stonecutter_side.png'],
+    grindstone: ['blocks/grindstone_side.png'],
+    anvil: ['blocks/anvil.png'],
+    chipped_anvil: ['blocks/anvil.png'],
+    damaged_anvil: ['blocks/anvil.png'],
+    enchanting_table: ['blocks/enchanting_table_top.png'],
+    respawn_anchor: ['blocks/respawn_anchor_side4.png'],
+    lodestone: ['blocks/lodestone_side.png'],
+    scaffolding: ['blocks/scaffolding_side.png'],
+    jukebox: ['blocks/jukebox_top.png'],
+    piston: ['blocks/piston_side.png'],
+    sticky_piston: ['blocks/piston_top_sticky.png'],
+    observer: ['blocks/observer_front.png'],
+    dispenser: ['blocks/dispenser_front.png'],
+    dropper: ['blocks/dropper_front.png'],
+    daylight_detector: ['blocks/daylight_detector_top.png'],
+    target: ['blocks/target_side.png'],
+    command_block: ['blocks/command_block_front.png'],
+    repeating_command_block: ['blocks/repeating_command_block_front.png'],
+    chain_command_block: ['blocks/chain_command_block_front.png'],
+    sculk_sensor: ['blocks/sculk_sensor_side.png'],
+    calibrated_sculk_sensor: ['blocks/calibrated_sculk_sensor_amethyst.png'],
+    sculk_catalyst: ['blocks/sculk_catalyst_side.png'],
+    sculk_shrieker: ['blocks/sculk_shrieker_side.png'],
+    reinforced_deepslate: ['blocks/reinforced_deepslate_side.png'],
+    muddy_mangrove_roots: ['blocks/muddy_mangrove_roots_side.png'],
+    mangrove_roots: ['blocks/mangrove_roots_side.png'],
+    ochre_froglight: ['blocks/ochre_froglight_side.png'],
+    verdant_froglight: ['blocks/verdant_froglight_side.png'],
+    pearlescent_froglight: ['blocks/pearlescent_froglight_side.png'],
+    decorated_pot: ['blocks/terracotta.png'],
+    chiseled_bookshelf: ['blocks/chiseled_bookshelf_occupied.png'],
+    sunflower: ['blocks/sunflower_front.png'],
+    lilac: ['blocks/lilac_top.png'],
+    rose_bush: ['blocks/rose_bush_top.png'],
+    peony: ['blocks/peony_top.png'],
+    pitcher_plant: ['blocks/pitcher_crop_top_stage_4.png'],
+    small_dripleaf: ['blocks/small_dripleaf_top.png'],
+    big_dripleaf: ['blocks/big_dripleaf_top.png'],
+    azalea: ['blocks/azalea_top.png'],
+    flowering_azalea: ['blocks/flowering_azalea_top.png'],
+    pointed_dripstone: ['blocks/pointed_dripstone_up_tip.png'],
+    end_portal_frame: ['blocks/end_portal_frame_top.png'],
+    dragon_head: ['blocks/obsidian.png'],
+    player_head: ['blocks/oak_planks.png'],
+    zombie_head: ['blocks/moss_block.png'],
+    creeper_head: ['blocks/moss_block.png'],
+    skeleton_skull: ['blocks/bone_block_side.png'],
+    wither_skeleton_skull: ['blocks/coal_block.png'],
+    piglin_head: ['blocks/netherrack.png'],
+    conduit: ['blocks/prismarine.png'],
+    crimson_hyphae: ['blocks/crimson_stem.png'],
+    stripped_crimson_hyphae: ['blocks/stripped_crimson_stem.png'],
+    warped_hyphae: ['blocks/warped_stem.png'],
+    stripped_warped_hyphae: ['blocks/stripped_warped_stem.png'],
+    suspicious_sand: ['blocks/suspicious_sand_0.png'],
+    suspicious_gravel: ['blocks/suspicious_gravel_0.png'],
+    trial_spawner: ['blocks/spawner.png'],
+    crafter: ['blocks/crafting_table_front.png'],
+    debug_stick: ['items/stick.png'],
+    tipped_arrow: ['items/tipped_arrow_head.png'],
+    petrified_oak_slab: ['blocks/oak_planks.png'],
+  };
+  const WOOD_TYPES = new Set(['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak', 'mangrove', 'cherry', 'crimson', 'warped', 'bamboo']);
+  function deriveItemBases(name) {
+    const out = [];
+    const add = (x) => { if (x && !out.includes(x)) out.push(x); };
+    let cur = name;
+    for (const pre of ['waxed_', 'infested_', 'petrified_']) {
+      if (cur.startsWith(pre)) { cur = cur.slice(pre.length); add(cur); }
     }
-    return [
-      `/mc-textures/items/${name}.png`,
-      `/mc-textures/blocks/${name}.png`,
-      `/mc-textures/blocks/${name}_front.png`,
-      `/mc-textures/blocks/${name}_top.png`,
-    ];
+    if (cur.includes('copper')) {
+      if (!cur.endsWith('_block') && /copper_(slab|stairs|grate|bulb|door|trapdoor)$/.test(cur)) {
+        add(cur.replace(/_(slab|stairs|grate|bulb|door|trapdoor)$/, ''));
+      }
+      if (cur.startsWith('exposed_')) add('exposed_copper');
+      else if (cur.startsWith('weathered_')) add('weathered_copper');
+      else if (cur.startsWith('oxidized_')) add('oxidized_copper');
+      else add('copper_block');
+    }
+    if (cur.endsWith('_bed')) { add(cur.replace(/_bed$/, '_wool')); add('red_wool'); }
+    if (cur.endsWith('_banner')) add(cur.replace(/_banner$/, '_wool'));
+    if (cur.endsWith('_carpet')) add(cur.replace(/_carpet$/, '_wool'));
+    if (cur.endsWith('_stained_glass_pane')) add(cur.replace(/_pane$/, ''));
+    if (cur === 'glass_pane') add('glass');
+    if (cur.endsWith('_spawn_egg')) add('egg');
+    if (cur.endsWith('_wood')) add(`${cur.slice(0, -5)}_log`);
+    if (cur.endsWith('_hanging_sign')) {
+      const w = cur.slice(0, -13);
+      add(`${w}_sign`);
+      add(`${w}_planks`);
+    }
+    const m = cur.match(/^(.+)_(slab|stairs|wall|fence|fence_gate|button|pressure_plate|trapdoor|door|sign)$/);
+    if (m) {
+      const stem = m[1];
+      if (WOOD_TYPES.has(stem)) add(`${stem}_planks`);
+      add(stem);
+      add(`${stem}s`);
+      add(`${stem}_block`);
+      add(`${stem}_planks`);
+      if (stem.startsWith('smooth_')) {
+        const s2 = stem.slice(7);
+        add(s2); add(`${s2}_top`); add(`${s2}_bottom`); add(`${s2}_block`);
+      }
+      if (stem.endsWith('_tile')) add(`${stem}s`);
+      if (stem === 'light_weighted') add('gold_block');
+      if (stem === 'heavy_weighted') add('iron_block');
+    }
+    if (cur.startsWith('smooth_')) {
+      const s2 = cur.slice(7);
+      add(s2); add(`${s2}_top`); add(`${s2}_bottom`); add(`${s2}_block`);
+    }
+    if (cur.endsWith('_sandstone')) add(`${cur}_top`);
+    if (cur.startsWith('tuff') || cur.endsWith('_tuff')) add('tuff');
+    if (cur.endsWith('_coral_block') || cur.endsWith('_coral') || cur.endsWith('_coral_fan')) {
+      add(cur.replace(/^dead_/, ''));
+    }
+    return out;
+  }
+  function itemCandidates(name) {
+    if (!name || name === 'air') return [];
+    const cands = [];
+    const push = (rel) => {
+      const url = `/mc-textures/${rel}`;
+      if (!cands.includes(url)) cands.push(url);
+    };
+    if (ITEM_ALIASES[name]) {
+      for (const rel of ITEM_ALIASES[name]) push(rel);
+    }
+    if (BLOCK_FIRST.has(name)) {
+      push(`blocks/${name}.png`);
+      push(`blocks/${name}_front.png`);
+      push(`blocks/${name}_side.png`);
+      push(`blocks/${name}_top.png`);
+      push(`items/${name}.png`);
+    } else {
+      push(`items/${name}.png`);
+      push(`blocks/${name}.png`);
+      push(`blocks/${name}_front.png`);
+      push(`blocks/${name}_side.png`);
+      push(`blocks/${name}_top.png`);
+    }
+    for (const b of deriveItemBases(name)) {
+      push(`blocks/${b}.png`);
+      push(`items/${b}.png`);
+      push(`blocks/${b}_side.png`);
+      push(`blocks/${b}_top.png`);
+      push(`blocks/${b}_front.png`);
+    }
+    return cands;
   }
 
   function createItemImg(name) {
@@ -217,11 +415,25 @@
   let heldItemUpdater = null;
   let skyUpdater = null;
   let lastHudSig = '';
+  let hudDirty = false;
+  let prevHealth = null;
+  let hurtFlashTimer = null;
+
+  function triggerHurtFlash() {
+    const el = $('viewer-hurt-flash');
+    if (!el || state.paused || document.hidden) return;
+    el.classList.add('active');
+    if (hurtFlashTimer) clearTimeout(hurtFlashTimer);
+    hurtFlashTimer = setTimeout(() => {
+      el.classList.remove('active');
+      hurtFlashTimer = null;
+    }, 180);
+  }
 
   function renderHud() {
     const hud = state.hud;
     if (!hud) return;
-    if (skyUpdater && hud.dimension) skyUpdater(hud.dimension);
+    if (skyUpdater) skyUpdater(hud.dimension || 'overworld', hud.timeOfDay, hud.isRaining, hud.viewDistance);
     const inv = Array.isArray(hud.inventory) ? hud.inventory : [];
     const bySlot = Object.create(null);
     for (const it of inv) {
@@ -241,7 +453,7 @@
       state.swingAnim = 1.0;
     }
 
-    const sig = JSON.stringify([hud.health, hud.food, heldSlot, hud.xpLevel, hud.xpProgress, inv, hud.deltas, hud.openWindow, state.invOpen]);
+    const sig = JSON.stringify([hud.health, hud.food, heldSlot, hud.xpLevel, hud.xpProgress, hud.timeOfDay, hud.isRaining, inv, hud.deltas, hud.openWindow, state.invOpen]);
     if (sig === lastHudSig) return;
     lastHudSig = sig;
 
@@ -323,7 +535,7 @@
     const hdr = document.createElement('div');
     hdr.className = 'mc-inv-header-bar';
     const title = document.createElement('span');
-    title.textContent = `${agentId} · ${state.tier2Active ? '实时 4Hz 容器/背包流' : 's8 实测槽位快照 #' + (hud.event_seq || '')}`;
+    title.textContent = `${agentId} · ${state.tier2Active ? '实时 4Hz 容器/背包流' : '实测槽位快照 #' + (hud.event_seq || '')}`;
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'v-btn';
@@ -363,7 +575,15 @@
     nameEl.textContent = `${agentId} · ${myProfile.skinName}`;
     nameEl.style.color = myProfile.color;
     const stText = document.createElement('span');
-    stText.textContent = `HP ${hud.health ?? '?'} · ${hud.dimension || 'overworld'}`;
+    let envTag = '';
+    if (typeof hud.timeOfDay === 'number') {
+      const tod = ((hud.timeOfDay % 24000) + 24000) % 24000;
+      if (tod >= 13500 && tod < 22500) envTag = ' · 🌙';
+      else if ((tod >= 11500 && tod < 13500) || tod >= 22500 || tod < 1000) envTag = ' · 🌅';
+      else envTag = ' · ☀';
+      if (hud.isRaining) envTag += '🌧';
+    }
+    stText.textContent = `HP ${hud.health ?? '?'} · ${hud.dimension || 'overworld'}${envTag}`;
     doll.append(av, nameEl, stText);
     invBox.append(doll);
 
@@ -412,15 +632,25 @@
     }
   }
 
+  function fitInvPanel() {
+    const panel = $('mc-inv-panel');
+    if (!panel) return;
+    if (!state.invOpen) { panel.style.transform = ''; return; }
+    const scale = Math.min(1, (window.innerWidth - 20) / 364, (window.innerHeight - 24) / 386);
+    panel.style.transform = scale < 0.99 ? `scale(${Math.max(0.45, scale).toFixed(3)})` : '';
+  }
+
   function toggleInv(force) {
     state.invOpen = typeof force === 'boolean' ? force : !state.invOpen;
     $('mc-inv-backdrop').hidden = !state.invOpen;
+    document.body.classList.toggle('inv-open', state.invOpen);
     $('v-btn-inv').classList.toggle('active', state.invOpen);
     lastHudSig = '';
-    if (state.invOpen) renderHud();
-    else hideTip();
+    if (state.invOpen) { renderHud(); fitInvPanel(); }
+    else { fitInvPanel(); hideTip(); }
     notifyParent();
   }
+  window.addEventListener('resize', () => { if (state.invOpen) fitInvPanel(); });
 
   $('mc-inv-backdrop').addEventListener('click', (ev) => {
     if (ev.target === $('mc-inv-backdrop')) toggleInv(false);
@@ -487,7 +717,10 @@
     if (typeof d.paused === 'boolean') {
       const wasPaused = state.paused;
       state.paused = d.paused;
-      if (wasPaused && !state.paused) window.requestAnimationFrame(() => applyQualityFn());
+      if (wasPaused && !state.paused) {
+        if (hudDirty) { hudDirty = false; renderHud(); }
+        window.requestAnimationFrame(() => applyQualityFn());
+      }
     }
     if (typeof d.isThumb === 'boolean') {
       state.isThumb = d.isThumb;
@@ -523,16 +756,101 @@
     $('viewer-root').appendChild(renderer.domElement);
 
     const viewer = new Viewer(renderer);
-    let lastSkyDim = '';
-    skyUpdater = (dimRaw) => {
-      const dim = String(dimRaw || '').toLowerCase();
-      if (!dim || dim === lastSkyDim) return;
-      lastSkyDim = dim;
-      viewer.scene.background = new THREE.Color(dim.includes('nether') ? 0x330808 : dim.includes('end') ? 0x0c0916 : 0x9ec9f5);
+    let currentSkyDim = 'overworld';
+    let currentSkyHex = 0x9ec9f5;
+    let currentViewDistance = 2;
+    let lastSkyKey = '';
+    function blendHex(c1, c2, t) {
+      const u = Math.max(0, Math.min(1, t));
+      const r1 = (c1 >> 16) & 255, g1 = (c1 >> 8) & 255, b1 = c1 & 255;
+      const r2 = (c2 >> 16) & 255, g2 = (c2 >> 8) & 255, b2 = c2 & 255;
+      return (Math.round(r1 + (r2 - r1) * u) << 16) | (Math.round(g1 + (g2 - g1) * u) << 8) | Math.round(b1 + (b2 - b1) * u);
+    }
+    function applyFog() {
+      const prof = QUALITY_PROFILES[state.quality] || QUALITY_PROFILES.fast;
+      const vdBlocks = Math.max(2, Math.min(8, currentViewDistance)) * 16;
+      const fogFar = currentSkyDim.includes('nether')
+        ? Math.min(prof.far, vdBlocks, 52)
+        : Math.min(prof.far, vdBlocks + 4);
+      const fogNear = Math.max(10, Math.round(fogFar * 0.58));
+      if (!viewer.scene.fog) {
+        viewer.scene.fog = new THREE.Fog(currentSkyHex, fogNear, fogFar);
+      } else {
+        viewer.scene.fog.color.setHex(currentSkyHex);
+        viewer.scene.fog.near = fogNear;
+        viewer.scene.fog.far = fogFar;
+      }
+    }
+    skyUpdater = (dimRaw, timeOfDay, isRaining, viewDistance) => {
+      const dim = String(dimRaw || 'overworld').toLowerCase();
+      if (Number.isInteger(viewDistance) && viewDistance >= 1 && viewDistance <= 8) {
+        currentViewDistance = viewDistance;
+      }
+      const hasTod = typeof timeOfDay === 'number' && Number.isFinite(timeOfDay);
+      const tod = hasTod ? (((Math.round(timeOfDay) % 24000) + 24000) % 24000) : null;
+      const rain = Boolean(isRaining);
+      const skyKey = `${dim}|${tod === null ? 'none' : Math.round(tod / 100)}|${rain ? 1 : 0}|${currentViewDistance}`;
+      if (skyKey === lastSkyKey) return;
+      lastSkyKey = skyKey;
+      currentSkyDim = dim;
+
+      let ambient = 1.0;
+      let dir = 0.5;
+      if (dim.includes('nether')) {
+        currentSkyHex = 0x330808;
+        ambient = 0.85;
+        dir = 0.35;
+      } else if (dim.includes('end')) {
+        currentSkyHex = 0x0c0916;
+        ambient = 0.78;
+        dir = 0.30;
+      } else if (tod === null) {
+        currentSkyHex = 0x9ec9f5;
+        ambient = 1.0;
+        dir = 0.5;
+      } else {
+        const DAY_SKY = 0x9ec9f5, TWILIGHT_SKY = 0xd07a4a, NIGHT_SKY = 0x0b1026;
+        let dayF = 1.0;
+        if (tod >= 1000 && tod < 11500) {
+          dayF = 1.0;
+          currentSkyHex = DAY_SKY;
+        } else if (tod >= 11500 && tod < 12500) {
+          const t = (tod - 11500) / 1000;
+          dayF = 1.0 - 0.5 * t;
+          currentSkyHex = blendHex(DAY_SKY, TWILIGHT_SKY, t);
+        } else if (tod >= 12500 && tod < 13500) {
+          const t = (tod - 12500) / 1000;
+          dayF = 0.5 * (1.0 - t);
+          currentSkyHex = blendHex(TWILIGHT_SKY, NIGHT_SKY, t);
+        } else if (tod >= 13500 && tod < 22500) {
+          dayF = 0.0;
+          currentSkyHex = NIGHT_SKY;
+        } else if (tod >= 22500 && tod < 23500) {
+          const t = (tod - 22500) / 1000;
+          dayF = 0.5 * t;
+          currentSkyHex = blendHex(NIGHT_SKY, TWILIGHT_SKY, t);
+        } else {
+          const t = tod >= 23500 ? (tod - 23500) / 1500 : (tod + 500) / 1500;
+          dayF = 0.5 + 0.5 * t;
+          currentSkyHex = blendHex(TWILIGHT_SKY, DAY_SKY, t);
+        }
+        if (rain) {
+          currentSkyHex = blendHex(currentSkyHex, 0x4b5563, 0.55);
+          dayF *= 0.72;
+        }
+        ambient = 0.40 + 0.60 * dayF;
+        dir = 0.12 + 0.43 * dayF;
+      }
+      viewer.scene.background = new THREE.Color(currentSkyHex);
+      if (viewer.ambientLight) viewer.ambientLight.intensity = ambient;
+      if (viewer.directionalLight) viewer.directionalLight.intensity = dir;
+      applyFog();
     };
-    if (state.hud && state.hud.dimension) skyUpdater(state.hud.dimension);
+    skyUpdater(state.hud?.dimension || 'overworld', state.hud?.timeOfDay, state.hud?.isRaining, state.hud?.viewDistance);
     let controls = null;
     let botMesh = null;
+    let botPosTween = null;
+    let botRotTween = null;
     let latestPos = null;
     let latestYaw = 0;
     let latestPitch = 0;
@@ -540,6 +858,8 @@
     const pendingEntities = new Map();
     const knownEntityUsernames = new Map();
     const skinTextureCache = new Map();
+    const itemTextureCache = new Map();
+    const animatedEntityObjs = new Set();
 
     function getSkinTexture(url) {
       if (!skinTextureCache.has(url)) {
@@ -655,6 +975,7 @@
       viewer.camera.aspect = Math.max(0.1, window.innerWidth / Math.max(1, window.innerHeight));
       viewer.camera.far = prof.far;
       viewer.camera.updateProjectionMatrix();
+      applyFog();
       $('v-btn-qual').textContent = prof.label;
     }
     applyQuality();
@@ -670,6 +991,8 @@
     }
 
     function applyCameraMode(mode) {
+      if (botPosTween) { botPosTween.stop(); botPosTween = null; }
+      if (botRotTween) { botRotTween.stop(); botRotTween = null; }
       TWEEN.removeAll();
       state.cameraMode = mode === 'third' ? 'third' : 'first';
       const isThird = state.cameraMode === 'third';
@@ -747,13 +1070,114 @@
       area_effect_cloud: { color: 0x9b30ff, opacity: 0.28 },
       tnt: { color: 0xd9483b, opacity: 0.92 },
       falling_block: { color: 0xb5a989, opacity: 0.9 },
+      boat: { color: 0x9c7244, opacity: 0.92 },
+      chest_boat: { color: 0x8b6238, opacity: 0.92 },
+      goat: { color: 0xe8e2d5, opacity: 0.92 },
+      frog: { color: 0x6ea64b, opacity: 0.92 },
+      warden: { color: 0x0f3b4c, opacity: 0.95 },
+      allay: { color: 0x56d8ff, opacity: 0.88 },
+      axolotl: { color: 0xf59cc0, opacity: 0.92 },
+      camel: { color: 0xd4a96a, opacity: 0.92 },
+      trader_llama: { color: 0xc29e74, opacity: 0.92 },
+      item_frame: { color: 0x8f6b43, opacity: 0.8 },
+      glow_item_frame: { color: 0x7ae8d5, opacity: 0.85 },
+      painting: { color: 0x785b3a, opacity: 0.85 },
       glow_squid: { color: 0x48e0d8, opacity: 0.85 },
       spectral_arrow: { color: 0xffe066, opacity: 0.9 },
     };
-    function styleFallbackEntity(entObj, entName) {
-      if (!entObj || (entObj.userData && entObj.userData.mcFallbackStyled)) return;
-      const key = (entObj.userData && entObj.userData.mcFallbackEntity) || entName;
-      if (!entObj.userData?.mcFallbackEntity && key !== 'item') return;
+    function loadCachedItemTexture(itemName, onReady) {
+      if (itemTextureCache.has(itemName)) {
+        const tex = itemTextureCache.get(itemName);
+        if (tex) onReady(tex);
+        return;
+      }
+      const cands = itemCandidates(itemName);
+      let idx = 0;
+      const tryLoad = () => {
+        if (idx >= cands.length) {
+          itemTextureCache.set(itemName, null);
+          return;
+        }
+        texLoader.load(cands[idx], (tex) => {
+          tex.magFilter = THREE.NearestFilter;
+          tex.minFilter = THREE.NearestFilter;
+          if (itemTextureCache.size >= 256) {
+            const oldestKey = itemTextureCache.keys().next().value;
+            const oldestTex = itemTextureCache.get(oldestKey);
+            itemTextureCache.delete(oldestKey);
+            if (oldestTex && oldestTex.dispose) oldestTex.dispose();
+          }
+          itemTextureCache.set(itemName, tex);
+          onReady(tex);
+        }, undefined, () => { idx += 1; tryLoad(); });
+      };
+      tryLoad();
+    }
+    function disposeCustomEntity(entObj) {
+      animatedEntityObjs.delete(entObj);
+      if (!entObj || !entObj.children) return;
+      for (const child of [...entObj.children]) {
+        if (child.userData && child.userData.mcCustomDecor) {
+          entObj.remove(child);
+          if (child.geometry && child.geometry.dispose) child.geometry.dispose();
+          if (child.material && child.material.dispose) child.material.dispose();
+        }
+      }
+    }
+    function styleFallbackEntity(entObj, ent) {
+      if (!entObj || !ent) return;
+      entObj.userData = entObj.userData || {};
+      const key = entObj.userData.mcFallbackEntity || ent.name;
+      if (!entObj.userData.mcFallbackEntity && key !== 'item' && key !== 'end_crystal') return;
+
+      if (key === 'item' && ent.droppedItem && entObj.userData.mcDroppedItem !== ent.droppedItem) {
+        entObj.userData.mcDroppedItem = ent.droppedItem;
+        entObj.userData.mcFallbackStyled = true;
+        if (entObj.material) {
+          entObj.material.transparent = true;
+          entObj.material.opacity = 0;
+          entObj.material.depthWrite = false;
+        }
+        disposeCustomEntity(entObj);
+        loadCachedItemTexture(ent.droppedItem, (tex) => {
+          if (entObj.userData.mcDroppedItem !== ent.droppedItem) return;
+          const sprMat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+          const sprite = new THREE.Sprite(sprMat);
+          sprite.scale.set(0.45, 0.45, 1);
+          sprite.position.y = 0.28;
+          sprite.userData = { mcCustomDecor: true, mcKind: 'item', mcBaseY: 0.28, mcPhase: (Number(ent.id) || 0) * 0.7 };
+          entObj.add(sprite);
+          animatedEntityObjs.add(entObj);
+        });
+        return;
+      }
+
+      if (key === 'end_crystal' && !entObj.userData.mcCrystalBuilt) {
+        entObj.userData.mcCrystalBuilt = true;
+        entObj.userData.mcFallbackStyled = true;
+        if (entObj.material) {
+          entObj.material.transparent = true;
+          entObj.material.opacity = 0;
+          entObj.material.depthWrite = false;
+        }
+        const core = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.42, 0),
+          new THREE.MeshLambertMaterial({ color: 0xe05aff, emissive: 0x5c0c7a, transparent: true, opacity: 0.92 })
+        );
+        core.position.y = 0.9;
+        core.userData = { mcCustomDecor: true, mcKind: 'crystal', mcBaseY: 0.9, mcPhase: (Number(ent.id) || 0) * 0.9 };
+        const frame = new THREE.Mesh(
+          new THREE.BoxGeometry(0.85, 0.85, 0.85),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true })
+        );
+        frame.position.y = 0.9;
+        frame.userData = { mcCustomDecor: true, mcKind: 'crystalFrame', mcBaseY: 0.9, mcPhase: (Number(ent.id) || 0) * 0.9 };
+        entObj.add(core, frame);
+        animatedEntityObjs.add(entObj);
+        return;
+      }
+
+      if (entObj.userData.mcFallbackStyled) return;
       const st = FALLBACK_ENTITY_STYLES[key];
       if (st) {
         if (st.hidden) {
@@ -764,7 +1188,7 @@
           entObj.material.opacity = st.opacity;
         }
       }
-      entObj.userData = { ...(entObj.userData || {}), mcFallbackStyled: true };
+      entObj.userData.mcFallbackStyled = true;
     }
 
     socket.on('version', (version) => {
@@ -802,8 +1226,23 @@
     socket.on('hud', (payload) => {
       if (!payload || typeof payload !== 'object') return;
       state.tier2Active = true;
+      if (typeof payload.health === 'number') {
+        if (prevHealth !== null && payload.health < prevHealth - 0.05) triggerHurtFlash();
+        prevHealth = payload.health;
+      }
       state.hud = { ...(state.hud || {}), ...payload, available: true };
+      if (state.paused || document.hidden) {
+        hudDirty = true;
+        return;
+      }
+      hudDirty = false;
       renderHud();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !state.paused && hudDirty) {
+        hudDirty = false;
+        renderHud();
+      }
     });
 
     socket.on('position', ({ pos, yaw, pitch }) => {
@@ -817,10 +1256,13 @@
       } else if (controls) {
         const mesh = ensureBotMesh();
         mesh.visible = true;
-        new TWEEN.Tween(mesh.position).to({ x: pos.x, y: pos.y, z: pos.z }, 80).start();
+        const targetY = pos.y - (state.hud?.isSneaking ? 0.12 : 0);
+        if (botPosTween) botPosTween.stop();
+        botPosTween = new TWEEN.Tween(mesh.position).to({ x: pos.x, y: targetY, z: pos.z }, 80).start();
         const da = (latestYaw - mesh.rotation.y) % (Math.PI * 2);
         const dy = ((2 * da) % (Math.PI * 2)) - da;
-        new TWEEN.Tween(mesh.rotation).to({ y: mesh.rotation.y + dy }, 80).start();
+        if (botRotTween) botRotTween.stop();
+        botRotTween = new TWEEN.Tween(mesh.rotation).to({ y: mesh.rotation.y + dy }, 80).start();
 
         const tx = pos.x, ty = pos.y + 1.35, tz = pos.z;
         if (!lastOrbitTarget) {
@@ -842,7 +1284,7 @@
     let lastRenderAt = 0;
     function animate(now) {
       window.requestAnimationFrame(animate);
-      if (state.paused) return;
+      if (state.paused || document.hidden) return;
       const prof = QUALITY_PROFILES[state.quality] || QUALITY_PROFILES.fast;
       const targetFps = state.isThumb ? 8 : prof.fps;
       const minMs = 1000 / targetFps;
@@ -852,18 +1294,43 @@
       // Flush coalesced entity packets once per frame
       if (pendingEntities.size) {
         for (const ent of pendingEntities.values()) {
-          viewer.updateEntity(ent);
-          if (!ent.delete) {
+          if (ent.delete) {
+            const doomed = viewer.entities && viewer.entities.entities && viewer.entities.entities[ent.id];
+            if (doomed) disposeCustomEntity(doomed);
+            viewer.updateEntity(ent);
+          } else {
+            viewer.updateEntity(ent);
             const uname = ent.username || knownEntityUsernames.get(ent.id);
             const entObj = viewer.entities && viewer.entities.entities && viewer.entities.entities[ent.id];
             if (uname && entObj) {
               applyPlayerSkinAndTag(entObj, uname, ent.height || 1.8);
             } else if (entObj) {
-              styleFallbackEntity(entObj, ent.name);
+              styleFallbackEntity(entObj, ent);
             }
           }
         }
         pendingEntities.clear();
+      }
+
+      if (animatedEntityObjs.size) {
+        const sec = now * 0.001;
+        for (const obj of animatedEntityObjs) {
+          for (const child of obj.children) {
+            const ud = child.userData;
+            if (!ud || !ud.mcCustomDecor) continue;
+            if (ud.mcKind === 'item') {
+              child.position.y = ud.mcBaseY + Math.sin(sec * 2.4 + ud.mcPhase) * 0.08;
+            } else if (ud.mcKind === 'crystal') {
+              child.position.y = ud.mcBaseY + Math.sin(sec * 2.0 + ud.mcPhase) * 0.14;
+              child.rotation.y = sec * 1.4 + ud.mcPhase;
+              child.rotation.x = sec * 0.7;
+            } else if (ud.mcKind === 'crystalFrame') {
+              child.position.y = ud.mcBaseY + Math.sin(sec * 2.0 + ud.mcPhase) * 0.14;
+              child.rotation.y = -sec * 1.1 + ud.mcPhase;
+              child.rotation.z = sec * 0.5;
+            }
+          }
+        }
       }
 
       // First-person held item swing animation
@@ -888,5 +1355,6 @@
       }
     }
     window.requestAnimationFrame(animate);
+    notifyParent();
   };
 })();

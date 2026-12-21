@@ -146,3 +146,60 @@ test('worker.js forwards entity yaw/pitch, replays entities on snapshot, and res
   assert.match(src, /viewerPosition\(true\);\s*viewerAllEntities\(\);/);
   assert.match(src, /viewerSend\(\{\s*type:\s*'resetEntities'\s*\}\);/);
 });
+
+test('viewer-child replays droppedItem across spawn/update/move and enriched hud telemetry', async () => {
+  const { worker, port } = await startViewerWorker();
+  try {
+    worker.postMessage({
+      type: 'entity',
+      entity: { id: 91, name: 'item', pos: { x: 1, y: 64, z: 1 }, yaw: 0, pitch: 0, width: 0.25, height: 0.25 },
+    });
+    worker.postMessage({
+      type: 'entity',
+      entity: { id: 91, name: 'item', pos: { x: 1, y: 64, z: 1 }, droppedItem: 'diamond' },
+    });
+    worker.postMessage({
+      type: 'entity',
+      entity: { id: 91, name: 'item', pos: { x: 1.5, y: 64, z: 1.2 }, yaw: 0.2 },
+    });
+    worker.postMessage({
+      type: 'hud',
+      hud: { health: 18, food: 20, dimension: 'overworld', timeOfDay: 14500, isRaining: true, isSneaking: true, viewDistance: 4, inventory: [] },
+    });
+    await wait(80);
+
+    const events = await pollSocketIoEvents(port);
+    const ent = events.find((e) => e.event === 'entity' && e.payload.id === 91);
+    assert.ok(ent, 'expected dropped item entity replay');
+    assert.equal(ent.payload.droppedItem, 'diamond');
+    assert.equal(ent.payload.pos.x, 1.5);
+
+    const hud = events.find((e) => e.event === 'hud');
+    assert.ok(hud, 'expected hud event replay');
+    assert.equal(hud.payload.timeOfDay, 14500);
+    assert.equal(hud.payload.isRaining, true);
+    assert.equal(hud.payload.isSneaking, true);
+    assert.equal(hud.payload.viewDistance, 4);
+  } finally {
+    worker.postMessage({ type: 'shutdown' });
+    await worker.terminate().catch(() => {});
+  }
+});
+
+test('VIEWER_VIEW_DISTANCE defaults to 4 and worker.js exposes droppedItem and sky telemetry', () => {
+  const workerSrc = fs.readFileSync(WORKER_PATH, 'utf8');
+  const serverSrc = fs.readFileSync(path.resolve(__dirname, '../src/server.js'), 'utf8');
+  const hostSrc = fs.readFileSync(path.resolve(__dirname, '../src/worker-host.js'), 'utf8');
+  const childSrc = fs.readFileSync(VIEWER_CHILD_PATH, 'utf8');
+
+  assert.match(workerSrc, /VIEWER_VIEW_DISTANCE\s*\?\?\s*'4'/);
+  assert.match(workerSrc, /timeOfDay:/);
+  assert.match(workerSrc, /isRaining:/);
+  assert.match(workerSrc, /isSneaking:/);
+  assert.match(workerSrc, /resolveDroppedItemName/);
+  assert.match(workerSrc, /addViewerListener\('entityUpdate'/);
+  assert.match(workerSrc, /maxOldGenerationSizeMb:\s*512/);
+  assert.match(serverSrc, /VIEWER_VIEW_DISTANCE\s*\?\?\s*'4'/);
+  assert.match(hostSrc, /VIEWER_VIEW_DISTANCE=4/);
+  assert.match(childSrc, /Number\(config\.viewDistance\)\s*\|\|\s*4/);
+});

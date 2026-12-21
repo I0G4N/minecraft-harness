@@ -248,7 +248,7 @@ class Session {
     } else {
       if (this.lifecycle === 'paper_aligned' && this.config.mode === 'minecraft') throw new Error('paper_aligned Minecraft requires a separate remote execution container');
       child = fork(workerPath, [], { detached: process.platform !== 'win32',
-        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', RUNTIME_INSTANCE_ID: this.config.instanceId, BOT_WORKER_CONFIG: JSON.stringify(workerConfig), VIEWER_PORT: process.env.VIEWER_PORT ?? '', VIEWER_FIRST_PERSON: process.env.VIEWER_FIRST_PERSON ?? 'true', VIEWER_BIND: process.env.VIEWER_BIND ?? '127.0.0.1', VIEWER_VIEW_DISTANCE: process.env.VIEWER_VIEW_DISTANCE ?? '2' },
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', RUNTIME_INSTANCE_ID: this.config.instanceId, BOT_WORKER_CONFIG: JSON.stringify(workerConfig), VIEWER_PORT: process.env.VIEWER_PORT ?? '', VIEWER_FIRST_PERSON: process.env.VIEWER_FIRST_PERSON ?? 'true', VIEWER_BIND: process.env.VIEWER_BIND ?? '127.0.0.1', VIEWER_VIEW_DISTANCE: process.env.VIEWER_VIEW_DISTANCE ?? '4' },
         stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       watchdog = fork(watchdogPath, [], { detached: process.platform !== 'win32',
         env: { PATH: process.env.PATH ?? '/usr/bin:/bin', RUNTIME_INSTANCE_ID: this.config.instanceId, GUARDED_WORKER_PID: String(child.pid), PARENT_WATCHDOG_MS: String(this.config.parentWatchdogMs), MAX_WORKER_RSS_BYTES: String(this.config.maxWorkerRssBytes) },

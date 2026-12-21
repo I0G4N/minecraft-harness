@@ -1285,7 +1285,7 @@ function setupViewer() {
   if (!(Number.isInteger(viewerPort) && viewerPort > 0 && viewerPort < 65536)) return;
   viewerSetupDone = true;
   const bind = process.env.VIEWER_BIND || '127.0.0.1';
-  const viewDistance = Math.max(1, Math.min(8, Number(process.env.VIEWER_VIEW_DISTANCE ?? '2') || 2));
+  const viewDistance = Math.max(1, Math.min(8, Number(process.env.VIEWER_VIEW_DISTANCE ?? '4') || 4));
   const firstPerson = (process.env.VIEWER_FIRST_PERSON ?? 'true') !== 'false';
   const viewerScript = fileURLToPath(new URL('./viewer-child.cjs', import.meta.url));
   const viewerChunks = new Map();
@@ -1302,6 +1302,18 @@ function setupViewer() {
   let dirtyChunkFlushTimer = null;
   const dirtyViewerChunks = new Set();
   const viewerEntityAt = new Map();
+  const knownItemEntities = new Set();
+
+  function resolveDroppedItemName(entity) {
+    if (!entity || (entity.name !== 'item' && entity.name !== 'Item' && entity.name !== 'item_stack')) return null;
+    try {
+      if (typeof entity.getDroppedItem !== 'function') return null;
+      const item = entity.getDroppedItem();
+      return (item && item.name) ? String(item.name) : null;
+    } catch {
+      return null;
+    }
+  }
 
   function viewerSend(message) {
     if (!viewerThread) return;
@@ -1361,18 +1373,25 @@ function setupViewer() {
     if (!force && now - (viewerEntityAt.get(entity.id) || 0) < 150) return;
     viewerEntityAt.set(entity.id, now);
     if (viewerEntityAt.size > 256) viewerEntityAt.delete(viewerEntityAt.keys().next().value);
+    const droppedItem = resolveDroppedItemName(entity);
+    if (droppedItem) {
+      knownItemEntities.add(entity.id);
+      if (knownItemEntities.size > 256) knownItemEntities.delete(knownItemEntities.values().next().value);
+    }
+    const payload = {
+      id: entity.id,
+      name: entity.name,
+      pos: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
+      yaw: Number.isFinite(entity.yaw) ? entity.yaw : 0,
+      pitch: Number.isFinite(entity.pitch) ? entity.pitch : 0,
+      width: entity.width,
+      height: entity.height,
+      username: entity.username,
+    };
+    if (droppedItem) payload.droppedItem = droppedItem;
     viewerSend({
       type: 'entity',
-      entity: {
-        id: entity.id,
-        name: entity.name,
-        pos: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
-        yaw: Number.isFinite(entity.yaw) ? entity.yaw : 0,
-        pitch: Number.isFinite(entity.pitch) ? entity.pitch : 0,
-        width: entity.width,
-        height: entity.height,
-        username: entity.username,
-      },
+      entity: payload,
     });
   }
   function viewerHud(force = false) {
@@ -1409,6 +1428,10 @@ function setupViewer() {
           quickBarSlot: typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0,
           heldItem: held,
           swingCount: viewerSwingCount,
+          timeOfDay: typeof bot.time?.timeOfDay === 'number' ? Math.round(bot.time.timeOfDay) : null,
+          isRaining: Boolean(bot.isRaining),
+          isSneaking: Boolean(bot.entity?.crouching || bot.controlState?.sneak),
+          viewDistance,
           inventory: items,
           openWindow,
         },
@@ -1455,7 +1478,7 @@ function setupViewer() {
     try {
       thread = new Worker(viewerScript, {
         workerData: config,
-        resourceLimits: { maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 64 },
+        resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 64 },
       });
     } catch (error) {
       process.stderr.write(`viewer thread spawn failed: ${String(error?.message ?? error).slice(0, 500)}\n`);
@@ -1530,6 +1553,7 @@ function setupViewer() {
     detachViewerClient();
     viewerChunks.clear();
     viewerEntityAt.clear();
+    knownItemEntities.clear();
     dirtyViewerChunks.clear();
     if (dirtyChunkFlushTimer) { clearTimeout(dirtyChunkFlushTimer); dirtyChunkFlushTimer = null; }
     viewerSend({ type: 'resetEntities' });
@@ -1553,7 +1577,17 @@ function setupViewer() {
     addViewerListener('move', () => viewerPosition());
     addViewerListener('entitySpawn', (entity) => viewerEntity(entity, true));
     addViewerListener('entityMoved', viewerEntity);
-    addViewerListener('entityGone', (entity) => viewerSend({ type: 'entity', entity: { id: entity.id, delete: true } }));
+    addViewerListener('entityUpdate', (entity) => {
+      if (!entity || entity.id === undefined) return;
+      if ((entity.name === 'item' || entity.name === 'Item' || entity.name === 'item_stack') && !knownItemEntities.has(entity.id)) {
+        viewerEntity(entity, true);
+      }
+    });
+    addViewerListener('entityGone', (entity) => {
+      if (!entity || entity.id === undefined) return;
+      knownItemEntities.delete(entity.id);
+      viewerSend({ type: 'entity', entity: { id: entity.id, delete: true } });
+    });
     addViewerListener('blockUpdate', viewerBlockUpdate);
     addViewerListener('health', () => viewerHud());
     addViewerListener('heldItemChanged', () => viewerHud(true));
@@ -1582,7 +1616,12 @@ function setupViewer() {
   }
   process.on('exit', viewerStop);
   process.on('SIGTERM', () => { viewerStop(); process.exit(0); });
-  const viewerPositionTimer = setInterval(() => viewerPosition(), 250);
+  let viewerPosTicks = 0;
+  const viewerPositionTimer = setInterval(() => {
+    viewerPosition();
+    viewerPosTicks += 1;
+    if (viewerPosTicks % 4 === 0) viewerHud();
+  }, 250);
   viewerPositionTimer.unref?.();
   const viewerHealthTimer = setInterval(() => {
     if (!viewerThread || viewerStopping) return;

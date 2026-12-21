@@ -102,7 +102,7 @@ export function buildContainerCreateArgs(config, { name, label, safeWorker, exis
     const nproc = config.nprocLimit ?? DEFAULT_WORKER_NPROC_LIMIT;
     resourceLimits.push('--ulimit', `nproc=${nproc}:${nproc}`);
   }
-  const viewerArgs = config.viewerPort ? ['--env', `VIEWER_PORT=${config.viewerPort}`, '--env', 'VIEWER_BIND=0.0.0.0', '--env', 'VIEWER_FIRST_PERSON=true', '--env', 'VIEWER_VIEW_DISTANCE=2'] : [];
+  const viewerArgs = config.viewerPort ? ['--env', `VIEWER_PORT=${config.viewerPort}`, '--env', 'VIEWER_BIND=0.0.0.0', '--env', 'VIEWER_FIRST_PERSON=true', '--env', 'VIEWER_VIEW_DISTANCE=4'] : [];
   return [
     ...globalArgs,
     'create',

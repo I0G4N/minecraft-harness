@@ -12,7 +12,7 @@ const { setupRoutes } = require('prismarine-viewer/lib/common');
 const config = workerData || {};
 const port = Number(config.port);
 const bind = config.bind || '127.0.0.1';
-const viewDistance = Math.max(1, Math.min(8, Number(config.viewDistance) || 2));
+const viewDistance = Math.max(1, Math.min(8, Number(config.viewDistance) || 4));
 const firstPerson = config.firstPerson !== false;
 const version = config.version || '1.20.4';
 

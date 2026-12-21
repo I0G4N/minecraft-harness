@@ -87,10 +87,27 @@ html, body {
   .mc-inv-panel { transform: scale(0.82); transform-origin: center; }
 }
 
+/* Hurt vignette overlay */
+.v-hurt-flash {
+  position: fixed;
+  inset: 0;
+  z-index: 14;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(circle, rgba(220, 24, 24, 0) 48%, rgba(220, 24, 24, 0.46) 100%);
+  transition: opacity 160ms ease-out;
+}
+.v-hurt-flash.active {
+  opacity: 1;
+  transition: none;
+}
+
 /* Thumbnail compact mode (controlled via postMessage or small width) */
 body.is-thumb .v-bar,
 body.is-thumb .v-orbit-hint,
-body.is-thumb .mc-hud {
+body.is-thumb .mc-hud,
+body.inv-open .v-bar,
+body.inv-open .v-orbit-hint {
   display: none !important;
 }
 body.hide-hud .mc-hud {
@@ -215,6 +232,7 @@ body.hide-hud .mc-hud {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  overflow: hidden;
 }
 .mc-slot.selected::before {
   content: '';
@@ -251,12 +269,20 @@ body.hide-hud .mc-hud {
   line-height: 1;
   pointer-events: none;
 }
-.mc-slot .abbr {
-  font-size: 9px;
+.mc-slot .abbr,
+.mc-mojang-slot .abbr,
+.mc-open-win-slot .abbr {
+  font-size: 8px;
   color: #fff;
   text-shadow: 1px 1px 0 #000;
   text-align: center;
   line-height: 1.05;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: break-all;
+  padding: 0 1px;
+  pointer-events: none;
 }
 .mc-held-name {
   font-size: 11px;
@@ -280,6 +306,7 @@ body.hide-hud .mc-hud {
 .mc-inv-panel {
   position: relative;
   image-rendering: pixelated;
+  transform-origin: center;
 }
 /* Authentic 2x-scaled Mojang 176x166 inventory.png canvas (352x332px) */
 .mc-mojang-inv {
@@ -301,6 +328,7 @@ body.hide-hud .mc-hud {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  overflow: hidden;
 }
 .mc-mojang-slot:hover { background: rgba(255, 255, 255, .32); }
 .mc-mojang-slot.changed { box-shadow: inset 0 0 0 2px #55ff55; }
@@ -330,6 +358,10 @@ body.hide-hud .mc-hud {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 6px;
+  background: rgba(16, 18, 22, .9);
+  border: 2px solid #000;
+  padding: 4px 8px;
+  gap: 10px;
   color: #f4efe4;
   font-size: 11px;
   text-shadow: 1px 1px 0 #000;
@@ -359,6 +391,7 @@ body.hide-hud .mc-hud {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
 }
 .mc-open-win-slot img.item-img { width: 28px; height: 28px; image-rendering: pixelated; }
 .mc-open-win-slot .cnt {

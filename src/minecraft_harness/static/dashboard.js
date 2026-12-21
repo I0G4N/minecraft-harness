@@ -82,9 +82,10 @@
     memoryIndex: null, memoryAt: 0, memoryBusy: false, memoryQuery: '',
     memorySelected: null, memoryFile: null, memoryDiffMode: false,
     memoryPrevMeta: Object.create(null), memoryPrevContent: Object.create(null),
+    // Live broadcast deck state
     liveLayout: 'grid22', liveFocus: 'player1', liveCameraMode: 'first',
     liveQuality: 'fast', liveShowHud: true, liveInvOpen: false, liveMapOpen: false,
-    liveMountedSig: '', liveFrames: new Map(), liveCardMeta: new Map(),
+    liveMountedSig: '', liveCards: new Map(), liveFrames: new Map(), liveCardMeta: new Map(), liveLeaveTimer: null,
     worldDeepLink: null,
     generation: 0, poll: true, coreBusy: null, resourcesBusy: null,
     resourceItems: [], resourceCursor: null, resourceMore: false,
@@ -1985,6 +1986,41 @@
     if (!frame || !frame.contentWindow) return;
     try { frame.contentWindow.postMessage({ type: 'mc-viewer-ctrl', ...payload }, location.origin); } catch {}
   }
+  function unmountLiveFrame(agent) {
+    const frame = state.liveFrames.get(agent);
+    if (!frame) return;
+    try { frame.src = 'about:blank'; } catch {}
+    frame.remove();
+    state.liveFrames.delete(agent);
+  }
+  function mountLiveFrame(agent, isThumb) {
+    if (state.liveFrames.has(agent)) return state.liveFrames.get(agent);
+    const entry = state.liveCards.get(agent);
+    if (!entry) return null;
+    const q = new URLSearchParams();
+    if (state.run) q.set('run', state.run);
+    q.set('quality', state.liveQuality);
+    q.set('mode', state.liveCameraMode);
+    if (isThumb) q.set('thumb', '1');
+    if (!state.liveShowHud) q.set('hud', '0');
+    const frame = document.createElement('iframe');
+    frame.className = 'live-frame';
+    frame.referrerPolicy = 'no-referrer';
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    frame.title = agent + ' 实时三维视角与原版 HUD';
+    frame.addEventListener('load', () => syncLiveLayoutAndFrames());
+    frame.src = '/viewer-proxy/' + encodeURIComponent(agent) + '/?' + q.toString();
+    state.liveFrames.set(agent, frame);
+    entry.card.append(frame);
+    return frame;
+  }
+  function clearLiveDeck() {
+    if (state.liveLeaveTimer) { clearTimeout(state.liveLeaveTimer); state.liveLeaveTimer = null; }
+    for (const agent of [...state.liveFrames.keys()]) unmountLiveFrame(agent);
+    state.liveCards.clear();
+    state.liveCardMeta.clear();
+    state.liveMountedSig = '';
+  }
   function syncLiveLayoutAndFrames() {
     const stage = $('live-grid');
     if (!stage) return;
@@ -1996,19 +2032,39 @@
     document.querySelectorAll('.live-agent-pill').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.agent === state.liveFocus);
     });
-    for (const [agent, frame] of state.liveFrames.entries()) {
-      const card = frame.closest('.live-card');
-      const isFocus = agent === state.liveFocus;
-      if (card) card.classList.toggle('is-focus', isFocus);
-      const hidden = !isLiveView || (state.liveLayout === 'single' && !isFocus);
-      const isThumb = isLiveView && state.liveLayout === 'focus13' && !isFocus;
-      postToViewer(agent, {
-        paused: hidden,
-        isThumb,
-        cameraMode: state.liveCameraMode,
-        quality: state.liveQuality,
-        showHud: state.liveShowHud
-      });
+    if (isLiveView) {
+      if (state.liveLeaveTimer) { clearTimeout(state.liveLeaveTimer); state.liveLeaveTimer = null; }
+      for (const [agent, entry] of state.liveCards.entries()) {
+        const isFocus = agent === state.liveFocus;
+        entry.card.classList.toggle('is-focus', isFocus);
+        const shouldMount = state.liveLayout !== 'single' || isFocus;
+        const isThumb = state.liveLayout === 'focus13' && !isFocus;
+        if (shouldMount) {
+          mountLiveFrame(agent, isThumb);
+          postToViewer(agent, {
+            paused: false,
+            isThumb,
+            cameraMode: state.liveCameraMode,
+            quality: state.liveQuality,
+            showHud: state.liveShowHud
+          });
+        } else {
+          unmountLiveFrame(agent);
+        }
+      }
+    } else {
+      for (const [agent, entry] of state.liveCards.entries()) {
+        entry.card.classList.toggle('is-focus', agent === state.liveFocus);
+        postToViewer(agent, { paused: true });
+      }
+      if (state.liveFrames.size && !state.liveLeaveTimer) {
+        state.liveLeaveTimer = setTimeout(() => {
+          state.liveLeaveTimer = null;
+          if (state.view !== 'live') {
+            for (const agent of [...state.liveFrames.keys()]) unmountLiveFrame(agent);
+          }
+        }, 15000);
+      }
     }
   }
   function updateLiveHudPills() {
@@ -2040,7 +2096,8 @@
     const toolbar = $('live-toolbar');
     if (!validPorts.length) {
       if (toolbar) toolbar.hidden = true;
-      grid.replaceChildren(); state.liveFrames.clear(); state.liveCardMeta.clear(); state.liveMountedSig = '';
+      clearLiveDeck();
+      grid.replaceChildren();
       if (note) note.textContent = '当前 run 未开启实时视角端口（推荐使用服务端只读 3D 世界地形图）。';
       const jumpCard = node('div', null, 'live-card');
       jumpCard.style.padding = '18px';
@@ -2062,13 +2119,13 @@
     if (!agents.includes(state.liveFocus)) state.liveFocus = agents[0];
 
     const mountSig = state.run + '|' + JSON.stringify(validPorts);
-    if (state.liveMountedSig === mountSig && state.liveFrames.size === validPorts.length) {
+    if (state.liveMountedSig === mountSig && state.liveCards.size === validPorts.length) {
       syncLiveLayoutAndFrames();
       updateLiveHudPills();
       return;
     }
+    clearLiveDeck();
     state.liveMountedSig = mountSig;
-    state.liveFrames.clear(); state.liveCardMeta.clear();
     grid.replaceChildren();
     if (pills) {
       pills.replaceChildren();
@@ -2108,20 +2165,20 @@
         syncLiveLayoutAndFrames();
       });
       const invBtn = node('button', '背包', 'live-mini-btn'); invBtn.type = 'button';
-      invBtn.addEventListener('click', () => postToViewer(agent, { invOpen: true }));
+      invBtn.addEventListener('click', () => {
+        if (!state.liveFrames.has(agent)) {
+          state.liveFocus = agent;
+          syncLiveLayoutAndFrames();
+        }
+        postToViewer(agent, { invOpen: true });
+      });
       const openLink = node('a', '新标签 ↗', 'live-link');
       openLink.href = proxySrc; openLink.target = '_blank'; openLink.rel = 'noopener noreferrer';
       actions.append(focusBtn, invBtn, openLink);
       head.append(meta, actions);
 
-      const frame = document.createElement('iframe');
-      frame.className = 'live-frame';
-      frame.referrerPolicy = 'no-referrer';
-      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-      frame.title = agent + ' 实时三维视角与原版 HUD';
-      frame.src = proxySrc;
-      state.liveFrames.set(agent, frame);
-      card.append(head, frame);
+      card.append(head);
+      state.liveCards.set(agent, { card, proxySrc });
       grid.append(card);
     }
     syncLiveLayoutAndFrames();
@@ -2996,7 +3053,7 @@
     state.memoryIndex = null; state.memorySelected = null; state.memoryFile = null; state.memoryDiffMode = false;
     state.memoryPrevMeta = Object.create(null); state.memoryPrevContent = Object.create(null);
     state.pendingEvents = []; updatePendingEventsBtn();
-    state.liveMountedSig = ''; state.liveFrames.clear(); state.liveCardMeta.clear();
+    clearLiveDeck();
     const url = new URL(location.href); url.searchParams.set('run', value); history.replaceState(null, '', url);
     state.pages = Object.fromEntries(['events', 'programs', 'jobs', 'chat', 'observer'].map(key => [key, pageState()]));
     state.resourceItems = []; state.resourceCursor = null; state.resourceMore = false; state.resourceLoaded = false; state.resourceHistory = false;

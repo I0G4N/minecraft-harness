@@ -534,10 +534,10 @@ def _asset(name):
 
 class _DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 256
 
     def __init__(self, *args, **kwargs):
-        self._connections = threading.BoundedSemaphore(128)
+        self._connections = threading.BoundedSemaphore(256)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, address):
@@ -589,7 +589,8 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
     catalog = RunCatalog(run_dir)
     token = secrets.token_urlsafe(32)
     static_cache_lock = threading.Lock()
-    static_cache: dict[str, tuple[float, int, bytes, bytes | None, str]] = {}
+    core_static_cache: dict[str, tuple[float, int, bytes, bytes | None, str]] = {}
+    file_static_cache: OrderedDict[str, tuple[float, int, bytes, bytes | None, str]] = OrderedDict()
     viewer_large_cache_lock = threading.Lock()
     viewer_large_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
     live_report_lock = threading.Lock()
@@ -598,7 +599,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
     def load_static_entry(cache_key: str, raw_loader, *, compress: bool) -> tuple[bytes, bytes | None, str]:
         if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg', 'viewer.html', 'viewer.css', 'viewer-client.js', 'pv:patched_index.js', 'pv:patched_worker.js'}:
             with static_cache_lock:
-                entry = static_cache.get(cache_key)
+                entry = core_static_cache.get(cache_key)
                 if entry is not None:
                     return entry[2], entry[3], entry[4]
             raw = raw_loader()
@@ -609,13 +610,14 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     gz = candidate
             etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
             with static_cache_lock:
-                static_cache[cache_key] = (0.0, len(raw), raw, gz, etag)
+                core_static_cache[cache_key] = (0.0, len(raw), raw, gz, etag)
             return raw, gz, etag
         target = raw_loader()
         st = target.stat()
         with static_cache_lock:
-            entry = static_cache.get(cache_key)
+            entry = file_static_cache.get(cache_key)
             if entry is not None and entry[0] == st.st_mtime and entry[1] == st.st_size:
+                file_static_cache.move_to_end(cache_key)
                 return entry[2], entry[3], entry[4]
         raw = _read_regular_nofollow(target, max_bytes=8 * 1024 ** 2)
         gz = None
@@ -625,9 +627,10 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 gz = candidate
         etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
         with static_cache_lock:
-            if len(static_cache) > 128:
-                static_cache.clear()
-            static_cache[cache_key] = (st.st_mtime, st.st_size, raw, gz, etag)
+            file_static_cache[cache_key] = (st.st_mtime, st.st_size, raw, gz, etag)
+            file_static_cache.move_to_end(cache_key)
+            while len(file_static_cache) > 2048:
+                file_static_cache.popitem(last=False)
         return raw, gz, etag
 
     class Handler(BaseHTTPRequestHandler):
@@ -710,11 +713,25 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 raise ValueError('Invalid viewer port')
             return port
 
+        def _enable_tcp_keepalive(self, sock):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if hasattr(socket, 'TCP_KEEPIDLE'):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+                if hasattr(socket, 'TCP_KEEPINTVL'):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+                if hasattr(socket, 'TCP_KEEPCNT'):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+            except OSError:
+                pass
+
         def _proxy_viewer_websocket(self, target_port: int, upstream_path: str):
             upstream = socket.create_connection(('127.0.0.1', target_port), timeout=10)
             try:
-                upstream.settimeout(None)
-                self.connection.settimeout(None)
+                self._enable_tcp_keepalive(self.connection)
+                self._enable_tcp_keepalive(upstream)
+                upstream.settimeout(120.0)
+                self.connection.settimeout(120.0)
                 self.close_connection = True
                 req_lines = [f'{self.command} {upstream_path} HTTP/1.1', f'Host: 127.0.0.1:{target_port}']
                 for header, val in self.headers.items():
@@ -725,12 +742,17 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 req_lines.extend(['', ''])
                 upstream.sendall('\r\n'.join(req_lines).encode('latin-1'))
                 sockets = [self.connection, upstream]
+                idle_rounds = 0
                 while True:
-                    readable, _, errored = select.select(sockets, [], sockets, 60.0)
+                    readable, _, errored = select.select(sockets, [], sockets, 30.0)
                     if errored:
                         break
                     if not readable:
+                        idle_rounds += 1
+                        if idle_rounds >= 4:
+                            break
                         continue
+                    idle_rounds = 0
                     for src in readable:
                         dst = upstream if src is self.connection else self.connection
                         chunk = src.recv(32768)
@@ -957,19 +979,28 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     self.send_static(raw, gz, etag, ctype, cache_control=cc, allow_gzip=True, viewer_frame=asset_name.startswith('viewer'))
                     return
                 if parsed.path.startswith('/mc-textures/'):
-                    # Read-only Mojang 1.20.1 item/block/GUI sprites from prismarine-viewer public assets
+                    # Read-only Mojang item/block/GUI sprites from prismarine-viewer public assets
+                    # Keep 1.20.1 first for GUI sprites; prefer 1.21.1 first for items/blocks so 1.20.4 additions resolve.
                     rel = unquote(parsed.path.removeprefix('/mc-textures/'))
                     if not re.fullmatch(r'(?:items|blocks|gui)/[A-Za-z0-9_./-]{1,120}\.png', rel) or '..' in rel.split('/'):
                         raise ValueError('Invalid texture path')
                     pub = _prismarine_public_dir()
                     if pub is None:
                         raise ValueError('Minecraft textures unavailable')
-                    base = (pub / 'textures' / '1.20.1').resolve()
-                    target = (base / rel).resolve()
-                    if not target.is_relative_to(base) or target.is_symlink() or not target.is_file():
+                    versions = ('1.20.1', '1.21.1') if rel.startswith('gui/') else ('1.21.1', '1.20.1')
+                    found_ver = None
+                    target = None
+                    for ver in versions:
+                        base = (pub / 'textures' / ver).resolve()
+                        cand = (base / rel).resolve()
+                        if cand.is_relative_to(base) and not cand.is_symlink() and cand.is_file():
+                            found_ver = ver
+                            target = cand
+                            break
+                    if target is None or found_ver is None:
                         self.send_json({'error': 'texture not found'}, 404)
                         return
-                    raw, gz, etag = load_static_entry(f'mctex:{rel}', lambda: target, compress=False)
+                    raw, gz, etag = load_static_entry(f'mctex:{found_ver}:{rel}', lambda: target, compress=False)
                     self.send_static(raw, gz, etag, 'image/png', cache_control=_STATIC_IMMUTABLE_CACHE, allow_gzip=False, viewer_frame=True)
                     return
                 if parsed.path.startswith('/viewer-assets/'):

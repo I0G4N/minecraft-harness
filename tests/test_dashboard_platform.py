@@ -553,13 +553,33 @@ class WorldImageCacheTests(unittest.TestCase):
             self.assertIn(b'(1 / 16) * 0.9', vc_js_body)
             self.assertIn(b'entity/player/wide/kai.png', vc_js_body)
             self.assertIn(b"type: 'version', version", vc_js_body)
+            self.assertIn(b'magma_block', vc_js_body)
+            self.assertIn(b'THREE.Fog', vc_js_body)
+            self.assertIn(b'end_crystal', vc_js_body)
+            self.assertIn(b'droppedItem', vc_js_body)
+            self.assertNotIn('s8 实测槽位快照'.encode('utf-8'), vc_js_body)
+
+            vc_css, _, vc_css_body = req('/viewer.css')
+            self.assertEqual(vc_css, 200)
+            self.assertIn(b'body.inv-open', vc_css_body)
+            self.assertIn(b'.mc-mojang-slot .abbr', vc_css_body)
+            self.assertIn(b'.v-hurt-flash', vc_css_body)
+            self.assertGreaterEqual(server._connections._initial_value, 256)
             self.assertIn(req('/viewer-assets/../dashboard.py')[0], (400, 404))
 
-            # Mojang 1.20.1 texture route & traversal guard
-            tc, thdrs, tpng = req('/mc-textures/items/diamond_pickaxe.png')
-            if tc == 200:
-                self.assertTrue(thdrs['Content-Type'].startswith('image/png'))
-                self.assertTrue(tpng.startswith(b'\x89PNG'))
+            # Mojang dual-version texture route & traversal guard
+            if dashboard_module._prismarine_public_dir() is not None:
+                for tex_rel in (
+                    'items/diamond_pickaxe.png',
+                    'blocks/magma.png',
+                    'blocks/tuff_bricks.png',
+                    'items/compass_16.png',
+                    'gui/container/inventory.png',
+                ):
+                    tc, thdrs, tpng = req(f'/mc-textures/{tex_rel}')
+                    self.assertEqual(tc, 200, tex_rel)
+                    self.assertTrue(thdrs['Content-Type'].startswith('image/png'), tex_rel)
+                    self.assertTrue(tpng.startswith(b'\x89PNG'), tex_rel)
             self.assertIn(req('/mc-textures/../../etc/passwd')[0], (400, 404))
         finally:
             server.shutdown()
