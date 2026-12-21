@@ -18,6 +18,7 @@ import { Type } from "@earendil-works/pi-ai";
 
 import { registerCompactionHygiene } from "./compaction-hygiene.js";
 import { callBridge, getBootstrap, registerProxyProvider } from "./mc-ipc.js";
+import { registerTeamMemory } from "./team-memory.js";
 
 // Read and close HARNESS_PI_BOOTSTRAP_FD eagerly on module evaluation so no
 // later child process can inherit or inspect it, while caching in memory for
@@ -119,6 +120,10 @@ export default function minecraftToolsExtension(pi) {
 	const bootstrap = getBootstrap();
 	registerProxyProvider(pi);
 	registerCompactionHygiene(pi);
+	registerTeamMemory(pi, {
+		enabled: Boolean(bootstrap && bootstrap.shared_memory === true && bootstrap.team_memory_root),
+		teamMemoryRoot: bootstrap ? bootstrap.team_memory_root : null,
+	});
 	const memoryEnabled = Boolean(bootstrap && bootstrap.memory_tools_enabled === true);
 	const webEnabled = Boolean(bootstrap && bootstrap.web_enabled === true);
 	for (const spec of TOOL_SPECS) {

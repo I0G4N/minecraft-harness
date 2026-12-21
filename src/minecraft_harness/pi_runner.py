@@ -648,7 +648,10 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "and update shared files cleanly (for example via temp-file replace) rather than "
             "appending unbounded logs or concurrently overwriting one monolithic file; "
             "keep notes phase-scoped by pruning or updating outdated cautions and workarounds "
-            "when conditions change rather than carrying stale restrictions across phases."
+            "when conditions change rather than carrying stale restrictions across phases. "
+            "Keep durable permanent lessons, verified constraints, and reusable helper file "
+            "pointers in ~/memory/team/PINNED.md (concise, under ~6 KB) so they stay visible "
+            "after context compaction, while keeping live mutable state in separate topic/player files."
         )
     else:
         memory_line = (
@@ -696,6 +699,21 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
         "for major milestones, role handoffs, or urgent warnings (one short message under "
         "~150 chars), put routine coordinates or state in shared memory files, and avoid "
         "polling teammates for status replies.",
+        (
+            "- Decoupled parallel work and code reuse: split independent sub-tasks across "
+            "teammates in parallel rather than synchronizing everyone on one local task, "
+            "and store verified reusable helper functions or background monitors in "
+            "~/memory/team/ (referenced from ~/memory/team/PINNED.md) so teammates can "
+            "adopt them directly instead of step-by-step micro-chat."
+            if spec.shared_memory and spec.team_memory_root is not None
+            else "- Code reuse: store verified reusable helper functions or background monitors "
+            "in ~/memory/private/ so later runs can reuse them directly."
+        ),
+        "- Strategy adaptation: when repeated attempts in the same local area or approach "
+        "fail to advance the overall objective, step back to diagnose the structural root "
+        "cause (missing durable baseline, repeated single-point failure, or stale "
+        "assumptions), record the permanent lesson in memory, and switch strategy rather "
+        "than repeating the same short recovery loop.",
     ])
     known_tools = set(PI_BUILTIN_TOOLS) | set(PI_MEMORY_TOOLS) | set(PI_WEB_TOOLS)
     extra_tools = [tool for tool in pi_tools_for_spec(spec) if tool not in known_tools]
@@ -1673,6 +1691,12 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
             "model": _pi_model_descriptor(spec, proxy_base_url),
             "memory_tools_enabled": bool(spec.memory_tools_enabled),
             "web_enabled": bool(spec.web_enabled),
+            "shared_memory": bool(spec.shared_memory and spec.team_memory_root is not None),
+            "team_memory_root": (
+                str(spec.team_memory_root)
+                if (spec.shared_memory and spec.team_memory_root is not None)
+                else None
+            ),
         }
     except BaseException:
         if bridge is not None:

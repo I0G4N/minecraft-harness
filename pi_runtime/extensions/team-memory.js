@@ -1,0 +1,565 @@
+/**
+ * Domain-neutral persistent shared-memory hooks for multi-agent Pi runners.
+ *
+ * Provides two cache-friendly mechanisms when shared memory is enabled:
+ *   1. Epoch-frozen shared-memory snapshot injection via the `context` hook:
+ *      on the initial user message or right after compaction, injects a compact
+ *      directory index of `~/memory/team/` plus the contents of `PINNED.md`
+ *      (size-capped). The rendered block is cached per epoch so `messages[0]`
+ *      remains byte-for-byte identical until the next compaction, preserving
+ *      prompt KV-cache hits while keeping durable notes visible across
+ *      compactions without mutating session history.
+ *   2. One-line external-change hint via `tool_call` / `tool_result`:
+ *      tracks file `(size, mtimeMs)` under the shared memory root and appends
+ *      a single short metadata line to the next tool result when another
+ *      process updates shared files (suppressing self-writes and clearing on
+ *      reads).
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+
+export const PINNED_FILENAME = "PINNED.md";
+export const MAX_PINNED_CHARS = 6000;
+export const MAX_INDEX_FILES = 24;
+export const MAX_CHANGED_HINT_FILES = 5;
+export const MAX_SCAN_ENTRIES = 64;
+export const TEAM_SNAPSHOT_START = "<shared-memory-snapshot>";
+export const TEAM_SNAPSHOT_END = "</shared-memory-snapshot>";
+
+const MAX_SNAPSHOT_EPOCHS = 8;
+const MAX_ACTIVE_CALLS = 64;
+const PINNED_READ_MARGIN_BYTES = 1024;
+const BASH_MC_EXEC_RE = /\bmc\s+(?:exec|submit)\b/;
+const BASH_WRITE_RE =
+	/(?:>|\bmv\b|\bcp\b|\btee\b|\bsed\s+-i|\brm\b|\btouch\b|\bpython\d*\b|\bnode\b|\binstall\b)/;
+
+function shouldSkipName(name) {
+	return (
+		!name ||
+		name.startsWith(".") ||
+		name.endsWith(".tmp") ||
+		name.endsWith(".swp") ||
+		name.endsWith("~")
+	);
+}
+
+function formatBytes(bytes) {
+	const value = Math.max(0, Number(bytes) || 0);
+	if (value < 1024) {
+		return `${Math.round(value)}B`;
+	}
+	return `${(value / 1024).toFixed(1)}KB`;
+}
+
+function sortFileEntries(entries) {
+	return [...entries].sort((a, b) => {
+		const aPinned = a.relPath === PINNED_FILENAME ? 0 : 1;
+		const bPinned = b.relPath === PINNED_FILENAME ? 0 : 1;
+		if (aPinned !== bPinned) {
+			return aPinned - bPinned;
+		}
+		if (a.mtimeMs !== b.mtimeMs) {
+			return b.mtimeMs - a.mtimeMs;
+		}
+		return a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0;
+	});
+}
+
+function toPosixRel(relPath) {
+	return relPath.split(path.sep).join("/");
+}
+
+/**
+ * Safely scan `rootDir` up to depth 2 (root + 1 subdir level), skipping
+ * symlinks, hidden dotfiles, and temporary swap/replace files.
+ */
+export function scanTeamMemoryDir(rootDir) {
+	const result = new Map();
+	if (typeof rootDir !== "string" || !rootDir) {
+		return result;
+	}
+	let rootStat;
+	try {
+		rootStat = fs.statSync(rootDir);
+	} catch (_err) {
+		return result;
+	}
+	if (!rootStat.isDirectory()) {
+		return result;
+	}
+
+	const scanLevel = (dirPath, prefix, depth) => {
+		if (result.size >= MAX_SCAN_ENTRIES) {
+			return;
+		}
+		let dirents;
+		try {
+			dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+		} catch (_err) {
+			return;
+		}
+		dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		for (const entry of dirents) {
+			if (result.size >= MAX_SCAN_ENTRIES) {
+				return;
+			}
+			if (shouldSkipName(entry.name)) {
+				continue;
+			}
+			const fullPath = path.join(dirPath, entry.name);
+			let lstat;
+			try {
+				lstat = fs.lstatSync(fullPath);
+			} catch (_err) {
+				continue;
+			}
+			if (lstat.isSymbolicLink()) {
+				continue;
+			}
+			const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+			if (lstat.isFile()) {
+				result.set(relPath, {
+					size: Number(lstat.size) || 0,
+					mtimeMs: Number(lstat.mtimeMs) || 0,
+				});
+			} else if (lstat.isDirectory() && depth < 1) {
+				scanLevel(fullPath, relPath, depth + 1);
+			}
+		}
+	};
+
+	scanLevel(rootDir, "", 0);
+	return result;
+}
+
+function readPinnedContent(rootDir) {
+	const pinnedPath = path.join(rootDir, PINNED_FILENAME);
+	let lstat;
+	try {
+		lstat = fs.lstatSync(pinnedPath);
+	} catch (_err) {
+		return "";
+	}
+	if (lstat.isSymbolicLink() || !lstat.isFile()) {
+		return "";
+	}
+	const maxBytes = MAX_PINNED_CHARS + PINNED_READ_MARGIN_BYTES;
+	let fd = -1;
+	let bytesRead = 0;
+	let buffer;
+	try {
+		fd = fs.openSync(pinnedPath, "r");
+		const targetBytes = Math.min(Math.max(0, lstat.size), maxBytes);
+		buffer = Buffer.alloc(targetBytes);
+		if (targetBytes > 0) {
+			bytesRead = fs.readSync(fd, buffer, 0, targetBytes, 0);
+		}
+	} catch (_err) {
+		return "";
+	} finally {
+		if (fd >= 0) {
+			try {
+				fs.closeSync(fd);
+			} catch (_err) {
+				// ignore close errors
+			}
+		}
+	}
+	let text = buffer.subarray(0, bytesRead).toString("utf8").replaceAll("\0", "").trim();
+	if (!text) {
+		return "";
+	}
+	const truncatedByBytes = bytesRead < lstat.size;
+	if (text.length > MAX_PINNED_CHARS || truncatedByBytes) {
+		text =
+			text.slice(0, MAX_PINNED_CHARS).trimEnd() +
+			`\n[... truncated at ${MAX_PINNED_CHARS} chars; read ~/memory/team/${PINNED_FILENAME} for full file ...]`;
+	}
+	return text;
+}
+
+/**
+ * Build a deterministic snapshot of `~/memory/team/` (directory index +
+ * optional size-capped `PINNED.md`). Returns `""` when no files are present.
+ */
+export function buildTeamMemorySnapshot(rootDir) {
+	const scanned = scanTeamMemoryDir(rootDir);
+	if (scanned.size === 0) {
+		return "";
+	}
+	const entries = sortFileEntries(
+		[...scanned.entries()].map(([relPath, meta]) => ({ relPath, ...meta })),
+	);
+	const lines = [
+		TEAM_SNAPSHOT_START,
+		`Shared team memory files under ~/memory/team/ (${entries.length} file(s)):`,
+	];
+	const shown = entries.slice(0, MAX_INDEX_FILES);
+	for (const item of shown) {
+		lines.push(`- ~/memory/team/${item.relPath} (${formatBytes(item.size)})`);
+	}
+	const omitted = entries.length - shown.length;
+	if (omitted > 0) {
+		lines.push(`(+${omitted} more)`);
+	}
+
+	if (scanned.has(PINNED_FILENAME)) {
+		const pinned = readPinnedContent(rootDir);
+		if (pinned) {
+			lines.push("");
+			lines.push(`Pinned shared memory (~/memory/team/${PINNED_FILENAME}):`);
+			lines.push(pinned);
+		}
+	}
+	lines.push(TEAM_SNAPSHOT_END);
+	return lines.join("\n");
+}
+
+/**
+ * Return entries added or modified between `prevMap` and `nextMap`.
+ */
+export function diffSnapshots(prevMap, nextMap) {
+	const prev = prevMap instanceof Map ? prevMap : new Map();
+	const next = nextMap instanceof Map ? nextMap : new Map();
+	const changes = [];
+	for (const [relPath, meta] of next.entries()) {
+		const old = prev.get(relPath);
+		if (!old || old.mtimeMs !== meta.mtimeMs || old.size !== meta.size) {
+			changes.push({ relPath, size: meta.size, mtimeMs: meta.mtimeMs });
+		}
+	}
+	return sortFileEntries(changes);
+}
+
+/**
+ * Format a compact single-line notice for external shared-memory updates.
+ */
+export function formatExternalChangeHint(changes) {
+	if (!Array.isArray(changes) || changes.length === 0) {
+		return "";
+	}
+	const sorted = sortFileEntries(changes);
+	const shown = sorted.slice(0, MAX_CHANGED_HINT_FILES);
+	const items = shown.map((c) => `${c.relPath} (${formatBytes(c.size)})`).join(", ");
+	const omitted = sorted.length - shown.length;
+	const extra = omitted > 0 ? ` (+${omitted} more)` : "";
+	return `[Note: shared memory updated by teammate: ${items}${extra}; read ~/memory/team/ to sync]`;
+}
+
+function safeRealpathOrResolve(targetPath) {
+	const resolved = path.resolve(targetPath);
+	const suffix = [];
+	let current = resolved;
+	while (true) {
+		try {
+			const real = fs.realpathSync(current);
+			return suffix.length > 0 ? path.join(real, ...suffix.reverse()) : real;
+		} catch (_err) {
+			const parent = path.dirname(current);
+			if (!parent || parent === current) {
+				return resolved;
+			}
+			suffix.push(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
+/**
+ * Resolve a tool-supplied path relative to `teamRoot` (supporting `~/`,
+ * absolute paths, and paths relative to `cwd`). Returns `null` if outside
+ * `teamRoot`.
+ */
+export function resolveTeamRelPath(filePath, teamRoot, cwd = process.cwd()) {
+	if (typeof filePath !== "string" || !filePath.trim()) {
+		return null;
+	}
+	if (typeof teamRoot !== "string" || !teamRoot.trim()) {
+		return null;
+	}
+	let expanded = filePath.trim();
+	if (expanded === "~") {
+		expanded = process.env.HOME || expanded;
+	} else if (expanded.startsWith("~/")) {
+		expanded = path.join(process.env.HOME || "", expanded.slice(2));
+	}
+	const resolvedInput = path.isAbsolute(expanded)
+		? path.resolve(expanded)
+		: path.resolve(cwd || process.cwd(), expanded);
+	const canonicalRoot = safeRealpathOrResolve(teamRoot);
+	const canonicalTarget = safeRealpathOrResolve(resolvedInput);
+	const relative = path.relative(canonicalRoot, canonicalTarget);
+	if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+		return null;
+	}
+	return toPosixRel(relative);
+}
+
+/**
+ * Heuristic check for bash commands that likely mutate `memory/team/` directly
+ * (as opposed to invoking `mc exec`/`mc submit` or read-only shell commands).
+ */
+export function isLikelySelfTeamWriteBash(command) {
+	if (typeof command !== "string" || !command) {
+		return false;
+	}
+	if (!command.includes("memory/team")) {
+		return false;
+	}
+	if (BASH_MC_EXEC_RE.test(command)) {
+		return false;
+	}
+	return BASH_WRITE_RE.test(command);
+}
+
+function appendTextBlock(content, addition, markerToAvoid = "") {
+	if (!addition) {
+		return null;
+	}
+	if (typeof content === "string") {
+		if (markerToAvoid && content.includes(markerToAvoid)) {
+			return null;
+		}
+		return content ? `${content}\n\n${addition}` : addition;
+	}
+	if (Array.isArray(content)) {
+		if (
+			markerToAvoid &&
+			content.some(
+				(part) =>
+					part &&
+					typeof part === "object" &&
+					part.type === "text" &&
+					typeof part.text === "string" &&
+					part.text.includes(markerToAvoid),
+			)
+		) {
+			return null;
+		}
+		const cloned = content.map((part) => (part && typeof part === "object" ? { ...part } : part));
+		for (let i = cloned.length - 1; i >= 0; i -= 1) {
+			const part = cloned[i];
+			if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string") {
+				part.text = part.text ? `${part.text}\n${addition}` : addition;
+				return cloned;
+			}
+		}
+		cloned.push({ type: "text", text: addition });
+		return cloned;
+	}
+	return [{ type: "text", text: addition }];
+}
+
+function appendSnapshotToUserContent(content, snapshot) {
+	if (!snapshot) {
+		return null;
+	}
+	if (typeof content === "string") {
+		if (content.includes(TEAM_SNAPSHOT_START)) {
+			return null;
+		}
+		return content ? `${content}\n\n${snapshot}` : snapshot;
+	}
+	if (Array.isArray(content)) {
+		if (
+			content.some(
+				(part) =>
+					part &&
+					typeof part === "object" &&
+					part.type === "text" &&
+					typeof part.text === "string" &&
+					part.text.includes(TEAM_SNAPSHOT_START),
+			)
+		) {
+			return null;
+		}
+		const cloned = content.map((part) => (part && typeof part === "object" ? { ...part } : part));
+		for (let i = cloned.length - 1; i >= 0; i -= 1) {
+			const part = cloned[i];
+			if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string") {
+				part.text = part.text ? `${part.text}\n\n${snapshot}` : snapshot;
+				return cloned;
+			}
+		}
+		cloned.push({ type: "text", text: snapshot });
+		return cloned;
+	}
+	return [{ type: "text", text: snapshot }];
+}
+
+function setBoundedCache(map, key, value, maxSize) {
+	if (map.has(key)) {
+		map.delete(key);
+	}
+	map.set(key, value);
+	while (map.size > maxSize) {
+		const oldestKey = map.keys().next().value;
+		map.delete(oldestKey);
+	}
+}
+
+function extractCallMeta(toolName, input, teamMemoryRoot, cwd) {
+	const name = typeof toolName === "string" ? toolName : "";
+	const args = input && typeof input === "object" ? input : {};
+	const teamRelPath =
+		name === "read" || name === "write" || name === "edit"
+			? resolveTeamRelPath(args.path, teamMemoryRoot, cwd)
+			: null;
+	const likelySelfBashWrite =
+		name === "bash" ? isLikelySelfTeamWriteBash(args.command) : false;
+	return { toolName: name, teamRelPath, likelySelfBashWrite };
+}
+
+/**
+ * Register shared-memory snapshot injection and external-change hints on `pi`.
+ * Returns `false` without registering any hooks when shared memory is disabled.
+ */
+export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null } = {}) {
+	if (!enabled || typeof teamMemoryRoot !== "string" || !teamMemoryRoot.trim()) {
+		return false;
+	}
+	const rootDir = teamMemoryRoot.trim();
+	let knownFiles = scanTeamMemoryDir(rootDir);
+	const snapshotByEpoch = new Map();
+	const pendingExternal = new Map();
+	const activeToolCalls = new Map();
+
+	const getFrozenEpochSnapshot = (epochKey, { clearOnEmpty = false } = {}) => {
+		if (!snapshotByEpoch.has(epochKey)) {
+			const block = buildTeamMemorySnapshot(rootDir);
+			setBoundedCache(snapshotByEpoch, epochKey, block, MAX_SNAPSHOT_EPOCHS);
+			if (block || clearOnEmpty) {
+				knownFiles = scanTeamMemoryDir(rootDir);
+				pendingExternal.clear();
+			}
+		}
+		return snapshotByEpoch.get(epochKey) || "";
+	};
+
+	const recordExternalDiff = (prev, next, skipFn = null) => {
+		for (const change of diffSnapshots(prev, next)) {
+			if (skipFn && skipFn(change)) {
+				continue;
+			}
+			pendingExternal.set(change.relPath, change);
+		}
+	};
+
+	pi.on("session_start", () => {
+		knownFiles = scanTeamMemoryDir(rootDir);
+		snapshotByEpoch.clear();
+		pendingExternal.clear();
+		activeToolCalls.clear();
+		return undefined;
+	});
+
+	pi.on("context", (event) => {
+		if (!event || !Array.isArray(event.messages) || event.messages.length === 0) {
+			return undefined;
+		}
+		const first = event.messages[0];
+		if (!first || typeof first !== "object") {
+			return undefined;
+		}
+		if (first.role === "compactionSummary" && typeof first.summary === "string") {
+			const epochKey = `compact:${String(first.fromId || first.timestamp || "0")}`;
+			const block = getFrozenEpochSnapshot(epochKey, { clearOnEmpty: true });
+			if (!block || first.summary.includes(TEAM_SNAPSHOT_START)) {
+				return undefined;
+			}
+			return {
+				messages: [
+					{ ...first, summary: `${first.summary}\n\n${block}` },
+					...event.messages.slice(1),
+				],
+			};
+		}
+		if (first.role === "user") {
+			const epochKey = `initial:${String(first.timestamp || "0")}`;
+			const block = getFrozenEpochSnapshot(epochKey, { clearOnEmpty: false });
+			if (!block) {
+				return undefined;
+			}
+			const updatedContent = appendSnapshotToUserContent(first.content, block);
+			if (updatedContent === null) {
+				return undefined;
+			}
+			return {
+				messages: [{ ...first, content: updatedContent }, ...event.messages.slice(1)],
+			};
+		}
+		return undefined;
+	});
+
+	pi.on("tool_call", (event, ctx) => {
+		if (!event || typeof event !== "object") {
+			return undefined;
+		}
+		const pre = scanTeamMemoryDir(rootDir);
+		recordExternalDiff(knownFiles, pre);
+		knownFiles = pre;
+		if (event.toolCallId !== undefined) {
+			const cwd = ctx && typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
+			setBoundedCache(
+				activeToolCalls,
+				event.toolCallId,
+				extractCallMeta(event.toolName, event.input, rootDir, cwd),
+				MAX_ACTIVE_CALLS,
+			);
+		}
+		return undefined;
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		if (!event || typeof event !== "object") {
+			return undefined;
+		}
+		const cwd = ctx && typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
+		let meta = null;
+		if (event.toolCallId !== undefined && activeToolCalls.has(event.toolCallId)) {
+			meta = activeToolCalls.get(event.toolCallId);
+			activeToolCalls.delete(event.toolCallId);
+		} else {
+			meta = extractCallMeta(event.toolName, event.input, rootDir, cwd);
+		}
+		const post = scanTeamMemoryDir(rootDir);
+		const during = diffSnapshots(knownFiles, post);
+		knownFiles = post;
+
+		if (meta.toolName === "read" && meta.teamRelPath) {
+			pendingExternal.delete(meta.teamRelPath);
+		}
+		for (const change of during) {
+			if (
+				(meta.toolName === "write" || meta.toolName === "edit") &&
+				meta.teamRelPath === change.relPath
+			) {
+				continue;
+			}
+			if (meta.toolName === "bash" && meta.likelySelfBashWrite) {
+				continue;
+			}
+			pendingExternal.set(change.relPath, change);
+		}
+		if (pendingExternal.size === 0) {
+			return undefined;
+		}
+		const hint = formatExternalChangeHint([...pendingExternal.values()]);
+		pendingExternal.clear();
+		if (!hint) {
+			return undefined;
+		}
+		const nextContent = appendTextBlock(event.content, hint);
+		if (nextContent === null) {
+			return undefined;
+		}
+		const patch = { content: nextContent };
+		if (event.structuredContent !== undefined) {
+			patch.structuredContent = event.structuredContent;
+		}
+		return patch;
+	});
+
+	return true;
+}

@@ -237,3 +237,38 @@ test("real Pi 1.4.0 compaction module honors shouldCompact(112K) and in-place pr
 	assert.ok(!formatted.includes("old_read_0.js"));
 	assert.ok(!formatted.includes("old_write_0.js"));
 });
+
+test("hygiene instruction preserves 5 domain-neutral sections without harness or strategy terms", () => {
+	const prep = {
+		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+		messagesToSummarize: [{ role: "user", content: "continue" }],
+		turnPrefixMessages: [],
+		previousSummary: "## Goal\nComplete task.",
+	};
+	sanitizeCompactionPreparation(prep);
+	const instruction = prep.previousSummary.split(HYGIENE_MARKER)[1] || "";
+	for (const required of [
+		"(1) Overall Goal & Phase",
+		"(2) Permanent Lessons & Constraints",
+		"(3) Reusable Helpers & Shared Files",
+		"~/memory/team/",
+		"~/memory/private/",
+		"(4) Current Blockers / Repeated Failures",
+		"(5) Current State, Inventory/Locations & Immediate Next Steps",
+	]) {
+		assert.ok(instruction.includes(required), `missing: ${required}`);
+	}
+	const lowered = instruction.toLowerCase();
+	for (const forbidden of [
+		"artifact", "evidence", "events_read", "history_read", "artifact_read",
+		"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
+		"mc_jobs", "mc_job_cancel", "ledger", "epoch", "harness", "supervisor",
+		"leftover", "runtime reset", "deterministic evaluator", "context_compacted",
+		"runtime_epoch", "world_epoch",
+		"minecraft", "ender", "dragon", "blaze", "fortress", "nether", "stronghold",
+		"diamond", "shield", "bed", "gold", "piglin", "enderman", "village", "chest",
+		"farm", "lava", "portal",
+	]) {
+		assert.ok(!lowered.includes(forbidden), `forbidden term in instruction: ${forbidden}`);
+	}
+});

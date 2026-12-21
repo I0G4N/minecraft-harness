@@ -26,7 +26,7 @@ agents:
   paper_shell_cli: true
   max_shell_output_bytes: 67108864
   max_shell_timeout_s: 194400
-  default_shell_timeout_s: 120
+  default_shell_timeout_s: 300
 model:
   kind: chat_completions
   base_url: https://api.zhizengzeng.com/v1
@@ -42,10 +42,11 @@ model:
   extra_body:
     thinking:
       type: enabled
-    # Calibrated from s6 (max: ~1,827 reasoning tokens/call, P90 28-38s) and s8
-    # (medium: avg 1,139 reasoning tokens/call, P90 26.9s vs paper §6 ~167/call);
-    # live probe confirmed low = 1.86s, 39 reasoning tokens, valid tool call.
-    reasoning_effort: low
+    # Calibrated across s6 (max: ~1,827 reasoning tokens/call, P90 28-38s), s8
+    # (medium: avg 1,139 reasoning tokens/call, P90 26.9s), and s9 (low: fast
+    # calls but stalled strategically). Pairing medium with Plan-A hygiene,
+    # 200-char chat clip, and compaction-immune persistent team memory.
+    reasoning_effort: medium
   timeout_s: 300
 collaboration:
   game_chat: true

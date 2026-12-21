@@ -31,8 +31,10 @@ const HYGIENE_INSTRUCTION =
 	`${HYGIENE_MARKER}\n` +
 	"Keep the updated summary concise (under ~8,000 characters): consolidate and drop " +
 	"superseded intermediate steps, resolved temporary errors, and obsolete temporary " +
-	"coordinates/rules while preserving active goals, verified durable facts, current " +
-	"inventory/locations, and immediate next steps.\n" +
+	"coordinates/rules. Preserve these sections clearly: (1) Overall Goal & Phase, " +
+	"(2) Permanent Lessons & Constraints, (3) Reusable Helpers & Shared Files " +
+	"(paths under ~/memory/team/ and ~/memory/private/), (4) Current Blockers / " +
+	"Repeated Failures, and (5) Current State, Inventory/Locations & Immediate Next Steps.\n" +
 	`${HYGIENE_END_MARKER}`;
 
 function touchRecent(list, path) {

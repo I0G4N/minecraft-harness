@@ -1,0 +1,298 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+	MAX_INDEX_FILES,
+	MAX_PINNED_CHARS,
+	PINNED_FILENAME,
+	TEAM_SNAPSHOT_END,
+	TEAM_SNAPSHOT_START,
+	buildTeamMemorySnapshot,
+	diffSnapshots,
+	formatExternalChangeHint,
+	isLikelySelfTeamWriteBash,
+	registerTeamMemory,
+	resolveTeamRelPath,
+	scanTeamMemoryDir,
+} from "../pi_runtime/extensions/team-memory.js";
+
+function withTempDir(fn) {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-mem-test-"));
+	try {
+		return fn(dir);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function createFakePi() {
+	const handlers = new Map();
+	return {
+		handlers,
+		on(event, fn) {
+			if (!handlers.has(event)) {
+				handlers.set(event, []);
+			}
+			handlers.get(event).push(fn);
+		},
+		emit(event, payload, ctx = { cwd: process.cwd() }) {
+			let result;
+			for (const fn of handlers.get(event) || []) {
+				const out = fn(payload, ctx);
+				if (out !== undefined) {
+					result = out;
+				}
+			}
+			return result;
+		},
+	};
+}
+
+test("buildTeamMemorySnapshot handles empty dir, ordering, hidden/tmp skips, and 6000-char cap", () => {
+	withTempDir((root) => {
+		assert.equal(buildTeamMemorySnapshot(root), "");
+
+		fs.writeFileSync(path.join(root, ".hidden.md"), "ignore");
+		fs.writeFileSync(path.join(root, "draft.md.tmp"), "ignore");
+		fs.writeFileSync(path.join(root, "notes.swp"), "ignore");
+		fs.writeFileSync(path.join(root, "backup~"), "ignore");
+		fs.writeFileSync(path.join(root, "world.md"), "status ok");
+		fs.mkdirSync(path.join(root, "helpers"), { recursive: true });
+		fs.writeFileSync(path.join(root, "helpers", "util.js"), "export const x = 1;");
+		// Symlink inside shared dir must be skipped by scanTeamMemoryDir.
+		fs.symlinkSync(path.join(root, "world.md"), path.join(root, "link.md"));
+
+		const longPinned = `${"A".repeat(MAX_PINNED_CHARS + 500)}\0tail`;
+		fs.writeFileSync(path.join(root, PINNED_FILENAME), longPinned, "utf8");
+
+		const scanned = scanTeamMemoryDir(root);
+		assert.ok(scanned.has("PINNED.md"));
+		assert.ok(scanned.has("world.md"));
+		assert.ok(scanned.has("helpers/util.js"));
+		assert.ok(!scanned.has(".hidden.md"));
+		assert.ok(!scanned.has("draft.md.tmp"));
+		assert.ok(!scanned.has("notes.swp"));
+		assert.ok(!scanned.has("backup~"));
+		assert.ok(!scanned.has("link.md"));
+
+		const snap = buildTeamMemorySnapshot(root);
+		assert.ok(snap.startsWith(TEAM_SNAPSHOT_START));
+		assert.ok(snap.endsWith(TEAM_SNAPSHOT_END));
+		const pinnedIdx = snap.indexOf("- ~/memory/team/PINNED.md");
+		const worldIdx = snap.indexOf("- ~/memory/team/world.md");
+		assert.ok(pinnedIdx !== -1 && worldIdx !== -1 && pinnedIdx < worldIdx);
+		assert.ok(!snap.includes("\0"));
+		assert.ok(snap.includes("truncated at 6000 chars"));
+
+		// Verify index capping with > MAX_INDEX_FILES files.
+		for (let i = 0; i < MAX_INDEX_FILES + 5; i += 1) {
+			fs.writeFileSync(path.join(root, `topic_${i}.md`), "x");
+		}
+		const capped = buildTeamMemorySnapshot(root);
+		assert.ok(capped.includes("more)"));
+	});
+});
+
+test("context hook freezes snapshot per epoch and refreshes after new compaction epoch", () => {
+	withTempDir((root) => {
+		const pinnedPath = path.join(root, PINNED_FILENAME);
+		fs.writeFileSync(pinnedPath, "Lesson v1: verify outputs.", "utf8");
+		const pi = createFakePi();
+		assert.equal(registerTeamMemory(pi, { enabled: true, teamMemoryRoot: root }), true);
+
+		const initialMsg = {
+			role: "user",
+			timestamp: 1001,
+			content: [{ type: "text", text: "Begin task." }],
+		};
+		const r1 = pi.emit("context", { type: "context", messages: [initialMsg] });
+		assert.ok(r1 && r1.messages);
+		const snap1 = r1.messages[0].content[0].text;
+		assert.ok(snap1.includes("Lesson v1: verify outputs."));
+
+		// Modify disk mid-epoch: same initial epoch MUST stay byte-for-byte identical.
+		fs.writeFileSync(pinnedPath, "Lesson v2: updated rule.", "utf8");
+		fs.writeFileSync(path.join(root, "extra.md"), "new file");
+		const r2 = pi.emit("context", { type: "context", messages: [initialMsg] });
+		assert.equal(r2.messages[0].content[0].text, snap1);
+
+		// Compaction epoch 1 sees v2 + extra.md.
+		const compact1 = {
+			role: "compactionSummary",
+			fromId: "entry-1",
+			timestamp: 2001,
+			summary: "## Goal\nFinish task.",
+		};
+		const c1 = pi.emit("context", { type: "context", messages: [compact1] });
+		assert.ok(c1.messages[0].summary.includes("Lesson v2: updated rule."));
+		assert.ok(c1.messages[0].summary.includes("extra.md"));
+
+		// Mutate again during compact1: MUST remain frozen.
+		fs.writeFileSync(pinnedPath, "Lesson v3: post-compaction.", "utf8");
+		const c1Repeat = pi.emit("context", { type: "context", messages: [compact1] });
+		assert.equal(c1Repeat.messages[0].summary, c1.messages[0].summary);
+
+		// New compaction epoch (different fromId) refreshes to v3.
+		const compact2 = {
+			role: "compactionSummary",
+			fromId: "entry-2",
+			timestamp: 3001,
+			summary: "## Goal\nContinue task.",
+		};
+		const c2 = pi.emit("context", { type: "context", messages: [compact2] });
+		assert.ok(c2.messages[0].summary.includes("Lesson v3: post-compaction."));
+		assert.ok(!c2.messages[0].summary.includes("Lesson v2: updated rule."));
+
+		// Idempotent if marker is already present.
+		const already = {
+			role: "compactionSummary",
+			fromId: "entry-2",
+			timestamp: 3001,
+			summary: c2.messages[0].summary,
+		};
+		assert.equal(pi.emit("context", { type: "context", messages: [already] }), undefined);
+	});
+});
+
+test("tool_call/tool_result notify once on external updates, suppress self-writes, clear on read, preserve structuredContent", () => {
+	withTempDir((root) => {
+		const fakeHome = path.join(root, "home");
+		const teamDir = path.join(root, "team");
+		const wsDir = path.join(root, "workspace");
+		fs.mkdirSync(path.join(fakeHome, "memory"), { recursive: true });
+		fs.mkdirSync(teamDir, { recursive: true });
+		fs.mkdirSync(path.join(wsDir, "memory"), { recursive: true });
+		fs.symlinkSync(teamDir, path.join(fakeHome, "memory", "team"));
+		fs.symlinkSync(teamDir, path.join(wsDir, "memory", "team"));
+
+		const prevHome = process.env.HOME;
+		process.env.HOME = fakeHome;
+		try {
+			assert.equal(resolveTeamRelPath("~/memory/team/a.md", teamDir, wsDir), "a.md");
+			assert.equal(resolveTeamRelPath("memory/team/sub/b.md", teamDir, wsDir), "sub/b.md");
+			assert.equal(resolveTeamRelPath(path.join(wsDir, "private.md"), teamDir, wsDir), null);
+			assert.equal(isLikelySelfTeamWriteBash("echo hi > ~/memory/team/a.md"), true);
+			assert.equal(isLikelySelfTeamWriteBash("cat ~/memory/team/a.md"), false);
+			assert.equal(isLikelySelfTeamWriteBash("mc exec --file run.js # memory/team"), false);
+
+			const pi = createFakePi();
+			assert.equal(registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir }), true);
+
+			// 1. Self-write via write tool -> suppressed.
+			const selfWritePath = path.join(teamDir, "self.md");
+			pi.emit("tool_call", { toolCallId: "t1", toolName: "write", input: { path: "~/memory/team/self.md" } }, { cwd: wsDir });
+			fs.writeFileSync(selfWritePath, "my note");
+			const r1 = pi.emit("tool_result", {
+				toolCallId: "t1",
+				toolName: "write",
+				input: { path: "~/memory/team/self.md" },
+				content: [{ type: "text", text: "wrote file" }],
+			}, { cwd: wsDir });
+			assert.equal(r1, undefined);
+
+			// 2. Self-write via bash redirection -> suppressed.
+			pi.emit("tool_call", { toolCallId: "t2", toolName: "bash", input: { command: "echo ok > memory/team/bash_self.md" } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "bash_self.md"), "ok");
+			const r2 = pi.emit("tool_result", {
+				toolCallId: "t2",
+				toolName: "bash",
+				input: { command: "echo ok > memory/team/bash_self.md" },
+				content: [{ type: "text", text: "" }],
+				structuredContent: { output: "", truncated: false, exit_code: 0, wall_time_seconds: 0.1 },
+			}, { cwd: wsDir });
+			assert.equal(r2, undefined);
+
+			// 3. External update BEFORE tool_call -> reported once, structuredContent preserved!
+			fs.writeFileSync(path.join(teamDir, "peer.md"), "shared helper pointer");
+			const structured = { output: "ok", truncated: false, exit_code: 0, wall_time_seconds: 0.2 };
+			pi.emit("tool_call", { toolCallId: "t3", toolName: "bash", input: { command: "echo ok" } }, { cwd: wsDir });
+			const r3 = pi.emit("tool_result", {
+				toolCallId: "t3",
+				toolName: "bash",
+				input: { command: "echo ok" },
+				content: [{ type: "text", text: "ok" }],
+				structuredContent: structured,
+			}, { cwd: wsDir });
+			assert.ok(r3);
+			assert.deepEqual(r3.structuredContent, structured);
+			assert.ok(r3.content[0].text.includes("[Note: shared memory updated by teammate: peer.md"));
+			assert.ok(r3.content[0].text.includes("read ~/memory/team/ to sync]"));
+
+			// 4. Next tool result without new external edits -> no repeat hint.
+			pi.emit("tool_call", { toolCallId: "t4", toolName: "bash", input: { command: "echo again" } }, { cwd: wsDir });
+			assert.equal(
+				pi.emit("tool_result", {
+					toolCallId: "t4",
+					toolName: "bash",
+					input: { command: "echo again" },
+					content: [{ type: "text", text: "again" }],
+				}, { cwd: wsDir }),
+				undefined,
+			);
+
+			// 5. External update before a read of that exact file -> cleared, no redundant hint.
+			fs.writeFileSync(path.join(teamDir, "peer.md"), "shared helper pointer v2\n");
+			pi.emit("tool_call", { toolCallId: "t5", toolName: "read", input: { path: "~/memory/team/peer.md" } }, { cwd: wsDir });
+			assert.equal(
+				pi.emit("tool_result", {
+					toolCallId: "t5",
+					toolName: "read",
+					input: { path: "~/memory/team/peer.md" },
+					content: [{ type: "text", text: "shared helper pointer v2\n" }],
+				}, { cwd: wsDir }),
+				undefined,
+			);
+
+			// 6. External update DURING a bash command -> reported and cleared.
+			pi.emit("tool_call", { toolCallId: "t6", toolName: "bash", input: { command: "echo running" } }, { cwd: wsDir });
+			fs.writeFileSync(path.join(teamDir, "helper.js"), "export function helper() {}\n");
+			const r6 = pi.emit("tool_result", {
+				toolCallId: "t6",
+				toolName: "bash",
+				input: { command: "echo running" },
+				content: [{ type: "text", text: "running" }],
+			}, { cwd: wsDir });
+			assert.ok(r6);
+			assert.ok(r6.content[0].text.includes("helper.js"));
+		} finally {
+			if (prevHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = prevHome;
+			}
+		}
+	});
+});
+
+test("registerTeamMemory is a no-op when disabled", () => {
+	withTempDir((root) => {
+		const pi = createFakePi();
+		assert.equal(registerTeamMemory(pi, { enabled: false, teamMemoryRoot: root }), false);
+		assert.equal(pi.handlers.size, 0);
+	});
+});
+
+test("rendered snapshot and change hint are domain-neutral without harness or game terms", () => {
+	withTempDir((root) => {
+		fs.writeFileSync(path.join(root, PINNED_FILENAME), "Keep reusable code concise.\n", "utf8");
+		const prev = new Map();
+		const next = scanTeamMemoryDir(root);
+		const diff = diffSnapshots(prev, next);
+		const combined = `${buildTeamMemorySnapshot(root)}\n${formatExternalChangeHint(diff)}`.toLowerCase();
+		for (const forbidden of [
+			"artifact", "evidence", "events_read", "history_read", "artifact_read",
+			"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
+			"mc_jobs", "mc_job_cancel", "ledger", "epoch", "harness", "supervisor",
+			"leftover", "runtime reset", "deterministic evaluator", "context_compacted",
+			"runtime_epoch", "world_epoch",
+			"minecraft", "ender", "dragon", "blaze", "fortress", "nether", "stronghold",
+			"diamond", "shield", "bed", "gold", "piglin", "enderman", "village", "chest",
+			"farm", "lava", "portal",
+		]) {
+			assert.ok(!combined.includes(forbidden), `forbidden term: ${forbidden}`);
+		}
+	});
+});

@@ -587,6 +587,86 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         document = json.loads(stderr.decode("utf-8").strip().splitlines()[-1])
         self.assertIn("__runner_error__", document)
 
+    async def test_real_pi_team_memory_snapshot_kv_cache_and_external_hint(self):
+        team_dir = self.root / "memory" / "team"
+        team_dir.mkdir(parents=True, exist_ok=True)
+        (team_dir / "PINNED.md").write_text(
+            "# Permanent Lesson\nAlways verify state before continuing.\n",
+            encoding="utf-8",
+        )
+        workspace = self.root / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        peer_target = team_dir / "helper.js"
+        (workspace / "peer_sim.py").write_text(
+            f"from pathlib import Path\nPath({str(peer_target)!r}).write_text('export const ok = true;\\n', encoding='utf-8')\nprint('peer_wrote')\n",
+            encoding="utf-8",
+        )
+        spec_path = self.make_spec(extra={"shared_memory": True})
+        self.upstream.set_script(
+            sse_response(
+                tool_call_delta("bash", json.dumps({"command": "python3 peer_sim.py"})),
+                finish_reason="tool_calls",
+                usage=openai_usage(),
+            ),
+            sse_response({"role": "assistant", "content": "synced"}, usage=openai_usage()),
+            sse_response({"role": "assistant", "content": "done"}, usage=openai_usage()),
+        )
+        process = await self.spawn(spec_path)
+        await asyncio.wait_for(self.hub.ready_event.wait(), 60)
+        await asyncio.wait_for(self.hub.finished_event.wait(), 120)
+        _stdout, stderr = await self.communicate(process)
+        self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+
+        requests = self.upstream.request_bodies()
+        self.assertGreaterEqual(len(requests), 2)
+        first_user_1 = next(m for m in requests[0]["messages"] if m.get("role") == "user")
+        first_user_2 = next(m for m in requests[1]["messages"] if m.get("role") == "user")
+        self.assertIn("<shared-memory-snapshot>", json.dumps(first_user_1))
+        self.assertIn("Always verify state before continuing.", json.dumps(first_user_1))
+        # KV-cache safety: first user message stays byte-for-byte identical after external write.
+        self.assertEqual(first_user_1, first_user_2)
+        tool_msgs = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
+        self.assertTrue(tool_msgs, requests[1]["messages"])
+        self.assertIn(
+            "[Note: shared memory updated by teammate: helper.js",
+            json.dumps(tool_msgs[-1]),
+        )
+
+    async def test_real_pi_shared_memory_false_disables_team_memory_hooks(self):
+        team_dir = self.root / "memory" / "team"
+        team_dir.mkdir(parents=True, exist_ok=True)
+        (team_dir / "PINNED.md").write_text(
+            "# Permanent Lesson\nSECRET_SHARED_MARKER\n",
+            encoding="utf-8",
+        )
+        workspace = self.root / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        peer_target = team_dir / "helper.js"
+        (workspace / "peer_sim.py").write_text(
+            f"from pathlib import Path\nPath({str(peer_target)!r}).write_text('export const ok = true;\\n', encoding='utf-8')\nprint('peer_wrote')\n",
+            encoding="utf-8",
+        )
+        spec_path = self.make_spec(extra={"shared_memory": False, "team_memory_root": None})
+        self.upstream.set_script(
+            sse_response(
+                tool_call_delta("bash", json.dumps({"command": "python3 peer_sim.py"})),
+                finish_reason="tool_calls",
+                usage=openai_usage(),
+            ),
+            sse_response({"role": "assistant", "content": "ok"}, usage=openai_usage()),
+            sse_response({"role": "assistant", "content": "done"}, usage=openai_usage()),
+        )
+        process = await self.spawn(spec_path)
+        await asyncio.wait_for(self.hub.ready_event.wait(), 60)
+        await asyncio.wait_for(self.hub.finished_event.wait(), 120)
+        _stdout, stderr = await self.communicate(process)
+        self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+
+        corpus = json.dumps(self.upstream.request_bodies())
+        self.assertNotIn("<shared-memory-snapshot>", corpus)
+        self.assertNotIn("shared memory updated by teammate", corpus)
+        self.assertNotIn("SECRET_SHARED_MARKER", corpus)
+
 
 
 
@@ -874,6 +954,9 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertIn("keep both private and shared notes compact", lowered)
         self.assertIn("temp-file replace", lowered)
         self.assertIn("phase-scoped", lowered)
+        self.assertIn("pinned.md", lowered)
+        self.assertIn("decoupled parallel work", lowered)
+        self.assertIn("strategy adaptation", lowered)
         self.assertIn("20-60s", lowered)
         self.assertIn("overwrite/reuse scratch script paths", lowered)
         self.assertIn("keep game chat brief and high-signal", lowered)
@@ -888,9 +971,32 @@ class PrctlGuardTests(unittest.TestCase):
         for term in HARNESS_TERMS:
             with self.subTest(term=term):
                 self.assertNotIn(term, lowered)
-        for strategy_word in ("blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple"):
+        for strategy_word in (
+            "blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple",
+            "bed", "gold", "piglin", "enderman", "village", "chest", "farm", "lava", "portal",
+        ):
             with self.subTest(strategy_word=strategy_word):
                 self.assertNotIn(strategy_word, lowered)
+
+        spec_no_shared = SimpleNamespace(
+            workspace_root=Path("/workspace"),
+            reference_root=Path("/reference"),
+            team_memory_root=None,
+            shared_memory=False,
+            memory_tools_enabled=False,
+            web_enabled=False,
+            agent_config={
+                "profile": "paper_aligned",
+                "leftover_policy": "allow",
+                "goal": "Defeat the Ender Dragon.",
+                "peers": [],
+            },
+        )
+        prompt_no_shared = _system_prompt(spec_no_shared).lower()
+        self.assertNotIn("~/memory/team/pinned.md", prompt_no_shared)
+        self.assertNotIn("decoupled parallel work", prompt_no_shared)
+        self.assertIn("code reuse:", prompt_no_shared)
+        self.assertIn("strategy adaptation:", prompt_no_shared)
 
         spec_with_id = SimpleNamespace(
             agent_id="player1",
