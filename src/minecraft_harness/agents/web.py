@@ -152,9 +152,6 @@ class WebTools:
         headers = {"content-type": "application/json"}
         official = self.provider == "deepseek" or self._is_deepseek_host(parsed.hostname)
         if official:
-            if len(query) > 128:
-                return {"status": "unavailable", "backend": "deepseek-search",
-                        "reason": "DeepSeek search query must be at most 128 characters"}
             # Only requests that can actually leave the process consume the cap.
             if not self._key(self.api_key_env):
                 return {"status": "unavailable", "backend": "deepseek-search",
@@ -173,9 +170,12 @@ class WebTools:
             for item in results[:self.count]:
                 if not isinstance(item, dict):
                     continue
-                normalized.append({key: item.get(key) for key in
-                                   ("title", "url", "snippet", "summary", "content", "site_name", "date", "authority", "rerank_score")
-                                   if key in item})
+                entry = {key: item.get(key) for key in
+                         ("title", "url", "snippet", "summary", "content", "site_name", "date", "authority", "rerank_score")
+                         if key in item}
+                if isinstance(entry.get("content"), str) and len(entry["content"]) > 12000:
+                    entry["content"] = entry["content"][:12000]
+                normalized.append(entry)
             return {"status": "ok", "backend": "deepseek-search", "query": query,
                     "source": parsed.hostname, "results": normalized}
         variable = self.config.get("search_key_env")

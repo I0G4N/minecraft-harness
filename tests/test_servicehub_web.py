@@ -264,6 +264,36 @@ class ServiceHubWebTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Exception, "another agent"):
             await liar.call("web.search", {"query": "dragon", "agent_id": "player2"})
 
+    async def test_deepseek_search_accepts_long_query_and_bounds_content(self):
+        tools = WebTools(_web_config(need_content=True, count=5))
+        long_query = "mineflayer pathfinder " + ("x" * 178)
+        self.assertEqual(len(long_query), 200)
+        captured = {}
+
+        async def fake_official(url, payload, key_env, label):
+            captured["url"] = url
+            captured["payload"] = payload
+            captured["key_env"] = key_env
+            captured["label"] = label
+            return {
+                "results": [{
+                    "title": "Long Page",
+                    "url": "https://example.test/long",
+                    "snippet": "short snippet",
+                    "content": "A" * 20000,
+                }],
+            }
+
+        with mock.patch.dict(os.environ, {"FAKE_WEB_KEY": "super-secret-web-key"}), \
+             mock.patch.object(tools, "_official", side_effect=fake_official):
+            result = await tools.search(long_query)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["backend"], "deepseek-search")
+        self.assertEqual(captured["payload"], {"query": long_query, "count": 5, "need_content": True})
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(len(result["results"][0]["content"]), 12000)
+
 
 if __name__ == "__main__":
     unittest.main()

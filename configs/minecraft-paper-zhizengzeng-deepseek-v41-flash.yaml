@@ -120,16 +120,19 @@ web:
   search_url: https://api.deepseek.com/v1/tools/search
   fetch_url: https://api.deepseek.com/v1/tools/fetch
   api_key_env: DEEPSEEK_API_KEY
-  count: 10
-  need_content: false
+  count: 5
+  need_content: true
   timeout_s: 30
-  max_response_bytes: 128000
+  max_response_bytes: 512000
   allowed_hosts:
   - github.com
+  - raw.githubusercontent.com
+  - docs.github.com
   - prismarinejs.github.io
   - nodejs.org
   - minecraft.wiki
   - minecraft.fandom.com
+  - www.minecraft.net
 storage:
   max_artifact_bytes: 34359738368
   max_run_bytes: 107374182400

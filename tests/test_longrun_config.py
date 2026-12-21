@@ -79,9 +79,19 @@ class LongRunConfigurationTests(unittest.TestCase):
         final_cfg = load_config(configs_dir / 'minecraft-paper-final-20261022.yaml')
         self.assertEqual(final_cfg['budgets']['max_web_calls'], 2000)
 
-        for name, expected_wall, expected_calls, expected_turns, expected_reviews, expected_effort in (
-            ('minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml', 525600, 10000000, 100000, 100000, 'high'),
-            ('minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml', 4, 60, 8, 8, 'medium'),
+        for name, expected_wall, expected_calls, expected_turns, expected_reviews, expected_effort, expected_web_count, expected_need_content, expected_web_bytes, expected_hosts in (
+            (
+                'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
+                525600, 10000000, 100000, 100000, 'high',
+                5, True, 512000,
+                ['github.com', 'raw.githubusercontent.com', 'docs.github.com', 'prismarinejs.github.io', 'nodejs.org', 'minecraft.wiki', 'minecraft.fandom.com', 'www.minecraft.net'],
+            ),
+            (
+                'minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
+                4, 60, 8, 8, 'medium',
+                10, False, 128000,
+                ['github.com', 'prismarinejs.github.io', 'nodejs.org', 'minecraft.wiki', 'minecraft.fandom.com'],
+            ),
         ):
             with self.subTest(zhizengzeng_config=name):
                 zcfg = load_config(configs_dir / name)
@@ -102,14 +112,11 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(zcfg['web']['search_url'], 'https://api.deepseek.com/v1/tools/search')
                 self.assertEqual(zcfg['web']['fetch_url'], 'https://api.deepseek.com/v1/tools/fetch')
                 self.assertEqual(zcfg['web']['api_key_env'], 'DEEPSEEK_API_KEY')
-                self.assertEqual(zcfg['web']['count'], 10)
-                self.assertFalse(zcfg['web']['need_content'])
+                self.assertEqual(zcfg['web']['count'], expected_web_count)
+                self.assertIs(zcfg['web']['need_content'], expected_need_content)
                 self.assertEqual(zcfg['web']['timeout_s'], 30)
-                self.assertEqual(zcfg['web']['max_response_bytes'], 128000)
-                self.assertEqual(
-                    zcfg['web']['allowed_hosts'],
-                    ['github.com', 'prismarinejs.github.io', 'nodejs.org', 'minecraft.wiki', 'minecraft.fandom.com'],
-                )
+                self.assertEqual(zcfg['web']['max_response_bytes'], expected_web_bytes)
+                self.assertEqual(zcfg['web']['allowed_hosts'], expected_hosts)
                 self.assertEqual(zcfg['budgets']['wall_time_minutes'], expected_wall)
                 self.assertEqual(zcfg['budgets']['total_model_calls'], expected_calls)
                 self.assertIsNone(zcfg['budgets']['max_cost_usd'])
