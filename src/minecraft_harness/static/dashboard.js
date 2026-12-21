@@ -85,7 +85,7 @@
     // Live broadcast deck state
     liveLayout: 'grid22', liveFocus: 'player1', liveCameraMode: 'first',
     liveQuality: 'fast', liveShowHud: true, liveInvOpen: false, liveMapOpen: false,
-    liveMountedSig: '', liveCards: new Map(), liveFrames: new Map(), liveCardMeta: new Map(), liveLeaveTimer: null,
+    liveMountedSig: '', liveCards: new Map(), liveFrames: new Map(), liveCardMeta: new Map(), liveLeaveTimer: null, livePendingInv: new Set(),
     worldDeepLink: null,
     generation: 0, poll: true, coreBusy: null, resourcesBusy: null,
     resourceItems: [], resourceCursor: null, resourceMore: false,
@@ -1993,6 +1993,20 @@
     frame.remove();
     state.liveFrames.delete(agent);
   }
+  function syncSingleLiveFrame(agent) {
+    if (!state.liveFrames.has(agent)) return;
+    const isLiveView = state.view === 'live';
+    const isFocus = agent === state.liveFocus;
+    const payload = {
+      paused: !isLiveView || (state.liveLayout === 'single' && !isFocus),
+      isThumb: isLiveView && state.liveLayout === 'focus13' && !isFocus,
+      cameraMode: state.liveCameraMode,
+      quality: state.liveQuality,
+      showHud: state.liveShowHud
+    };
+    if (isLiveView && state.livePendingInv.delete(agent)) payload.invOpen = true;
+    postToViewer(agent, payload);
+  }
   function mountLiveFrame(agent, isThumb) {
     if (state.liveFrames.has(agent)) return state.liveFrames.get(agent);
     const entry = state.liveCards.get(agent);
@@ -2008,7 +2022,7 @@
     frame.referrerPolicy = 'no-referrer';
     frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
     frame.title = agent + ' 实时三维视角与原版 HUD';
-    frame.addEventListener('load', () => syncLiveLayoutAndFrames());
+    frame.addEventListener('load', () => syncSingleLiveFrame(agent));
     frame.src = '/viewer-proxy/' + encodeURIComponent(agent) + '/?' + q.toString();
     state.liveFrames.set(agent, frame);
     entry.card.append(frame);
@@ -2019,6 +2033,7 @@
     for (const agent of [...state.liveFrames.keys()]) unmountLiveFrame(agent);
     state.liveCards.clear();
     state.liveCardMeta.clear();
+    state.livePendingInv.clear();
     state.liveMountedSig = '';
   }
   function syncLiveLayoutAndFrames() {
@@ -2167,8 +2182,10 @@
       const invBtn = node('button', '背包', 'live-mini-btn'); invBtn.type = 'button';
       invBtn.addEventListener('click', () => {
         if (!state.liveFrames.has(agent)) {
+          state.livePendingInv.add(agent);
           state.liveFocus = agent;
           syncLiveLayoutAndFrames();
+          return;
         }
         postToViewer(agent, { invOpen: true });
       });

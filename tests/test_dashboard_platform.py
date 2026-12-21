@@ -557,7 +557,17 @@ class WorldImageCacheTests(unittest.TestCase):
             self.assertIn(b'THREE.Fog', vc_js_body)
             self.assertIn(b'end_crystal', vc_js_body)
             self.assertIn(b'droppedItem', vc_js_body)
+            self.assertIn(b'itemTexturePending', vc_js_body)
+            self.assertIn(b'mcDisposed', vc_js_body)
+            self.assertIn(b'computeEnvTag', vc_js_body)
+            sig_line = next(ln for ln in vc_js_body.decode('utf-8').splitlines() if 'const sig = JSON.stringify(' in ln)
+            self.assertNotIn('hud.timeOfDay', sig_line)
             self.assertNotIn('s8 实测槽位快照'.encode('utf-8'), vc_js_body)
+
+            djs_code, _, djs_body = req('/dashboard.js')
+            self.assertEqual(djs_code, 200)
+            self.assertIn(b'livePendingInv', djs_body)
+            self.assertIn(b'syncSingleLiveFrame', djs_body)
 
             vc_css, _, vc_css_body = req('/viewer.css')
             self.assertEqual(vc_css, 200)

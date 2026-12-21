@@ -419,6 +419,16 @@
   let prevHealth = null;
   let hurtFlashTimer = null;
 
+  function computeEnvTag(hud) {
+    if (!hud || typeof hud.timeOfDay !== 'number') return '';
+    const tod = ((hud.timeOfDay % 24000) + 24000) % 24000;
+    let tag = (tod >= 13500 && tod < 22500) ? ' · 🌙'
+      : ((tod >= 11500 && tod < 13500) || tod >= 22500 || tod < 1000) ? ' · 🌅'
+        : ' · ☀';
+    if (hud.isRaining) tag += '🌧';
+    return tag;
+  }
+
   function triggerHurtFlash() {
     const el = $('viewer-hurt-flash');
     if (!el || state.paused || document.hidden) return;
@@ -453,7 +463,8 @@
       state.swingAnim = 1.0;
     }
 
-    const sig = JSON.stringify([hud.health, hud.food, heldSlot, hud.xpLevel, hud.xpProgress, hud.timeOfDay, hud.isRaining, inv, hud.deltas, hud.openWindow, state.invOpen]);
+    const envTag = computeEnvTag(hud);
+    const sig = JSON.stringify([hud.health, hud.food, heldSlot, hud.xpLevel, hud.xpProgress, state.invOpen ? envTag : '', inv, hud.deltas, hud.openWindow, state.invOpen]);
     if (sig === lastHudSig) return;
     lastHudSig = sig;
 
@@ -575,15 +586,7 @@
     nameEl.textContent = `${agentId} · ${myProfile.skinName}`;
     nameEl.style.color = myProfile.color;
     const stText = document.createElement('span');
-    let envTag = '';
-    if (typeof hud.timeOfDay === 'number') {
-      const tod = ((hud.timeOfDay % 24000) + 24000) % 24000;
-      if (tod >= 13500 && tod < 22500) envTag = ' · 🌙';
-      else if ((tod >= 11500 && tod < 13500) || tod >= 22500 || tod < 1000) envTag = ' · 🌅';
-      else envTag = ' · ☀';
-      if (hud.isRaining) envTag += '🌧';
-    }
-    stText.textContent = `HP ${hud.health ?? '?'} · ${hud.dimension || 'overworld'}${envTag}`;
+    stText.textContent = `HP ${hud.health ?? '?'} · ${hud.dimension || 'overworld'}${computeEnvTag(hud)}`;
     doll.append(av, nameEl, stText);
     invBox.append(doll);
 
@@ -859,6 +862,7 @@
     const knownEntityUsernames = new Map();
     const skinTextureCache = new Map();
     const itemTextureCache = new Map();
+    const itemTexturePending = new Map();
     const animatedEntityObjs = new Set();
 
     function getSkinTexture(url) {
@@ -1085,35 +1089,59 @@
       glow_squid: { color: 0x48e0d8, opacity: 0.85 },
       spectral_arrow: { color: 0xffe066, opacity: 0.9 },
     };
+    function isTextureInUse(tex) {
+      if (!tex) return false;
+      for (const obj of animatedEntityObjs) {
+        if (!obj || !obj.children) continue;
+        for (const child of obj.children) {
+          if (child.material && child.material.map === tex) return true;
+        }
+      }
+      return false;
+    }
     function loadCachedItemTexture(itemName, onReady) {
       if (itemTextureCache.has(itemName)) {
         const tex = itemTextureCache.get(itemName);
         if (tex) onReady(tex);
         return;
       }
+      if (itemTexturePending.has(itemName)) {
+        itemTexturePending.get(itemName).push(onReady);
+        return;
+      }
+      const callbacks = [onReady];
+      itemTexturePending.set(itemName, callbacks);
       const cands = itemCandidates(itemName);
       let idx = 0;
       const tryLoad = () => {
         if (idx >= cands.length) {
           itemTextureCache.set(itemName, null);
+          itemTexturePending.delete(itemName);
           return;
         }
         texLoader.load(cands[idx], (tex) => {
           tex.magFilter = THREE.NearestFilter;
           tex.minFilter = THREE.NearestFilter;
-          if (itemTextureCache.size >= 256) {
-            const oldestKey = itemTextureCache.keys().next().value;
-            const oldestTex = itemTextureCache.get(oldestKey);
-            itemTextureCache.delete(oldestKey);
-            if (oldestTex && oldestTex.dispose) oldestTex.dispose();
+          if (itemTextureCache.size >= 512) {
+            for (const [k, oldTex] of itemTextureCache.entries()) {
+              if (!oldTex || !isTextureInUse(oldTex)) {
+                itemTextureCache.delete(k);
+                if (oldTex && oldTex.dispose) oldTex.dispose();
+                break;
+              }
+            }
           }
           itemTextureCache.set(itemName, tex);
-          onReady(tex);
+          const pending = itemTexturePending.get(itemName) || [];
+          itemTexturePending.delete(itemName);
+          for (const cb of pending) {
+            try { cb(tex); } catch {}
+          }
         }, undefined, () => { idx += 1; tryLoad(); });
       };
       tryLoad();
     }
-    function disposeCustomEntity(entObj) {
+    function clearCustomDecor(entObj) {
       animatedEntityObjs.delete(entObj);
       if (!entObj || !entObj.children) return;
       for (const child of [...entObj.children]) {
@@ -1124,23 +1152,34 @@
         }
       }
     }
+    function disposeCustomEntity(entObj) {
+      if (entObj && entObj.userData) entObj.userData.mcDisposed = true;
+      clearCustomDecor(entObj);
+    }
     function styleFallbackEntity(entObj, ent) {
       if (!entObj || !ent) return;
       entObj.userData = entObj.userData || {};
+      entObj.userData.mcDisposed = false;
       const key = entObj.userData.mcFallbackEntity || ent.name;
       if (!entObj.userData.mcFallbackEntity && key !== 'item' && key !== 'end_crystal') return;
 
       if (key === 'item' && ent.droppedItem && entObj.userData.mcDroppedItem !== ent.droppedItem) {
         entObj.userData.mcDroppedItem = ent.droppedItem;
-        entObj.userData.mcFallbackStyled = true;
-        if (entObj.material) {
-          entObj.material.transparent = true;
-          entObj.material.opacity = 0;
-          entObj.material.depthWrite = false;
+        if (!entObj.userData.mcFallbackStyled && entObj.material) {
+          const st = FALLBACK_ENTITY_STYLES.item;
+          if (entObj.material.color) entObj.material.color.setHex(st.color);
+          entObj.material.transparent = st.opacity < 1;
+          entObj.material.opacity = st.opacity;
+          entObj.userData.mcFallbackStyled = true;
         }
-        disposeCustomEntity(entObj);
+        clearCustomDecor(entObj);
         loadCachedItemTexture(ent.droppedItem, (tex) => {
-          if (entObj.userData.mcDroppedItem !== ent.droppedItem) return;
+          if (entObj.userData.mcDisposed || !entObj.parent || entObj.userData.mcDroppedItem !== ent.droppedItem) return;
+          if (entObj.material) {
+            entObj.material.transparent = true;
+            entObj.material.opacity = 0;
+            entObj.material.depthWrite = false;
+          }
           const sprMat = new THREE.SpriteMaterial({ map: tex, transparent: true });
           const sprite = new THREE.Sprite(sprMat);
           sprite.scale.set(0.45, 0.45, 1);

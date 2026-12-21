@@ -38,10 +38,14 @@ set -euo pipefail
 USER="${USER:-$(id -un)}"
 
 MC_ACTION="${MC_ACTION:-start}"
+MC_PREPARE_ONLY=0
+if [ "$MC_ACTION" = "prepare" ]; then
+  MC_PREPARE_ONLY=1
+fi
 for arg in "$@"; do
   case "$arg" in
     --dry-run|--prepare)
-      MC_ACTION="prepare"
+      MC_PREPARE_ONLY=1
       ;;
     --start)
       MC_ACTION="start"
@@ -512,6 +516,10 @@ run_resume_mode() {
   if ! PYTHONPATH="${REPO_DIR}/src${SITE_PACKAGES:+:$SITE_PACKAGES}" \
        "$PYTHON_BIN" -m minecraft_harness.cli stack up "${stack_args[@]}"; then
     echo "[ERROR] mc-harness stack up failed on podman" >&2
+    if podman inspect -f '{{.State.Running}}' "$server_container" 2>/dev/null | grep -q true; then
+      echo "[ERROR] ${server_container} is already running; refusing to tear down active stack" >&2
+      return 2
+    fi
     resume_teardown
     return 2
   fi
@@ -570,8 +578,8 @@ run_resume_mode() {
 
 # 6. Execute requested action.
 RC=0
-if [ "$MC_ACTION" = "prepare" ]; then
-  if [ -f "${MC_RUN_DIR}/manifest.json" ]; then
+if [ "$MC_PREPARE_ONLY" = "1" ]; then
+  if [ "$MC_ACTION" = "resume" ] || [ -f "${MC_RUN_DIR}/manifest.json" ]; then
     run_resume_mode 1 || RC=$?
   else
     "${REPO_DIR}/run-paper.sh" --prepare || RC=$?
