@@ -34,7 +34,8 @@ from .container_runtime import (
     resolve_container_engine,
 )
 from .execution.gateway import RuntimeReliabilityError, RuntimeUnavailable
-from .pi_model_proxy import (ENV_MODEL_FORWARDER_TOKEN,
+from .pi_model_proxy import (DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS,
+                             ENV_MODEL_FORWARDER_TOKEN,
                              MODEL_FORWARDER_CONTAINER_DIRECTORY,
                              MODEL_FORWARDER_CONTAINER_SOCKET,
                              MODEL_FORWARDER_SOCKET_NAME)
@@ -2443,6 +2444,14 @@ class RunnerManager:
             return False
         return bool(web.get("enabled", False))
 
+    def _web_native_deepseek(self) -> bool:
+        web = self.config.get("web", {}) if isinstance(self.config, dict) else {}
+        return (
+            isinstance(web, dict)
+            and bool(web.get("enabled", False))
+            and web.get("mode", "bridge") == "deepseek_native"
+        )
+
     def _ensure_pi_roots(self, agent):
         """Create the writable Pi runtime roots before they are bind-mounted."""
         paths = [self.run_dir / "agents" / agent,
@@ -2539,8 +2548,11 @@ class RunnerManager:
         return dict(supplied)
 
     def _pi_model_with_forwarder(self, agent):
-        """Pi model config plus the restricted-egress forwarder socket, if any."""
+        """Pi model config plus optional server tools and restricted-egress forwarder socket."""
         model = self._pi_model_config(agent)
+        if self._web_native_deepseek() and model.get("server_tools") is None:
+            model = dict(model)
+            model["server_tools"] = [dict(tool) for tool in DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS]
         if self._agent_egress(agent) == _RUNNER_EGRESS_MODEL_ONLY:
             model = dict(model)
             model["model_forwarder_socket"] = MODEL_FORWARDER_CONTAINER_SOCKET
@@ -2552,7 +2564,7 @@ class RunnerManager:
             return self._pi_observer_spec(agent)
         container = self.runner_mode == "container"
         shared_memory = self._shared_memory_enabled()
-        web_enabled = self._web_enabled()
+        web_enabled = self._web_enabled() and not self._web_native_deepseek()
         public_cli_environment = self._pi_cli_public_environment(agent)
         supplied_memory_tools = self.specs[agent].get("memory_tools_enabled", False)
         spec = {
@@ -2580,7 +2592,7 @@ class RunnerManager:
         """Spec for ``minecraft_harness.pi_observer_runner`` (role=observer)."""
         container = self.runner_mode == "container"
         shared_memory = self._shared_memory_enabled()
-        web_enabled = self._web_enabled()
+        web_enabled = self._web_enabled() and not self._web_native_deepseek()
         spec = {
             "schema_version": 1,
             "runner_runtime": "pi",

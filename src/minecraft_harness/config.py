@@ -9,6 +9,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from .pi_model_proxy import normalize_server_tools
+
 
 DEFAULTS = {
     "experiment": {"name": "minecraft", "task": "observe_only", "goal": "Observe the shared world and verify your observations.", "seed": None,
@@ -271,6 +273,8 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("use model.api_key_env, never put credentials in experiment files")
     if model.get("api_key_env") is not None:
         _environment_name(model["api_key_env"], "model.api_key_env")
+    if model.get("server_tools") is not None:
+        model["server_tools"] = normalize_server_tools(model["server_tools"])
     if model["kind"] == "chat_completions":
         if not isinstance(model.get("model"), str) or not model["model"].strip() or not model.get("base_url"):
             raise ValueError("model.model and model.base_url are required")
@@ -381,6 +385,9 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("web.enabled must be boolean")
     if result["web"].get("provider") not in {"custom", "deepseek"}:
         raise ValueError('web.provider must be custom or deepseek')
+    web_mode = result["web"].get("mode")
+    if web_mode is not None and web_mode not in {"bridge", "deepseek_native"}:
+        raise ValueError("web.mode must be bridge or deepseek_native")
     if result["web"].get("search_url"):
         _endpoint(result["web"]["search_url"], "web.search_url")
         parsed = urlparse(result['web']['search_url'])

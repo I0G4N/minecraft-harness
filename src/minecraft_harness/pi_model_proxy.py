@@ -75,6 +75,82 @@ _PROTECTED_UPSTREAM_KEYS = frozenset({
     "stream",
     "stream_options",
 })
+ALLOWED_SERVER_TOOL_TYPES = frozenset({
+    "deepseek_web_search",
+    "deepseek_read_url",
+})
+DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS = (
+    {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+    {"type": "deepseek_read_url", "name": "deepseek_read_url"},
+)
+MAX_CAPTURE_SERVER_ENTRIES = 64
+
+
+def normalize_server_tools(value: Any) -> list[dict[str, str]]:
+    """Validate and deduplicate opt-in provider server-side tool entries."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("server_tools must be a list of allowed server tool specs")
+    normalized: list[dict[str, str]] = []
+    seen_types: set[str] = set()
+    for item in value:
+        if isinstance(item, str):
+            tool_type = item
+            tool_name = item
+        elif isinstance(item, dict):
+            extra_keys = set(item) - {"type", "name"}
+            if extra_keys:
+                raise ValueError(
+                    f"server_tools entry has unsupported keys: {sorted(extra_keys)}"
+                )
+            tool_type = item.get("type")
+            tool_name = item.get("name", tool_type)
+        else:
+            raise ValueError("each server_tools entry must be a string or object")
+        if not isinstance(tool_type, str) or tool_type not in ALLOWED_SERVER_TOOL_TYPES:
+            raise ValueError(
+                f"unsupported server tool type: {tool_type!r}; "
+                f"allowed: {sorted(ALLOWED_SERVER_TOOL_TYPES)}"
+            )
+        if not isinstance(tool_name, str) or tool_name != tool_type:
+            raise ValueError(
+                f"server tool name must match type {tool_type!r}, got {tool_name!r}"
+            )
+        if tool_type not in seen_types:
+            seen_types.add(tool_type)
+            normalized.append({"type": tool_type, "name": tool_name})
+    return normalized
+
+
+def _flatten_text_content_messages(messages: Any) -> Any:
+    """Flatten text-only OpenAI content part arrays to plain strings.
+
+    Pi's OpenAI completions adapter sends user/tool messages as single-element
+    ``[{"type": "text", "text": "..."}]`` arrays, which triggers an upstream bug
+    when combined with DeepSeek server-side web tools. Leave strings, empty
+    lists, and multimodal arrays untouched without mutating caller inputs.
+    """
+    if not isinstance(messages, list):
+        return messages
+    flattened: list[Any] = []
+    for item in messages:
+        if (isinstance(item, dict)
+                and isinstance(item.get("content"), list)
+                and len(item["content"]) > 0
+                and all(
+                    isinstance(part, dict)
+                    and set(part.keys()) == {"type", "text"}
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                    for part in item["content"]
+                )):
+            copied = dict(item)
+            copied["content"] = "\n".join(part["text"] for part in item["content"])
+            flattened.append(copied)
+        else:
+            flattened.append(item)
+    return flattened
 MAX_CAPTURE_CHARS = 512 * 1024
 DEFAULT_TIMEOUT_S = 90.0
 DEFAULT_ARTIFACT_MAX_BYTES = 4_000_000_000
@@ -527,6 +603,29 @@ class _SSECapture:
         self._content_chars = 0
         self._tool_calls: dict[int, dict[str, Any]] = {}
         self._tool_call_chars = 0
+        self._server_tool_calls: list[Any] = []
+        self._server_tool_calls_chars = 0
+        self._annotations: list[Any] = []
+        self._annotations_chars = 0
+
+    def _append_bounded_entries(self, target: list[Any], current_chars: int,
+                                items: Any) -> int:
+        if not isinstance(items, list):
+            return current_chars
+        for item in items:
+            if len(target) >= MAX_CAPTURE_SERVER_ENTRIES:
+                self.truncated = True
+                break
+            try:
+                encoded_len = len(json.dumps(item, ensure_ascii=False, default=str))
+            except Exception:
+                encoded_len = MAX_CAPTURE_CHARS + 1
+            if current_chars + encoded_len > MAX_CAPTURE_CHARS:
+                self.truncated = True
+                break
+            target.append(item)
+            current_chars += encoded_len
+        return current_chars
 
     def _process_line(self, line: bytes) -> None:
         line = line.strip()
@@ -592,6 +691,16 @@ class _SSECapture:
                                 self._tool_call_chars += len(arguments)
                             else:
                                 self.truncated = True
+            self._server_tool_calls_chars = self._append_bounded_entries(
+                self._server_tool_calls,
+                self._server_tool_calls_chars,
+                delta.get("server_tool_calls"),
+            )
+            self._annotations_chars = self._append_bounded_entries(
+                self._annotations,
+                self._annotations_chars,
+                delta.get("annotations"),
+            )
 
     def feed(self, chunk: bytes) -> None:
         self._buffer += chunk
@@ -613,7 +722,7 @@ class _SSECapture:
         if len(content) > MAX_CAPTURE_CHARS:
             content = content[:MAX_CAPTURE_CHARS]
             self.truncated = True
-        return {
+        result = {
             "content": content,
             "tool_calls": [self._tool_calls[index] for index in sorted(self._tool_calls)],
             "finish_reason": self.finish_reason,
@@ -621,6 +730,11 @@ class _SSECapture:
             "chunks": self.chunks,
             "truncated": self.truncated,
         }
+        if self._server_tool_calls:
+            result["server_tool_calls"] = self._server_tool_calls
+        if self._annotations:
+            result["annotations"] = self._annotations
+        return result
 
 
 class PiModelProxy:
@@ -644,6 +758,7 @@ class PiModelProxy:
         self.model_id = str(model.get("model") or "")
         if not self.model_id:
             raise ValueError("Pi model config needs a model id")
+        self.server_tools = normalize_server_tools(model.get("server_tools"))
         forwarder_socket = model.get("model_forwarder_socket")
         if forwarder_socket is not None:
             if not isinstance(forwarder_socket, str) or not forwarder_socket:
@@ -980,6 +1095,22 @@ class PiModelProxy:
             for key, value in extra_body.items():
                 if isinstance(key, str) and key not in _PROTECTED_UPSTREAM_KEYS:
                     upstream_body[key] = copy.deepcopy(value)
+        if self.server_tools:
+            tools = upstream_body.get("tools")
+            if isinstance(tools, list) and len(tools) > 0:
+                existing_types = {
+                    item.get("type") for item in tools if isinstance(item, dict)
+                }
+                merged = list(tools)
+                for server_tool in self.server_tools:
+                    if server_tool["type"] not in existing_types:
+                        merged.append(copy.deepcopy(server_tool))
+                        existing_types.add(server_tool["type"])
+                upstream_body["tools"] = merged
+            if isinstance(upstream_body.get("messages"), list):
+                upstream_body["messages"] = _flatten_text_content_messages(
+                    upstream_body["messages"]
+                )
         upstream_body["model"] = self.model_id
         return upstream_body
 
@@ -1213,6 +1344,24 @@ class PiModelProxy:
                         "role": self.role, "reservation_id": reservation, "runtime": "pi"})
                 except Exception:
                     self._note_ledger_error()
+                server_tool_use = settle_usage.get("server_tool_use")
+                if isinstance(server_tool_use, dict):
+                    counts: dict[str, int] = {}
+                    for key in ("tool_search", "tool_fetch", "tool_image_search"):
+                        raw_count = server_tool_use.get(key)
+                        if type(raw_count) is int and raw_count >= 0:
+                            counts[key] = raw_count
+                    if sum(counts.values()) > 0:
+                        try:
+                            self._append("web_usage", {
+                                "agent_id": self.agent_id,
+                                "tool": "deepseek_native",
+                                "server_tool_use": counts,
+                                "turn": turn,
+                                "runtime": "pi",
+                            })
+                        except Exception:
+                            self._note_ledger_error()
             elif upstream_error_status is not None and not client_gone:
                 try:
                     self._append("model_error", {

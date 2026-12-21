@@ -1029,6 +1029,58 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertNotIn("web_search", prompt_with_id)
         self.assertNotIn("web_fetch", prompt_with_id)
 
+        spec_native_web = SimpleNamespace(
+            workspace_root=Path("/workspace"),
+            reference_root=Path("/reference"),
+            team_memory_root=Path("/memory/team"),
+            shared_memory=True,
+            memory_tools_enabled=False,
+            web_enabled=False,
+            pi_model={"server_tools": [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]},
+            agent_config={
+                "profile": "paper_aligned",
+                "leftover_policy": "allow",
+                "goal": "Defeat the Ender Dragon.",
+                "peers": ["player2", "player3", "player4"],
+            },
+        )
+        prompt_native = _system_prompt(spec_native_web)
+        lowered_native = prompt_native.lower()
+        self.assertIn("built-in web search and url reading are enabled", lowered_native)
+        self.assertNotIn("web_search", lowered_native)
+        self.assertNotIn("web_fetch", lowered_native)
+        for term in HARNESS_TERMS:
+            with self.subTest(native_term=term):
+                self.assertNotIn(term, lowered_native)
+        for strategy_word in (
+            "blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple",
+            "bed", "gold", "piglin", "enderman", "village", "chest", "chests", "farm", "lava",
+            "portal", "cave", "mob", "zombie", "skeleton", "iron", "wood", "stone", "armor",
+            "torch", "pickaxe", "role", "roles", "rescue", "rescues", "warning", "warnings",
+            "parallel",
+        ):
+            with self.subTest(native_strategy_word=strategy_word):
+                self.assertIsNone(re.search(rf"\b{re.escape(strategy_word)}\b", lowered_native))
+
+    def test_scrub_pi_model_validates_server_tools(self):
+        from minecraft_harness.pi_runner import PiRunnerError, _scrub_pi_model
+
+        scrubbed = _scrub_pi_model({
+            "base_url": "https://api.example.test/v1",
+            "model": "deepseek-v4.1-flash-1214",
+            "server_tools": ["deepseek_web_search", {"type": "deepseek_read_url", "name": "deepseek_read_url"}],
+        })
+        self.assertEqual(scrubbed["server_tools"], [
+            {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+            {"type": "deepseek_read_url", "name": "deepseek_read_url"},
+        ])
+        with self.assertRaises(PiRunnerError):
+            _scrub_pi_model({
+                "base_url": "https://api.example.test/v1",
+                "model": "deepseek-v4.1-flash-1214",
+                "server_tools": ["unsupported_tool"],
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

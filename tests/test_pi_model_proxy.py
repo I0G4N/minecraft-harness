@@ -37,8 +37,11 @@ from minecraft_harness.pi_model_proxy import (
     PiModelForwarder,
     PiModelProxy,
     ProxyInfraError,
+    DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS,
+    normalize_server_tools,
     UNKNOWN_USAGE,
 )
+
 
 
 class FakeRpcError(RuntimeError):
@@ -1129,6 +1132,202 @@ class PeerAllowlistTests(unittest.TestCase):
             client.close()
         self.assertEqual(response.status_code, 200)
         self.assertTrue(self.rpc.settle_event.wait(5))
+
+
+class ServerToolsTests(unittest.TestCase):
+    """Opt-in DeepSeek server-side tools injection, capture, and web_usage metering."""
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.upstream.start()
+        self.addCleanup(self.upstream.stop)
+        self.rpc = FakeRpc()
+
+    def proxy(self, **overrides: Any) -> PiModelProxy:
+        model = {
+            "base_url": self.upstream.base_url,
+            "model": "upstream-model",
+            "api_key_env": None,
+            "timeout_s": 10,
+        }
+        model.update(overrides)
+        proxy = PiModelProxy(model, self.rpc, agent_id="player1", role="player")
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        return proxy
+
+    def test_normalize_server_tools_accepts_dedupes_and_rejects_invalid(self):
+        self.assertEqual(normalize_server_tools(None), [])
+        self.assertEqual(normalize_server_tools([]), [])
+        self.assertEqual(
+            normalize_server_tools([
+                "deepseek_web_search",
+                {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+                {"type": "deepseek_read_url"},
+            ]),
+            list(DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS),
+        )
+        for bad in (
+            "deepseek_web_search",
+            ["web_search"],
+            [{"type": "deepseek_web_search", "name": "other"}],
+            [{"type": "deepseek_web_search", "extra": 1}],
+            [123],
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    normalize_server_tools(bad)
+
+    def test_server_tools_injected_only_on_tool_bearing_requests_and_deduped(self):
+        proxy = self.proxy(server_tools=list(DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS))
+        client = httpx.Client(trust_env=False, timeout=10)
+        self.addCleanup(client.close)
+
+        # 1. Tool-less request (e.g. compaction) must NOT receive server_tools.
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary", usage=openai_usage(5, 2))}]
+        resp = client.post(proxy.base_url + "/chat/completions", json=request_body(stream=True))
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("tools", self.upstream.requests[-1]["body"])
+
+        # 2. Empty tools list must NOT receive server_tools.
+        empty_tools_req = {**request_body(stream=True), "tools": []}
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary2", usage=openai_usage(5, 2))}]
+        resp = client.post(proxy.base_url + "/chat/completions", json=empty_tools_req)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.upstream.requests[-1]["body"]["tools"], [])
+
+        # 3. Tool-bearing request with one pre-existing server tool gets only the missing one.
+        bash_tool = {"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}
+        existing_search = {"type": "deepseek_web_search", "name": "deepseek_web_search"}
+        req_with_tools = {**request_body(stream=True), "tools": [bash_tool, existing_search]}
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("ok", usage=openai_usage(10, 4))}]
+        resp = client.post(proxy.base_url + "/chat/completions", json=req_with_tools)
+        self.assertEqual(resp.status_code, 200)
+        sent_tools = self.upstream.requests[-1]["body"]["tools"]
+        self.assertEqual(
+            sent_tools,
+            [
+                bash_tool,
+                existing_search,
+                {"type": "deepseek_read_url", "name": "deepseek_read_url"},
+            ],
+        )
+
+    def test_sse_capture_records_server_tool_calls_annotations_and_emits_web_usage(self):
+        proxy = self.proxy(server_tools=["deepseek_web_search", "deepseek_read_url"])
+        client = httpx.Client(trust_env=False, timeout=10)
+        self.addCleanup(client.close)
+
+        records = [
+            {
+                "id": "chunk-1",
+                "object": "chat.completion.chunk",
+                "model": "upstream-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "server_tool_calls": [{"type": "deepseek_web_search", "query": "mineflayer latest"}],
+                        "annotations": [{"type": "url_citation", "url": "https://registry.npmjs.org/mineflayer/latest"}],
+                        "content": "4.39.1",
+                    },
+                    "finish_reason": None,
+                }],
+            },
+            {
+                "id": "chunk-2",
+                "object": "chat.completion.chunk",
+                "model": "upstream-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    **openai_usage(120, 20),
+                    "server_tool_use": {"tool_search": 2, "tool_fetch": 1, "tool_image_search": 0},
+                },
+            },
+        ]
+        chunks = [b"data: " + json.dumps(r).encode("utf-8") + b"\n\n" for r in records]
+        chunks.append(b"data: [DONE]\n\n")
+        self.upstream.script = [{"kind": "sse", "chunks": chunks}]
+        resp = client.post(
+            proxy.base_url + "/chat/completions",
+            json={**request_body(stream=True), "tools": [{"type": "function", "function": {"name": "bash"}}]},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(self.rpc.settle_event.wait(5))
+
+        web_events = [e for e in self.rpc.events if e.get("kind") == "web_usage"]
+        self.assertEqual(len(web_events), 1)
+        self.assertEqual(web_events[0]["payload"], {
+            "agent_id": "player1",
+            "tool": "deepseek_native",
+            "server_tool_use": {"tool_search": 2, "tool_fetch": 1, "tool_image_search": 0},
+            "turn": 1,
+            "runtime": "pi",
+        })
+
+        model_resp = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
+        artifact_hash = model_resp["payload"]["response_ref"]["hash"]
+        doc = json.loads(self.rpc.artifacts[artifact_hash])
+        self.assertEqual(doc["server_tool_calls"], [{"type": "deepseek_web_search", "query": "mineflayer latest"}])
+        self.assertEqual(doc["annotations"], [{"type": "url_citation", "url": "https://registry.npmjs.org/mineflayer/latest"}])
+
+        # Zero counts must NOT emit web_usage, and absent server metadata stays omitted.
+        self.rpc.settle_event.clear()
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks(
+            "plain",
+            usage={**openai_usage(10, 5), "server_tool_use": {"tool_search": 0, "tool_fetch": 0}},
+        )}]
+        resp2 = client.post(proxy.base_url + "/chat/completions", json=request_body(stream=True))
+        self.assertEqual(resp2.status_code, 200)
+        self.assertTrue(self.rpc.settle_event.wait(5))
+        self.assertEqual(len([e for e in self.rpc.events if e.get("kind") == "web_usage"]), 1)
+        model_resp2 = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
+        doc2 = json.loads(self.rpc.artifacts[model_resp2["payload"]["response_ref"]["hash"]])
+        self.assertNotIn("server_tool_calls", doc2)
+        self.assertNotIn("annotations", doc2)
+
+    def test_server_tools_flattens_text_only_message_arrays_without_affecting_default_or_multimodal(self):
+        multimodal_parts = [
+            {"type": "text", "text": "describe image"},
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}},
+        ]
+        caller_messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "single part"}]},
+            {"role": "user", "content": [{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}]},
+            {"role": "user", "content": multimodal_parts},
+            {"role": "user", "content": []},
+        ]
+        original_snapshot = json.loads(json.dumps(caller_messages))
+        req = {
+            **request_body(stream=True),
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "messages": caller_messages,
+        }
+
+        client = httpx.Client(trust_env=False, timeout=10)
+        self.addCleanup(client.close)
+
+        # With server_tools enabled: text-only arrays flatten to plain strings, multimodal/empty untouched.
+        native_proxy = self.proxy(server_tools=list(DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS))
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("ok", usage=openai_usage(5, 2))}]
+        resp = client.post(native_proxy.base_url + "/chat/completions", json=req)
+        self.assertEqual(resp.status_code, 200)
+        sent_msgs = self.upstream.requests[-1]["body"]["messages"]
+        self.assertEqual(sent_msgs[0]["content"], "sys")
+        self.assertEqual(sent_msgs[1]["content"], "single part")
+        self.assertEqual(sent_msgs[2]["content"], "line 1\nline 2")
+        self.assertEqual(sent_msgs[3]["content"], multimodal_parts)
+        self.assertEqual(sent_msgs[4]["content"], [])
+        self.assertEqual(caller_messages, original_snapshot)
+
+        # Without server_tools (default bridge mode): text-part arrays stay untouched.
+        default_proxy = self.proxy()
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("ok2", usage=openai_usage(5, 2))}]
+        resp2 = client.post(default_proxy.base_url + "/chat/completions", json=req)
+        self.assertEqual(resp2.status_code, 200)
+        sent_msgs_default = self.upstream.requests[-1]["body"]["messages"]
+        self.assertEqual(sent_msgs_default, original_snapshot)
 
 
 if __name__ == "__main__":

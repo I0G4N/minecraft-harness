@@ -208,6 +208,9 @@ class LongRunConfigurationTests(unittest.TestCase):
             {'runtime': {'urls': {'typo_agent':'http://localhost:3101'}}},
             {'server': {'managed_container':'$(malformed)'}},
             {'experiment': {'task': {'name':'obtain_logs','min_count':0}}},
+            {'web': {'mode': 'unsupported_mode'}},
+            {'model': {'server_tools': ['not_a_real_tool']}},
+            {'model': {'server_tools': [{'type': 'deepseek_web_search', 'name': 'wrong'}]}},
         ]
         for value in (float('nan'),float('inf'),-float('inf')):
             invalid.extend({'supervision':{key:value}} for key in ('poll_interval_s','recovery_base_s','shutdown_timeout_s'))
@@ -266,6 +269,47 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(run_status(directory)['controls'][0]['result'],{'status':'paused'})
             finally:
                 recorder.close()
+
+    def test_web_mode_and_server_tools_defaults_and_runner_wiring(self):
+        from minecraft_harness.pi_model_proxy import DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS
+        from minecraft_harness.runners import RunnerManager
+
+        defaults = validate_config({})
+        self.assertNotIn('mode', defaults['web'])
+        self.assertNotIn('server_tools', defaults['model'])
+
+        bridge = validate_config({'web': {'enabled': True, 'mode': 'bridge'}})
+        self.assertEqual(bridge['web']['mode'], 'bridge')
+        native = validate_config({
+            'web': {'enabled': True, 'mode': 'deepseek_native'},
+            'model': {'server_tools': ['deepseek_web_search']},
+        })
+        self.assertEqual(native['web']['mode'], 'deepseek_native')
+        self.assertEqual(native['model']['server_tools'], [
+            {'type': 'deepseek_web_search', 'name': 'deepseek_web_search'},
+        ])
+
+        mgr = object.__new__(RunnerManager)
+        mgr.config = {
+            'web': {'enabled': True, 'mode': 'deepseek_native'},
+            'model': {'kind': 'chat_completions', 'model': 'deepseek-v4.1-flash-1214',
+                      'base_url': 'https://api.example.test/v1'},
+        }
+        mgr.specs = {'player1': {}}
+        mgr.roles = {'player1': 'player'}
+        mgr._agent_egress = lambda _agent: None
+        self.assertTrue(mgr._web_native_deepseek())
+        self.assertEqual(
+            mgr._pi_model_with_forwarder('player1')['server_tools'],
+            [dict(tool) for tool in DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS],
+        )
+        # Explicit empty server_tools must not be overwritten.
+        mgr.specs['player1'] = {'pi_model': {
+            'model': 'deepseek-v4.1-flash-1214',
+            'base_url': 'https://api.example.test/v1',
+            'server_tools': [],
+        }}
+        self.assertEqual(mgr._pi_model_with_forwarder('player1')['server_tools'], [])
 
 
 class SignalShutdownTests(unittest.IsolatedAsyncioTestCase):

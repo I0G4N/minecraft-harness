@@ -1096,7 +1096,10 @@ class Supervisor:
             environment['runner_egress'] = _effective_runner_egress(self.config)
             environment['deployment'] = await capture_deployment(self.config, dict(self.gateway.sessions), coding_containers, run_id=self.recorder.run_id)
             self.recorder.append('deployment_provenance_verified', environment['deployment'])
-            if not self.config['web']['enabled'] or not self.config['web'].get('search_url'):
+            if not self.config['web']['enabled'] or (
+                self.config['web'].get('mode', 'bridge') != 'deepseek_native'
+                and not self.config['web'].get('search_url')
+            ):
                 environment.setdefault('deviations', []).append('web_search_unconfigured')
             if self.config['observer']['mode'] != 'llm':
                 environment.setdefault('deviations', []).append('rules_observer')
