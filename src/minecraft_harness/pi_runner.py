@@ -638,83 +638,93 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
         spec.agent_config.get("leftover_policy") == "allow"
         or spec.agent_config.get("profile") == "paper_aligned"
     )
-    if spec.shared_memory and spec.team_memory_root is not None:
-        memory_line = (
-            f"- Persistent memory: private notes live under ~/memory/private ({private_dir}) "
-            f"and team-shared notes live under ~/memory/team ({spec.team_memory_root}, "
-            "for example ~/memory/team/world.md). Use read, write, edit, or bash to manage "
-            "these files; keep both private and shared notes compact (well under read "
-            "truncation limits), organize shared notes by topic or per-topic/per-player files, "
-            "and update shared files cleanly (for example via temp-file replace) rather than "
-            "appending unbounded logs or concurrently overwriting one monolithic file; "
-            "keep notes phase-scoped by pruning or updating outdated cautions and workarounds "
-            "when conditions change rather than carrying stale restrictions across phases. "
-            "Keep durable permanent lessons, verified constraints, and reusable helper file "
-            "pointers in ~/memory/team/PINNED.md (concise, under ~6 KB) so they stay visible "
-            "after context compaction, while keeping live mutable state in separate topic/player files."
-        )
-    else:
-        memory_line = (
-            f"- Persistent memory: private notes live under ~/memory/private ({private_dir}). "
-            "Use read, write, edit, or bash to manage these files; keep notes compact and "
-            "update current state in place rather than appending unbounded logs; "
-            "keep notes phase-scoped by pruning or updating outdated cautions and workarounds "
-            "when conditions change rather than carrying stale restrictions across phases."
-        )
-    if leftover_allowed:
-        shell_line = (
-            "- Built-in tools: read, write, edit, bash. Shell commands run with bounded "
-            "command timeouts, while asynchronous JavaScript loops and timers started in "
-            "the persistent bot VM can stay active between `mc exec` runs."
-        )
-    else:
-        shell_line = (
-            "- Built-in tools: read, write, edit, bash. Use bounded shell commands and "
-            "await asynchronous bot actions before each program returns."
-        )
+    shared = bool(spec.shared_memory and spec.team_memory_root is not None)
     agent_id = getattr(spec, "agent_id", None) or spec.agent_config.get("agent_id")
+
     lines = ["Runtime environment:"]
     if isinstance(agent_id, str) and agent_id.strip():
         lines.append(f"- Your player identity is {agent_id.strip()}.")
-    lines.extend([
-        f"- Workspace and docs: shell working directory is {spec.workspace_root}; "
-        f"Mineflayer and pathfinding docs are under {spec.reference_root}.",
-        memory_line,
+
+    if shared:
+        lines.extend([
+            f"- Workspace & docs: working directory is {spec.workspace_root} "
+            "(private to your container—teammates cannot read your /workspace); "
+            f"Mineflayer and pathfinding docs are under {spec.reference_root}.",
+            f"- Private & shared memory: private notes live in ~/memory/private ({private_dir}); "
+            f"team-shared files live in ~/memory/team ({spec.team_memory_root}). "
+            "Use read, write, edit, or bash; keep files compact and phase-scoped "
+            "(prune outdated cautions when conditions change).",
+            "- Shared memory layout: keep permanent lessons, verified constraints, and paths to "
+            "reusable ~/memory/team/ helpers in ~/memory/team/PINNED.md (concise, under ~6 KB; "
+            "automatically re-shown after compaction). Keep live state in per-topic or per-player "
+            "files updated cleanly via temp-file replace rather than appending unbounded logs or "
+            "concurrently overwriting one monolithic file.",
+        ])
+    else:
+        lines.extend([
+            f"- Workspace & docs: working directory is {spec.workspace_root}; "
+            f"Mineflayer and pathfinding docs are under {spec.reference_root}.",
+            f"- Private memory: notes live in ~/memory/private ({private_dir}). "
+            "Use read, write, edit, or bash; keep notes compact, update state in place rather "
+            "than appending unbounded logs, and keep notes phase-scoped by pruning outdated "
+            "cautions when conditions change.",
+        ])
+
+    lines.append(
         "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
-        "sends that single file's source as the body of "
-        "`(async function(bot, require, console, globalThis) { ... })`—do not redeclare "
-        "`bot`, `require`, `console`, or `globalThis`. `require()` loads only Node.js "
-        "built-ins and installed Mineflayer packages (not workspace files), and "
-        "`process` is unavailable; share reusable helpers across runs by attaching "
-        "them to `globalThis`/`global` or assembling one file before calling `mc exec`. "
-        "Do not call the game any other way.",
-        shell_line,
-        "- Self-contained execution: prefer multi-step programs (typically 20-60s) that "
-        "observe, act, handle retries, and verify in one `mc exec` run rather than 1-5s "
-        "probe-only or chat-only calls; reuse persistent helpers or event listeners on "
-        "`globalThis` across runs.",
-        "- Workspace and chat hygiene: overwrite/reuse scratch script paths rather than "
-        "accumulating thousands of one-off files, and keep game chat brief and "
-        "high-signal since teammates receive it in their next program output—reserve chat "
-        "for major milestones, role handoffs, or urgent warnings (one short message under "
-        "~150 chars), put routine coordinates or state in shared memory files, and avoid "
-        "polling teammates for status replies.",
-        (
-            "- Decoupled parallel work and code reuse: split independent sub-tasks across "
-            "teammates in parallel rather than synchronizing everyone on one local task, "
-            "and store verified reusable helper functions or background monitors in "
-            "~/memory/team/ (referenced from ~/memory/team/PINNED.md) so teammates can "
-            "adopt them directly instead of step-by-step micro-chat."
-            if spec.shared_memory and spec.team_memory_root is not None
-            else "- Code reuse: store verified reusable helper functions or background monitors "
-            "in ~/memory/private/ so later runs can reuse them directly."
-        ),
-        "- Strategy adaptation: when repeated attempts in the same local area or approach "
-        "fail to advance the overall objective, step back to diagnose the structural root "
-        "cause (missing durable baseline, repeated single-point failure, or stale "
-        "assumptions), record the permanent lesson in memory, and switch strategy rather "
-        "than repeating the same short recovery loop.",
-    ])
+        "runs that single file as `(async function(bot, require, console, globalThis) { ... })`—"
+        "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads only "
+        "Node.js built-ins and installed Mineflayer packages (not workspace files), and `process` "
+        "is unavailable. Do not call the game any other way."
+    )
+
+    if leftover_allowed:
+        lines.append(
+            "- Built-in tools & persistence: read, write, edit, bash (bounded shell timeouts). "
+            "Values, reusable helpers, and async loops/listeners attached to `globalThis`/`global` "
+            "persist in the bot VM across `mc exec` runs."
+        )
+    else:
+        lines.append(
+            "- Built-in tools: read, write, edit, bash (bounded shell timeouts). "
+            "Await asynchronous bot actions before each program returns."
+        )
+
+    if shared:
+        lines.extend([
+            "- Closed-loop programs & shared helpers: package each sub-task into a self-contained "
+            "20-60s run (observe -> multi-step loop with local retry/fallback -> verify -> clean "
+            "up active controls/goals in `finally`) rather than 1-5s atomic probes or exiting on "
+            "the first local error. Store verified reusable helpers or background monitors under "
+            "~/memory/team/ (indexed in ~/memory/team/PINNED.md) so any teammate can install them "
+            "onto `globalThis` via `mc exec --file ~/memory/team/<file>.js` or bundle them before "
+            "running; overwrite/reuse scratch script paths.",
+            "- Parallel work & chat hygiene: split independent sub-tasks across teammates in "
+            "parallel instead of blocking everyone on one local task. Keep game chat rare and "
+            "high-signal—milestones, role handoffs, or urgent warnings only (one short message "
+            "under ~150 chars); put routine coordinates/state in ~/memory/team/ and avoid polling "
+            "teammates for status replies.",
+        ])
+    else:
+        lines.extend([
+            "- Closed-loop programs & helpers: package each sub-task into a self-contained 20-60s "
+            "run (observe -> multi-step loop with local retry/fallback -> verify -> clean up active "
+            "controls/goals in `finally`) rather than 1-5s atomic probes or exiting on the first "
+            "local error. Store verified reusable helpers or background monitors under "
+            "~/memory/private/ and reuse `globalThis` helpers across runs; overwrite/reuse scratch "
+            "script paths.",
+            "- Chat hygiene: keep game chat rare and high-signal—milestones or urgent warnings "
+            "only (one short message under ~150 chars); avoid polling for status replies.",
+        ])
+
+    lines.append(
+        "- Strategy adaptation: when repeated attempts in the same local area or approach stop "
+        "advancing the overall objective, step back to diagnose the structural root cause "
+        "(missing durable baseline, repeated single-point failure, or stale assumptions), record "
+        "the permanent lesson in memory, and switch strategy rather than repeating short recovery "
+        "loops."
+    )
+
     known_tools = set(PI_BUILTIN_TOOLS) | set(PI_MEMORY_TOOLS) | set(PI_WEB_TOOLS)
     extra_tools = [tool for tool in pi_tools_for_spec(spec) if tool not in known_tools]
     if extra_tools:

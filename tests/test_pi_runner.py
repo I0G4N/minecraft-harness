@@ -951,16 +951,19 @@ class PrctlGuardTests(unittest.TestCase):
         prompt = _system_prompt(spec)
         lowered = prompt.lower()
         self.assertNotIn("your player identity is", lowered)
-        self.assertIn("keep both private and shared notes compact", lowered)
+        self.assertIn("teammates cannot read your /workspace", lowered)
+        self.assertIn("keep files compact and phase-scoped", lowered)
         self.assertIn("temp-file replace", lowered)
         self.assertIn("phase-scoped", lowered)
         self.assertIn("pinned.md", lowered)
-        self.assertIn("decoupled parallel work", lowered)
-        self.assertIn("strategy adaptation", lowered)
         self.assertIn("20-60s", lowered)
+        self.assertIn("finally", lowered)
+        self.assertIn("mc exec --file ~/memory/team/<file>.js", lowered)
         self.assertIn("overwrite/reuse scratch script paths", lowered)
-        self.assertIn("keep game chat brief and high-signal", lowered)
+        self.assertIn("parallel work", lowered)
+        self.assertIn("keep game chat rare and high-signal", lowered)
         self.assertIn("avoid polling teammates", lowered)
+        self.assertIn("strategy adaptation", lowered)
         self.assertIn("(async function(bot, require, console, globalThis)", prompt)
         self.assertIn("do not redeclare", lowered)
         self.assertIn("not workspace files", lowered)
@@ -971,12 +974,15 @@ class PrctlGuardTests(unittest.TestCase):
         for term in HARNESS_TERMS:
             with self.subTest(term=term):
                 self.assertNotIn(term, lowered)
+        import re
         for strategy_word in (
             "blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple",
             "bed", "gold", "piglin", "enderman", "village", "chest", "farm", "lava", "portal",
+            "cave", "mob", "zombie", "skeleton", "iron", "wood", "stone", "armor", "torch",
+            "pickaxe",
         ):
             with self.subTest(strategy_word=strategy_word):
-                self.assertNotIn(strategy_word, lowered)
+                self.assertIsNone(re.search(rf"\b{re.escape(strategy_word)}\b", lowered))
 
         spec_no_shared = SimpleNamespace(
             workspace_root=Path("/workspace"),
@@ -993,9 +999,11 @@ class PrctlGuardTests(unittest.TestCase):
             },
         )
         prompt_no_shared = _system_prompt(spec_no_shared).lower()
-        self.assertNotIn("~/memory/team/pinned.md", prompt_no_shared)
-        self.assertNotIn("decoupled parallel work", prompt_no_shared)
-        self.assertIn("code reuse:", prompt_no_shared)
+        self.assertNotIn("~/memory/team", prompt_no_shared)
+        self.assertNotIn("pinned.md", prompt_no_shared)
+        self.assertNotIn("teammates cannot read your /workspace", prompt_no_shared)
+        self.assertNotIn("parallel work", prompt_no_shared)
+        self.assertIn("closed-loop programs & helpers:", prompt_no_shared)
         self.assertIn("strategy adaptation:", prompt_no_shared)
 
         spec_with_id = SimpleNamespace(
