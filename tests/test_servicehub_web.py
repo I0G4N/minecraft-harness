@@ -294,6 +294,144 @@ class ServiceHubWebTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["results"]), 1)
         self.assertEqual(len(result["results"][0]["content"]), 12000)
 
+    async def test_servicehub_budget_settle_meters_deepseek_native_server_tool_use(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from minecraft_harness.budget import Budget
+        from minecraft_harness.pi_model_proxy import PiModelProxy
+
+        budget = Budget(
+            {
+                "wall_time_minutes": 60,
+                "total_model_calls": 100,
+                "max_cost_usd": None,
+                "max_web_calls": None,
+                "prices_per_million": {"input": 0.30, "cached_input": 0.006, "output": 1.20},
+            },
+            self.recorder,
+        )
+        hub = self.make_hub(
+            web_config=_web_config(mode="deepseek_native"),
+            budget=budget,
+        )
+
+        # Direct runner attempt to spoof web_usage must remain blocked by ServiceHub allowlist.
+        with self.assertRaises(PermissionError):
+            await hub.handle(
+                "player1",
+                "player",
+                "recorder.append",
+                {"kind": "web_usage", "payload": {"tool": "deepseek_native"}},
+            )
+
+        sse_records = [
+            {
+                "id": "c1",
+                "object": "chat.completion.chunk",
+                "model": "deepseek-flash",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "content": "4.39.1",
+                        "server_tool_calls": [{"type": "deepseek_web_search", "query": "mineflayer"}],
+                    },
+                    "finish_reason": None,
+                }],
+            },
+            {
+                "id": "c2",
+                "object": "chat.completion.chunk",
+                "model": "deepseek-flash",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 50,
+                    "total_tokens": 1050,
+                    "server_tool_use": {"tool_search": 2, "tool_fetch": 1, "tool_image_search": 0},
+                },
+            },
+        ]
+        sse_body = b"".join(
+            b"data: " + json.dumps(rec).encode("utf-8") + b"\n\n" for rec in sse_records
+        ) + b"data: [DONE]\n\n"
+
+        class NativeUpstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("content-length", "0"))
+                _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(sse_body)))
+                self.end_headers()
+                self.wfile.write(sse_body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), NativeUpstream)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+
+        socket_path = self.run_dir / "native-control.sock"
+        tokens = {"tok-p1": {"agent_id": "player1", "role": "player"}}
+        server = RpcServer(socket_path, tokens, hub.handle)
+        await server.start()
+        self.addAsyncCleanup(server.close)
+
+        client = RpcClient(socket_path, "tok-p1", "player1", "player")
+        proxy = PiModelProxy(
+            {
+                "base_url": f"http://127.0.0.1:{upstream.server_address[1]}/v1",
+                "model": "deepseek-v4.1-flash-1214",
+                "timeout_s": 10,
+                "server_tools": ["deepseek_web_search", "deepseek_read_url"],
+            },
+            client,
+            agent_id="player1",
+            role="player",
+        )
+        proxy.start()
+        self.addCleanup(proxy.stop)
+
+        import asyncio
+        import httpx
+
+        def send_request():
+            with httpx.Client(trust_env=False, timeout=10) as http:
+                return http.post(
+                    proxy.base_url + "/chat/completions",
+                    json={
+                        "model": "deepseek-v4.1-flash-1214",
+                        "stream": True,
+                        "tools": [{"type": "function", "function": {"name": "bash"}}],
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "search"}]}],
+                    },
+                )
+
+        response = await asyncio.to_thread(send_request)
+        self.assertEqual(response.status_code, 200)
+        # PiModelProxy runs budget.settle in its finally block after ending the SSE response.
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while budget.state["web_calls"] < 3 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertEqual(proxy.ledger_errors, 0)
+        self.assertEqual(budget.state["web_calls"], 3)
+
+        events = self.recorder.read_events(0, 1000)
+        web_events = [e for e in events if e["kind"] == "web_usage"]
+        self.assertEqual(len(web_events), 1)
+        payload = web_events[0]["payload"]
+        self.assertEqual(payload["tool"], "deepseek_native")
+        self.assertEqual(payload["web_calls"], 3)
+        self.assertEqual(
+            payload["server_tool_use"],
+            {"tool_search": 2, "tool_fetch": 1, "tool_image_search": 0},
+        )
+        self.assertEqual(web_events[0]["actor_id"], "player1")
+
 
 if __name__ == "__main__":
     unittest.main()

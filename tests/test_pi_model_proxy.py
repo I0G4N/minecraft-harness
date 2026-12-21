@@ -1255,15 +1255,14 @@ class ServerToolsTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(self.rpc.settle_event.wait(5))
 
+        # Web usage is metered authoritatively by Budget.settle on the control plane,
+        # never via runner recorder.append("web_usage").
         web_events = [e for e in self.rpc.events if e.get("kind") == "web_usage"]
-        self.assertEqual(len(web_events), 1)
-        self.assertEqual(web_events[0]["payload"], {
-            "agent_id": "player1",
-            "tool": "deepseek_native",
-            "server_tool_use": {"tool_search": 2, "tool_fetch": 1, "tool_image_search": 0},
-            "turn": 1,
-            "runtime": "pi",
-        })
+        self.assertEqual(web_events, [])
+        self.assertEqual(
+            self.rpc.settlements[-1]["usage"]["server_tool_use"],
+            {"tool_search": 2, "tool_fetch": 1, "tool_image_search": 0},
+        )
 
         model_resp = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
         artifact_hash = model_resp["payload"]["response_ref"]["hash"]
@@ -1280,11 +1279,56 @@ class ServerToolsTests(unittest.TestCase):
         resp2 = client.post(proxy.base_url + "/chat/completions", json=request_body(stream=True))
         self.assertEqual(resp2.status_code, 200)
         self.assertTrue(self.rpc.settle_event.wait(5))
-        self.assertEqual(len([e for e in self.rpc.events if e.get("kind") == "web_usage"]), 1)
+        self.assertEqual([e for e in self.rpc.events if e.get("kind") == "web_usage"], [])
         model_resp2 = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
         doc2 = json.loads(self.rpc.artifacts[model_resp2["payload"]["response_ref"]["hash"]])
         self.assertNotIn("server_tool_calls", doc2)
         self.assertNotIn("annotations", doc2)
+
+    def test_sse_capture_server_tool_overflow_does_not_drop_assistant_content(self):
+        proxy = self.proxy(server_tools=["deepseek_web_search", "deepseek_read_url"])
+        client = httpx.Client(trust_env=False, timeout=10)
+        self.addCleanup(client.close)
+
+        records = [
+            {
+                "id": f"stc-{i}",
+                "object": "chat.completion.chunk",
+                "model": "upstream-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"server_tool_calls": [{"index": i, "query": f"q{i}"}]},
+                    "finish_reason": None,
+                }],
+            }
+            for i in range(70)
+        ]
+        records.append({
+            "id": "final-content",
+            "object": "chat.completion.chunk",
+            "model": "upstream-model",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "FINAL ANSWER 4.39.1"},
+                "finish_reason": "stop",
+            }],
+            "usage": openai_usage(50, 10),
+        })
+        chunks = [b"data: " + json.dumps(r).encode("utf-8") + b"\n\n" for r in records]
+        chunks.append(b"data: [DONE]\n\n")
+        self.upstream.script = [{"kind": "sse", "chunks": chunks}]
+
+        resp = client.post(
+            proxy.base_url + "/chat/completions",
+            json={**request_body(stream=True), "tools": [{"type": "function", "function": {"name": "bash"}}]},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(self.rpc.settle_event.wait(5))
+        model_resp = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
+        doc = json.loads(self.rpc.artifacts[model_resp["payload"]["response_ref"]["hash"]])
+        self.assertEqual(len(doc["server_tool_calls"]), 64)
+        self.assertEqual(doc["content"], "FINAL ANSWER 4.39.1")
+        self.assertTrue(doc["truncated"])
 
     def test_server_tools_flattens_text_only_message_arrays_without_affecting_default_or_multimodal(self):
         multimodal_parts = [
@@ -1328,6 +1372,13 @@ class ServerToolsTests(unittest.TestCase):
         self.assertEqual(resp2.status_code, 200)
         sent_msgs_default = self.upstream.requests[-1]["body"]["messages"]
         self.assertEqual(sent_msgs_default, original_snapshot)
+
+        # Tool-less requests (e.g. compaction) must NOT flatten messages even when server_tools is enabled.
+        toolless_req = {**request_body(stream=True), "messages": caller_messages}
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary", usage=openai_usage(5, 2))}]
+        resp3 = client.post(native_proxy.base_url + "/chat/completions", json=toolless_req)
+        self.assertEqual(resp3.status_code, 200)
+        self.assertEqual(self.upstream.requests[-1]["body"]["messages"], original_snapshot)
 
 
 if __name__ == "__main__":

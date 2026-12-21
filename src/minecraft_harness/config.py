@@ -388,6 +388,15 @@ def validate_config(raw: dict) -> dict:
     web_mode = result["web"].get("mode")
     if web_mode is not None and web_mode not in {"bridge", "deepseek_native"}:
         raise ValueError("web.mode must be bridge or deepseek_native")
+    if result["web"]["enabled"] and web_mode == "deepseek_native":
+        if rt.get("runner_runtime", "python") != "pi":
+            raise ValueError("web.mode='deepseek_native' requires runtime.runner_runtime='pi'")
+        if model["kind"] != "chat_completions":
+            raise ValueError("web.mode='deepseek_native' requires model.kind='chat_completions'")
+        if result["budgets"].get("max_web_calls") is not None:
+            raise ValueError(
+                "web.mode='deepseek_native' cannot enforce budgets.max_web_calls before provider execution; set budgets.max_web_calls to null"
+            )
     if result["web"].get("search_url"):
         _endpoint(result["web"]["search_url"], "web.search_url")
         parsed = urlparse(result['web']['search_url'])

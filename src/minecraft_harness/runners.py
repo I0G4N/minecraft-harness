@@ -2550,7 +2550,9 @@ class RunnerManager:
     def _pi_model_with_forwarder(self, agent):
         """Pi model config plus optional server tools and restricted-egress forwarder socket."""
         model = self._pi_model_config(agent)
-        if self._web_native_deepseek() and model.get("server_tools") is None:
+        if (self._web_native_deepseek()
+                and self.roles.get(agent) != "observer"
+                and model.get("server_tools") is None):
             model = dict(model)
             model["server_tools"] = [dict(tool) for tool in DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS]
         if self._agent_egress(agent) == _RUNNER_EGRESS_MODEL_ONLY:

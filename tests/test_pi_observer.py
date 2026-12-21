@@ -1265,6 +1265,39 @@ class PiObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("20 tool calls", prompt)
         self.assertIn("observer_report", prompt)
 
+    def test_observer_system_prompt_handles_explicit_server_tools(self):
+        from types import SimpleNamespace
+        from minecraft_harness.pi_observer_runner import _system_prompt
+
+        base_cfg = {"profile": "paper_aligned"}
+        no_web = SimpleNamespace(
+            workspace_root=Path("/workspace"),
+            team_memory_root=Path("/memory/team"),
+            shared_memory=True,
+            web_enabled=False,
+            pi_model={"model": "deepseek-v4.1-flash-1214"},
+            agent_config=base_cfg,
+        )
+        txt_no = _system_prompt(no_web).lower()
+        self.assertNotIn("built-in web search and url reading are enabled", txt_no)
+        self.assertNotIn("version control, a shell, file editing and web search", txt_no)
+
+        with_server = SimpleNamespace(
+            workspace_root=Path("/workspace"),
+            team_memory_root=Path("/memory/team"),
+            shared_memory=True,
+            web_enabled=False,
+            pi_model={
+                "model": "deepseek-v4.1-flash-1214",
+                "server_tools": [{"type": "deepseek_web_search", "name": "deepseek_web_search"}],
+            },
+            agent_config=base_cfg,
+        )
+        txt_yes = _system_prompt(with_server).lower()
+        self.assertIn("version control, a shell, file editing and web search", txt_yes)
+        self.assertIn("built-in web search and url reading are enabled", txt_yes)
+        self.assertNotIn("reference web tools available: web_search and web_fetch", txt_yes)
+
 
 if __name__ == "__main__":
     unittest.main()

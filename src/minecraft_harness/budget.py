@@ -295,6 +295,14 @@ class Budget:
                     return
                 usage = usage if isinstance(usage, dict) else {}
                 normalized = normalize_usage(usage)
+                server_tool_use = usage.get("server_tool_use")
+                native_web_counts: dict[str, int] = {}
+                if isinstance(server_tool_use, dict):
+                    for key in ("tool_search", "tool_fetch", "tool_image_search"):
+                        raw_count = server_tool_use.get(key)
+                        if type(raw_count) is int and 0 <= raw_count <= 10_000:
+                            native_web_counts[key] = raw_count
+                native_web_calls = sum(native_web_counts.values())
                 inp, out = normalized["input_tokens"], normalized["output_tokens"]
                 estimated = estimate_cost(normalized, self.config.get("prices_per_million"))
                 # Provider-reported cost can be known even when token usage is not.
@@ -323,6 +331,8 @@ class Budget:
                         # must not terminate an otherwise wall-limited experiment.
                         updated["output_bound_exceeded"] = {"input_tokens": inp, "output_tokens": out,
                             "max_output_tokens": self.max_output_tokens}
+                if native_web_calls > 0:
+                    updated["web_calls"] = int(updated.get("web_calls", 0) or 0) + native_web_calls
                 try:
                     self.recorder.state_event("budget", updated, "model_usage", {"reservation_id": reservation_id,
                         "usage": usage, "normalized_usage": normalized, "cost": estimated,
@@ -332,6 +342,25 @@ class Budget:
                     self.stopped = True
                     raise
                 self.state = updated
+                if native_web_calls > 0:
+                    try:
+                        self.recorder.state_event(
+                            "budget",
+                            self.state,
+                            "web_usage",
+                            {
+                                "agent_id": pending["agent_id"],
+                                "tool": "deepseek_native",
+                                "server_tool_use": native_web_counts,
+                                "web_calls": self.state["web_calls"],
+                                "max_web_calls": self.config.get("max_web_calls"),
+                                "reservation_id": reservation_id,
+                                "role": pending.get("role", "player"),
+                            },
+                            actor_id=pending["agent_id"],
+                        )
+                    except Exception:
+                        pass
 
     async def recover_all_pending(self):
         """Settle every still-pending admission at shutdown.

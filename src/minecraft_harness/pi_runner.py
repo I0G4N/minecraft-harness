@@ -695,6 +695,9 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "- Built-in tools: read, write, edit, bash (bounded shell timeouts). "
             "Await asynchronous bot actions before each program returns."
         )
+    lines.append(
+        "- Game server: standard vanilla Minecraft survival server with default gamerules and no gameplay plugins."
+    )
 
     if shared:
         lines.extend([
@@ -755,10 +758,13 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
 
 
 def _system_prompt(spec: PiSpec) -> str:
+    has_server_web = isinstance(getattr(spec, "pi_model", None), dict) and bool(
+        spec.pi_model.get("server_tools")
+    )
     config = {
         **spec.agent_config,
         "reference_root": str(spec.reference_root),
-        "web_enabled": spec.web_enabled,
+        "web_enabled": bool(spec.web_enabled or has_server_web),
         "shared_memory": spec.shared_memory,
     }
     if config.get("profile") == "paper_aligned":

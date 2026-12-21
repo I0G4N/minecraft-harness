@@ -282,12 +282,49 @@ class LongRunConfigurationTests(unittest.TestCase):
         self.assertEqual(bridge['web']['mode'], 'bridge')
         native = validate_config({
             'web': {'enabled': True, 'mode': 'deepseek_native'},
-            'model': {'server_tools': ['deepseek_web_search']},
+            'runtime': {'runner_runtime': 'pi'},
+            'model': {
+                'kind': 'chat_completions',
+                'base_url': 'https://api.example.test/v1',
+                'model': 'deepseek-v4.1-flash-1214',
+                'server_tools': ['deepseek_web_search'],
+            },
+            'budgets': {'max_web_calls': None},
         })
         self.assertEqual(native['web']['mode'], 'deepseek_native')
         self.assertEqual(native['model']['server_tools'], [
             {'type': 'deepseek_web_search', 'name': 'deepseek_web_search'},
         ])
+
+        for bad_native in (
+            {
+                'web': {'enabled': True, 'mode': 'deepseek_native'},
+                'runtime': {'runner_runtime': 'python'},
+                'model': {
+                    'kind': 'chat_completions',
+                    'base_url': 'https://api.example.test/v1',
+                    'model': 'deepseek-v4.1-flash-1214',
+                },
+            },
+            {
+                'web': {'enabled': True, 'mode': 'deepseek_native'},
+                'runtime': {'runner_runtime': 'pi'},
+                'model': {'kind': 'fake'},
+            },
+            {
+                'web': {'enabled': True, 'mode': 'deepseek_native'},
+                'runtime': {'runner_runtime': 'pi'},
+                'model': {
+                    'kind': 'chat_completions',
+                    'base_url': 'https://api.example.test/v1',
+                    'model': 'deepseek-v4.1-flash-1214',
+                },
+                'budgets': {'max_web_calls': 10},
+            },
+        ):
+            with self.subTest(bad_native=bad_native):
+                with self.assertRaises(ValueError):
+                    validate_config(bad_native)
 
         mgr = object.__new__(RunnerManager)
         mgr.config = {
@@ -295,14 +332,16 @@ class LongRunConfigurationTests(unittest.TestCase):
             'model': {'kind': 'chat_completions', 'model': 'deepseek-v4.1-flash-1214',
                       'base_url': 'https://api.example.test/v1'},
         }
-        mgr.specs = {'player1': {}}
-        mgr.roles = {'player1': 'player'}
+        mgr.specs = {'player1': {}, 'observer': {}}
+        mgr.roles = {'player1': 'player', 'observer': 'observer'}
         mgr._agent_egress = lambda _agent: None
         self.assertTrue(mgr._web_native_deepseek())
         self.assertEqual(
             mgr._pi_model_with_forwarder('player1')['server_tools'],
             [dict(tool) for tool in DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS],
         )
+        # Observer must NOT receive auto-injected server_tools.
+        self.assertNotIn('server_tools', mgr._pi_model_with_forwarder('observer'))
         # Explicit empty server_tools must not be overwritten.
         mgr.specs['player1'] = {'pi_model': {
             'model': 'deepseek-v4.1-flash-1214',

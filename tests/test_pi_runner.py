@@ -1046,7 +1046,9 @@ class PrctlGuardTests(unittest.TestCase):
         )
         prompt_native = _system_prompt(spec_native_web)
         lowered_native = prompt_native.lower()
+        self.assertIn("version control, a shell, file editing and web search", lowered_native)
         self.assertIn("built-in web search and url reading are enabled", lowered_native)
+        self.assertIn("standard vanilla minecraft survival server with default gamerules and no gameplay plugins", lowered_native)
         self.assertNotIn("web_search", lowered_native)
         self.assertNotIn("web_fetch", lowered_native)
         for term in HARNESS_TERMS:

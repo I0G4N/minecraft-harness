@@ -607,6 +607,7 @@ class _SSECapture:
         self._server_tool_calls_chars = 0
         self._annotations: list[Any] = []
         self._annotations_chars = 0
+        self._server_truncated = False
 
     def _append_bounded_entries(self, target: list[Any], current_chars: int,
                                 items: Any) -> int:
@@ -614,14 +615,14 @@ class _SSECapture:
             return current_chars
         for item in items:
             if len(target) >= MAX_CAPTURE_SERVER_ENTRIES:
-                self.truncated = True
+                self._server_truncated = True
                 break
             try:
                 encoded_len = len(json.dumps(item, ensure_ascii=False, default=str))
             except Exception:
                 encoded_len = MAX_CAPTURE_CHARS + 1
             if current_chars + encoded_len > MAX_CAPTURE_CHARS:
-                self.truncated = True
+                self._server_truncated = True
                 break
             target.append(item)
             current_chars += encoded_len
@@ -728,7 +729,7 @@ class _SSECapture:
             "finish_reason": self.finish_reason,
             "model": self.model,
             "chunks": self.chunks,
-            "truncated": self.truncated,
+            "truncated": bool(self.truncated or self._server_truncated),
         }
         if self._server_tool_calls:
             result["server_tool_calls"] = self._server_tool_calls
@@ -1107,10 +1108,10 @@ class PiModelProxy:
                         merged.append(copy.deepcopy(server_tool))
                         existing_types.add(server_tool["type"])
                 upstream_body["tools"] = merged
-            if isinstance(upstream_body.get("messages"), list):
-                upstream_body["messages"] = _flatten_text_content_messages(
-                    upstream_body["messages"]
-                )
+                if isinstance(upstream_body.get("messages"), list):
+                    upstream_body["messages"] = _flatten_text_content_messages(
+                        upstream_body["messages"]
+                    )
         upstream_body["model"] = self.model_id
         return upstream_body
 
@@ -1344,24 +1345,6 @@ class PiModelProxy:
                         "role": self.role, "reservation_id": reservation, "runtime": "pi"})
                 except Exception:
                     self._note_ledger_error()
-                server_tool_use = settle_usage.get("server_tool_use")
-                if isinstance(server_tool_use, dict):
-                    counts: dict[str, int] = {}
-                    for key in ("tool_search", "tool_fetch", "tool_image_search"):
-                        raw_count = server_tool_use.get(key)
-                        if type(raw_count) is int and raw_count >= 0:
-                            counts[key] = raw_count
-                    if sum(counts.values()) > 0:
-                        try:
-                            self._append("web_usage", {
-                                "agent_id": self.agent_id,
-                                "tool": "deepseek_native",
-                                "server_tool_use": counts,
-                                "turn": turn,
-                                "runtime": "pi",
-                            })
-                        except Exception:
-                            self._note_ledger_error()
             elif upstream_error_status is not None and not client_gone:
                 try:
                     self._append("model_error", {
