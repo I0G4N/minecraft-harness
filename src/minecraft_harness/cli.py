@@ -241,10 +241,10 @@ def _load_display_prices(path: Path | None):
     return normalize_display_prices(rates)
 
 
-def serve(run_dir, port, *, display_prices=None):
+def serve(run_dir, port, *, display_prices=None, host="127.0.0.1", read_only=False):
     from .dashboard import serve_dashboard
     serve_dashboard(run_dir, port, lambda path: run_status(path, dashboard=True), request_control,
-                    display_prices=display_prices)
+                    display_prices=display_prices, host=host, read_only=read_only)
 
 
 def main(argv=None):
@@ -264,10 +264,14 @@ def main(argv=None):
         if name == "pause":
             p.add_argument("--freeze-world", action="store_true")
         if name == "serve":
+            p.add_argument("--host", default="127.0.0.1",
+                           help="Bind IP address (loopback or private LAN only; non-loopback binds force read-only mode)")
             p.add_argument("--port", type=int, default=8899)
+            p.add_argument("--read-only", action="store_true",
+                           help="Disable control token injection and reject /api/control requests")
             p.add_argument("--display-prices", type=Path, default=None,
                            help="Optional YAML/JSON file with budgets.prices_per_million (or direct rates) for read-only display estimates when a run has no frozen pricing")
-            p.description = "Serve one run or a runs folder as the local experiment dashboard"
+            p.description = "Serve one run or a runs folder as the local or private-LAN read-only experiment dashboard"
         if name == "restore":
             p.add_argument("--checkpoint-id", required=True)
     stack_parser = commands.add_parser("stack", help="Manage Minecraft/identity/bot container stack (Podman or Docker)")
@@ -357,7 +361,8 @@ def main(argv=None):
             manifest = json.loads((args.run_dir / "manifest.json").read_text())
             print(json.dumps(write_report(args.run_dir, task_config=manifest["config"]["experiment"]["task"]), ensure_ascii=False, indent=2))
         elif args.command == "serve":
-            serve(args.run_dir, args.port, display_prices=_load_display_prices(args.display_prices))
+            serve(args.run_dir, args.port, display_prices=_load_display_prices(args.display_prices),
+                  host=args.host, read_only=args.read_only)
         elif args.command == "resume" and not is_active(args.run_dir):
             manifest = json.loads((args.run_dir / "manifest.json").read_text())
             result = asyncio.run(_run_with_signals(Supervisor(manifest["config"], args.run_dir, resume=True)))

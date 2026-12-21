@@ -1,4 +1,5 @@
 """Operator-facing run selection, static delivery and scoped control boundaries."""
+import errno
 import gzip
 import hashlib
 import http.client
@@ -16,7 +17,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 import minecraft_harness.dashboard as dashboard_module
-from minecraft_harness.dashboard import artifact_page, create_dashboard, world_image
+from minecraft_harness.dashboard import _validate_bind_host, artifact_page, create_dashboard, world_image
 from minecraft_harness.dashboard_catalog import RunCatalog
 from minecraft_harness.cli import run_status
 from minecraft_harness.recorder import Recorder, atomic_json
@@ -553,6 +554,111 @@ class WorldImageCacheTests(unittest.TestCase):
                 self.assertTrue(thdrs['Content-Type'].startswith('image/png'))
                 self.assertTrue(tpng.startswith(b'\x89PNG'))
             self.assertIn(req('/mc-textures/../../etc/passwd')[0], (400, 404))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+
+class DashboardLanReadOnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.one = make_run(self.root, 'one')
+        self.controls = []
+
+    def _request(self, host, port, route, *, method='GET', body=None, headers=None):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request(method, route, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+    def test_validate_bind_host_allows_loopback_and_private_and_rejects_wildcard_or_public(self):
+        self.assertEqual(_validate_bind_host('127.0.0.1'), ('127.0.0.1', True))
+        self.assertEqual(_validate_bind_host('localhost'), ('127.0.0.1', True))
+        self.assertEqual(_validate_bind_host('192.168.1.237'), ('192.168.1.237', False))
+        self.assertEqual(_validate_bind_host('10.0.0.5'), ('10.0.0.5', False))
+        for bad in ('0.0.0.0', '::', '8.8.8.8', '125.35.101.133', 'evil.com'):
+            with self.assertRaises(ValueError, msg=bad):
+                _validate_bind_host(bad)
+
+    def test_read_only_loopback_hides_token_and_blocks_control(self):
+        server = create_dashboard(
+            self.root, 0,
+            lambda path: {'status': 'running', 'supervisor_active': False, 'viewers': {'player1': 34141}},
+            lambda path, cmd: self.controls.append((path.name, cmd)) or 'queued',
+            read_only=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            code, _, body = self._request('127.0.0.1', server.server_port, '/')
+            self.assertEqual(code, 200)
+            self.assertIn('<meta name="operator-token" content="">', body.decode())
+            self.assertEqual(self._request('127.0.0.1', server.server_port, '/api/overview?run=one')[0], 200)
+            pcode, _, pbody = self._request(
+                '127.0.0.1', server.server_port, '/api/control',
+                method='POST',
+                body=json.dumps({'run': 'one', 'command': 'stop'}),
+                headers={'Content-Type': 'application/json', 'X-Control-Token': 'anything'},
+            )
+            self.assertEqual(pcode, 403)
+            self.assertIn('read-only', pbody.decode())
+            self.assertEqual(self.controls, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_private_lan_bind_forces_read_only_updates_csp_and_rejects_spoofed_host(self):
+        lan_ip = '192.168.1.237'
+        try:
+            server = create_dashboard(
+                self.root, 0,
+                lambda path: {'status': 'running', 'supervisor_active': False, 'viewers': {'player1': 34141}},
+                lambda path, cmd: self.controls.append((path.name, cmd)) or 'queued',
+                host=lan_ip,
+                read_only=False,
+            )
+        except OSError as exc:
+            if exc.errno == errno.EADDRNOTAVAIL:
+                self.skipTest(f'{lan_ip} not bound on this host')
+            raise
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+            code, hdrs, body = self._request(lan_ip, port, '/', headers={'Host': f'{lan_ip}:{port}'})
+            self.assertEqual(code, 200)
+            self.assertIn('<meta name="operator-token" content="">', body.decode())
+            self.assertIn(f'http://{lan_ip}:*', hdrs['Content-Security-Policy'])
+
+            vcode, vhdrs, _ = self._request(lan_ip, port, '/viewer-proxy/player1/?run=one',
+                                            headers={'Host': f'{lan_ip}:{port}'})
+            self.assertEqual(vcode, 200)
+            self.assertIn(f'ws://{lan_ip}:*', vhdrs['Content-Security-Policy'])
+
+            pcode, _, pbody = self._request(
+                lan_ip, port, '/api/control',
+                method='POST',
+                body=json.dumps({'run': 'one', 'command': 'stop'}),
+                headers={
+                    'Host': f'{lan_ip}:{port}',
+                    'Origin': f'http://{lan_ip}:{port}',
+                    'Content-Type': 'application/json',
+                    'X-Control-Token': 'forged',
+                },
+            )
+            self.assertEqual(pcode, 403)
+            self.assertIn('read-only', pbody.decode())
+            self.assertEqual(self.controls, [])
+
+            spoof_code, _, _ = self._request(lan_ip, port, '/', headers={'Host': 'evil.com'})
+            self.assertEqual(spoof_code, 403)
         finally:
             server.shutdown()
             server.server_close()

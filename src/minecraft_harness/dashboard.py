@@ -9,6 +9,7 @@ import codecs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 from importlib.resources import files
+import ipaddress
 import json
 import math
 import os
@@ -530,8 +531,34 @@ class _DashboardServer(ThreadingHTTPServer):
             self._connections.release()
 
 
-def create_dashboard(run_dir, port, status_reader, control_writer, *, display_prices=None):
+def _validate_bind_host(host: str | None) -> tuple[str, bool]:
+    raw = (host or '127.0.0.1').strip()
+    if not raw or raw.lower() == 'localhost':
+        raw = '127.0.0.1'
+    ip = ipaddress.ip_address(raw)
+    if ip.is_unspecified or ip.is_multicast:
+        raise ValueError(f'Refusing wildcard or multicast bind host: {host!r}')
+    if not (ip.is_loopback or ip.is_private or ip.is_link_local):
+        raise ValueError(f'Refusing non-private bind host: {host!r}')
+    return str(ip), ip.is_loopback
+
+
+def _is_private_or_loopback_peer(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address((addr or '').strip())
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (not ip.is_unspecified and not ip.is_multicast
+            and (ip.is_loopback or ip.is_private or ip.is_link_local))
+
+
+def create_dashboard(run_dir, port, status_reader, control_writer, *, display_prices=None, host='127.0.0.1', read_only=False):
     from .dashboard_data import normalize_display_prices
+    bind_host, is_loopback_bind = _validate_bind_host(host)
+    bind_host_literal = f'[{bind_host}]' if ':' in bind_host else bind_host
+    effective_read_only = bool(read_only) or (not is_loopback_bind)
     normalized_display_prices = normalize_display_prices(display_prices)
     catalog = RunCatalog(run_dir)
     token = secrets.token_urlsafe(32)
@@ -601,8 +628,13 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 parsed_port = host.port
                 if parsed_port is not None and not 1 <= parsed_port <= 65535:
                     return None
-                loopback_peer = self.client_address[0] in {'127.0.0.1', '::1'}
-                if (host.hostname in {'127.0.0.1', 'localhost', '::1'} and loopback_peer
+                if is_loopback_bind:
+                    allowed_hosts = {'127.0.0.1', 'localhost', '::1'}
+                    allowed_peer = self.client_address[0] in {'127.0.0.1', '::1'}
+                else:
+                    allowed_hosts = {bind_host, '127.0.0.1', 'localhost', '::1'}
+                    allowed_peer = _is_private_or_loopback_peer(self.client_address[0])
+                if (host.hostname in allowed_hosts and allowed_peer
                         and not host.username and not host.password and not host.path
                         and not host.query and not host.fragment):
                     return raw_host, host.hostname, parsed_port
@@ -617,23 +649,25 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
             self.send_header('Cache-Control', cache_control)
             self.send_header('X-Content-Type-Options', 'nosniff')
             if viewer_frame:
+                extra_ws = f' ws://{bind_host_literal}:*' if not is_loopback_bind else ''
                 self.send_header('X-Frame-Options', 'SAMEORIGIN')
                 self.send_header(
                     'Content-Security-Policy',
                     "default-src 'self'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; "
                     "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-                    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+                    f"connect-src 'self' ws://127.0.0.1:* ws://localhost:*{extra_ws}; "
                     "frame-ancestors 'self'; base-uri 'self'; form-action 'none'",
                 )
             else:
+                extra_http = f' http://{bind_host_literal}:*' if not is_loopback_bind else ''
                 self.send_header('X-Frame-Options', 'DENY')
-                # Isolate top-level dashboard and restrict frame-src strictly to loopback;
+                # Isolate top-level dashboard and restrict frame-src strictly to loopback (plus LAN bind when enabled);
                 # omit COEP so older viewer images without COEP/CORP on '/' remain embeddable.
                 self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
                 self.send_header(
                     'Content-Security-Policy',
                     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                    "frame-src 'self' http://127.0.0.1:* http://localhost:*; "
+                    f"frame-src 'self' http://127.0.0.1:* http://localhost:*{extra_http}; "
                     "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
                 )
 
@@ -877,7 +911,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     page = (
                         _asset('dashboard.html')
                         .decode('utf-8')
-                        .replace('__TOKEN__', html.escape(token, quote=True))
+                        .replace('__TOKEN__', '' if effective_read_only else html.escape(token, quote=True))
                         .replace('href="/dashboard.css"', f'href="/dashboard.css?v={css_ver}"')
                         .replace('src="/dashboard.js"', f'src="/dashboard.js?v={js_ver}"')
                     )
@@ -1151,10 +1185,14 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 f'http://localhost:{self.server.server_port}',
                 f'http://{raw_host}',
             }
+            if not is_loopback_bind:
+                origins.add(f'http://{bind_host_literal}:{self.server.server_port}')
             if host_port is not None:
                 origins.add(f'http://127.0.0.1:{host_port}')
                 origins.add(f'http://localhost:{host_port}')
                 origins.add(f'http://[::1]:{host_port}')
+                if not is_loopback_bind:
+                    origins.add(f'http://{bind_host_literal}:{host_port}')
             if self.headers.get('Origin') not in (None, *origins):
                 self.send_json({'error': 'local operator origin required'}, 403)
                 return
@@ -1182,6 +1220,9 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 except (ValueError, OSError):
                     self.send_json({'error': 'viewer proxy unavailable'}, 400)
                 return
+            if effective_read_only:
+                self.send_json({'error': 'dashboard is in read-only mode'}, 403)
+                return
             supplied = self.headers.get('X-Control-Token', '')
             if (self.path != '/api/control' or not supplied.isascii() or len(supplied) > 512
                     or not secrets.compare_digest(supplied, token)):
@@ -1206,13 +1247,18 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                                 'run': path.name, 'state': 'queued'}, 202)
             except (ValueError, RuntimeError, TypeError, OSError):
                 self.send_json({'error': 'command rejected; check Supervisor status'}, 400)
-    return _DashboardServer(('127.0.0.1', port), Handler)
+    return _DashboardServer((bind_host, port), Handler)
 
 
-def serve_dashboard(run_dir, port, status_reader, control_writer, *, display_prices=None):
-    server = create_dashboard(run_dir, port, status_reader, control_writer, display_prices=display_prices)
+def serve_dashboard(run_dir, port, status_reader, control_writer, *, display_prices=None, host='127.0.0.1', read_only=False):
+    bind_host, is_loopback_bind = _validate_bind_host(host)
+    effective_read_only = bool(read_only) or (not is_loopback_bind)
+    server = create_dashboard(run_dir, port, status_reader, control_writer,
+                              display_prices=display_prices, host=bind_host, read_only=effective_read_only)
     try:
-        print(f'Operator dashboard: http://127.0.0.1:{server.server_port}', flush=True)
+        host_literal = f'[{bind_host}]' if ':' in bind_host else bind_host
+        mode = ' (read-only)' if effective_read_only else ''
+        print(f'Operator dashboard: http://{host_literal}:{server.server_port}{mode}', flush=True)
         server.serve_forever()
     finally:
         server.server_close()
