@@ -259,7 +259,39 @@ def _patched_prismarine_index_js() -> bytes:
         ('o(`blocksStates/${this.version}.json`,t)', 'o(`/viewer-assets/blocksStates/${this.version}.json`,t)'),
         ('n.replace("textures","textures/"+t)+".png"', '"/viewer-assets/"+n.replace("textures","textures/"+t)+".png"'),
         ('t.parent?i[t.parent].add(i[t.name]):o.push(i[t.name])', 't.parent&&i[t.parent]?i[t.parent].add(i[t.name]):o.push(i[t.name])'),
-        ('const n=r.textures[e];if(!n)continue;', 'const n=r.textures[e]||Object.values(r.textures||{})[0];if(!n)continue;'),
+        ('const n=r.textures[e];if(!n)continue;', 'const n=r.textures[e]||(e==="default"?Object.values(r.textures||{})[0]:null);if(!n)continue;'),
+        (
+            '"zombie":{"identifier":"minecraft:zombie","min_engine_version":"1.8.0","materials":{"default":"zombie"},"textures":{"default":"textures/entity/zombie/zombie"},"geometry":{"default":{"visible_bounds_width":2,"visible_bounds_height":2,"visible_bounds_offset":[0,1,0],"texturewidth":64,"textureheight":32,',
+            '"zombie":{"identifier":"minecraft:zombie","min_engine_version":"1.8.0","materials":{"default":"zombie"},"textures":{"default":"textures/entity/zombie/zombie"},"geometry":{"default":{"visible_bounds_width":2,"visible_bounds_height":2,"visible_bounds_offset":[0,1,0],"texturewidth":64,"textureheight":64,',
+        ),
+        (
+            '"husk":{"identifier":"minecraft:husk","min_engine_version":"1.8.0","materials":{"default":"husk"},"textures":{"default":"textures/entity/zombie/husk"},"geometry":{"default":{"visible_bounds_width":1.5,"visible_bounds_height":2.5,"visible_bounds_offset":[0,1.25,0],"texturewidth":64,"textureheight":32,',
+            '"husk":{"identifier":"minecraft:husk","min_engine_version":"1.8.0","materials":{"default":"husk"},"textures":{"default":"textures/entity/zombie/husk"},"geometry":{"default":{"visible_bounds_width":1.5,"visible_bounds_height":2.5,"visible_bounds_offset":[0,1.25,0],"texturewidth":64,"textureheight":64,',
+        ),
+        (
+            '"sheep":{"identifier":"minecraft:sheep","min_engine_version":"1.8.0","materials":{"default":"sheep"},"textures":{"default":"textures/entity/sheep/sheep_fur","sheared":"textures/entity/sheep/sheep"},"geometry":{"default":{"visible_bounds_width":2,"visible_bounds_height":1.75,"visible_bounds_offset":[0,0.5,0],"bones":[',
+            '"sheep":{"identifier":"minecraft:sheep","min_engine_version":"1.8.0","materials":{"default":"sheep"},"textures":{"default":"textures/entity/sheep/sheep_fur","sheared":"textures/entity/sheep/sheep"},"geometry":{"default":{"visible_bounds_width":2,"visible_bounds_height":1.75,"visible_bounds_offset":[0,0.5,0],"texturewidth":64,"textureheight":32,"bones":[',
+        ),
+        (
+            '"sheared":{"visible_bounds_width":2,"visible_bounds_height":1.75,"visible_bounds_offset":[0,0.5,0],"bones":[{"name":"body","pivot":[0,19,2],"bind_pose_rotation":[90,0,0],"cubes":[{"origin":[-4,13,-5],"size":[8,16,6],"uv":[28,8]}]}',
+            '"sheared":{"visible_bounds_width":2,"visible_bounds_height":1.75,"visible_bounds_offset":[0,0.5,0],"texturewidth":64,"textureheight":32,"bones":[{"name":"body","pivot":[0,19,2],"bind_pose_rotation":[90,0,0],"cubes":[{"origin":[-4,13,-5],"size":[8,16,6],"uv":[28,8]}]}',
+        ),
+        (
+            '"llama_spit":{"identifier":"minecraft:llama_spit","materials":{"default":"llama_spit"},"textures":{"default":"textures/entity/llama/spit"},"geometry":{"default":{"visible_bounds_width":1,"visible_bounds_height":1,"visible_bounds_offset":[0,0.5,0],"texturewidth":64,"textureheight":64,',
+            '"llama_spit":{"identifier":"minecraft:llama_spit","materials":{"default":"llama_spit"},"textures":{"default":"textures/entity/llama/spit"},"geometry":{"default":{"visible_bounds_width":1,"visible_bounds_height":1,"visible_bounds_offset":[0,0.5,0],"texturewidth":64,"textureheight":32,',
+        ),
+        (
+            '"villager":{"identifier":"minecraft:villager","min_engine_version":"1.8.0","materials":{"default":"villager"},"textures":{"farmer":"textures/entity/villager/profession/farmer",',
+            '"villager":{"identifier":"minecraft:villager","min_engine_version":"1.8.0","materials":{"default":"villager"},"textures":{"default":"textures/entity/villager/villager","farmer":"textures/entity/villager/profession/farmer",',
+        ),
+        (
+            '"zombie_villager":{"identifier":"minecraft:zombie_villager","min_engine_version":"1.8.0","materials":{"default":"zombie_villager"},"textures":{"smith":"textures/entity/zombie_villager/profession/weaponsmith",',
+            '"zombie_villager":{"identifier":"minecraft:zombie_villager","min_engine_version":"1.8.0","materials":{"default":"zombie_villager"},"textures":{"default":"textures/entity/zombie_villager/zombie_villager","smith":"textures/entity/zombie_villager/profession/weaponsmith",',
+        ),
+        (
+            '"creeper":{"identifier":"minecraft:creeper","min_engine_version":"1.8.0","materials":{"default":"creeper","charged":"charged_creeper"},"textures":{"default":"textures/entity/creeper/creeper","charged":"textures/entity/creeper/creeper_armor"},',
+            '"creeper":{"identifier":"minecraft:creeper","min_engine_version":"1.8.0","materials":{"default":"creeper","charged":"charged_creeper"},"textures":{"default":"textures/entity/creeper/creeper"},',
+        ),
         ('const h=(n.uv[0]+o(a[3]?p:c,n.size))/r,f=(n.uv[1]+o(a[4]?m:d,n.size))/s', 'const h=(((n.uv&&n.uv[0])||0)+o(a[3]?p:c,n.size))/r,f=(((n.uv&&n.uv[1])||0)+o(a[4]?m:d,n.size))/s'),
         ('const r=new n.MeshBasicMaterial({color:16711935});return new n.Mesh(i,r)', 'const r=new n.MeshLambertMaterial({color:14208960,transparent:!0,opacity:.65});return Object.assign(new n.Mesh(i,r),{userData:{mcFallbackEntity:t.name||"unknown"}})'),
         (

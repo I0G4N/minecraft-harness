@@ -477,6 +477,7 @@ class WorldImageCacheTests(unittest.TestCase):
                 self.assertIn(b'constructor(t,e=1)', ibody)
                 self.assertIn(b't.parent&&i[t.parent]', ibody)
                 self.assertIn(b'Object.values(r.textures||{})[0]', ibody)
+                self.assertIn(b'e==="default"?Object.values(r.textures||{})[0]:null', ibody)
                 self.assertIn(b'mcFallbackEntity', ibody)
                 self.assertNotIn(b'const a=new n.Mesh', ibody)
                 self.assertIn(b'Object.assign(new n.Mesh(i,r),{userData:{mcFallbackEntity:', ibody)
@@ -519,6 +520,87 @@ class WorldImageCacheTests(unittest.TestCase):
                     self.assertEqual(out['e1']['name'], 'husk')
                     self.assertNotIn('userData', out['e1'])
                     self.assertEqual(out['e2Fallback'], 'item')
+
+                    m823 = re.search(rb'823:\(t,e,i\)=>\{(.*?)\},1644:', ibody)
+                    m628 = re.search(rb',628:(t=>\{"use strict";t\.exports=JSON\.parse\(\'.*?\'\)\})\},e=\{\};', ibody)
+                    self.assertIsNotNone(m823, 'module 823 not found in patched index.js')
+                    self.assertIsNotNone(m628, 'module 628 not found in patched index.js')
+                    mod823_body = m823.group(1).decode('utf-8')
+                    mod628_expr = m628.group(1).decode('utf-8')
+                    entity_script = (
+                        'globalThis.THREE = {\n'
+                        '  Euler: class { constructor(x=0,y=0,z=0){ this.x=x; this.y=y; this.z=z; } },\n'
+                        '  Vector3: class {\n'
+                        '    constructor(x=0,y=0,z=0){ this.x=x; this.y=y; this.z=z; }\n'
+                        '    applyEuler(){ return this; }\n'
+                        '    sub(v){ this.x-=v.x; this.y-=v.y; this.z-=v.z; return this; }\n'
+                        '    add(v){ this.x+=v.x; this.y+=v.y; this.z+=v.z; return this; }\n'
+                        '  },\n'
+                        '  Bone: class { constructor(){ this.position={x:0,y:0,z:0}; this.rotation={x:0,y:0,z:0}; this.children=[]; } add(...xs){ this.children.push(...xs); } },\n'
+                        '  Skeleton: class { constructor(bones){ this.bones=bones; } },\n'
+                        '  BufferGeometry: class { constructor(){ this.attrs={}; } setAttribute(k,v){ this.attrs[k]=v; } setIndex(idx){ this.index=idx; } },\n'
+                        '  Float32BufferAttribute: class { constructor(arr, itemSize){ this.array=arr; this.itemSize=itemSize; } },\n'
+                        '  Uint16BufferAttribute: class { constructor(arr, itemSize){ this.array=arr; this.itemSize=itemSize; } },\n'
+                        '  MeshLambertMaterial: class { constructor(o){ Object.assign(this, o); } },\n'
+                        '  SkinnedMesh: class { constructor(geo, mat){ this.geometry=geo; this.material=mat; this.scale={ set(x,y,z){ this.x=x; this.y=y; this.z=z; } }; this.children=[]; } add(...xs){ this.children.push(...xs); } bind(sk){ this.skeleton=sk; } },\n'
+                        '  Object3D: class { constructor(){ this.children=[]; } add(x){ this.children.push(x); } },\n'
+                        '  NearestFilter: 1003,\n'
+                        '  RepeatWrapping: 1000,\n'
+                        '};\n'
+                        'const mod628 = { exports: {} };\n'
+                        f'({mod628_expr})(mod628);\n'
+                        'let loadedTex = [];\n'
+                        'const texLoader = { loadTexture(url, cb){ loadedTex.push(url); cb({ magFilter:0, minFilter:0, flipY:true, wrapS:0, wrapT:0 }); } };\n'
+                        'const mod823 = { exports: {} };\n'
+                        'const req823 = (id) => {\n'
+                        '  if (id === 628) return mod628.exports;\n'
+                        '  if (id === 2281 || id === 3225) return texLoader;\n'
+                        '  throw new Error("unexpected require " + id);\n'
+                        '};\n'
+                        f'((t,e,i)=>{{{mod823_body}}})(mod823, mod823.exports, req823);\n'
+                        'const Entity = mod823.exports;\n'
+                        'const names = ["zombie","husk","sheep","llama_spit","player","creeper","villager","zombie_villager","horse","cat"];\n'
+                        'const results = {};\n'
+                        'for (const name of names) {\n'
+                        '  loadedTex = [];\n'
+                        '  const ent = new Entity("1.16.4", name, {});\n'
+                        '  const meshes = ent.mesh.children.map((m) => {\n'
+                        '    const uvs = m.geometry.attrs.uv.array;\n'
+                        '    let minV = Infinity, maxV = -Infinity;\n'
+                        '    for (let k = 1; k < uvs.length; k += 2) {\n'
+                        '      if (uvs[k] < minV) minV = uvs[k];\n'
+                        '      if (uvs[k] > maxV) maxV = uvs[k];\n'
+                        '    }\n'
+                        '    return { minV, maxV };\n'
+                        '  });\n'
+                        '  results[name] = { meshCount: meshes.length, textures: loadedTex.slice(), meshes };\n'
+                        '}\n'
+                        'console.log(JSON.stringify(results));\n'
+                    )
+                    ent_res = subprocess.run([node_bin, '-'], input=entity_script, capture_output=True, text=True, check=True)
+                    ent_out = json.loads(ent_res.stdout.strip().splitlines()[-1])
+                    for zname in ('zombie', 'husk'):
+                        self.assertEqual(ent_out[zname]['meshCount'], 1, zname)
+                        self.assertEqual(ent_out[zname]['meshes'][0]['minV'], 0, zname)
+                        self.assertLessEqual(ent_out[zname]['meshes'][0]['maxV'], 0.5001, zname)
+                        self.assertGreaterEqual(ent_out[zname]['meshes'][0]['maxV'], 0.499, zname)
+                    self.assertEqual(ent_out['sheep']['meshCount'], 2)
+                    self.assertIn('/viewer-assets/textures/1.16.4/entity/sheep/sheep_fur.png', ent_out['sheep']['textures'])
+                    self.assertIn('/viewer-assets/textures/1.16.4/entity/sheep/sheep.png', ent_out['sheep']['textures'])
+                    sheep_fur_idx = ent_out['sheep']['textures'].index('/viewer-assets/textures/1.16.4/entity/sheep/sheep_fur.png')
+                    sheep_sheared_idx = ent_out['sheep']['textures'].index('/viewer-assets/textures/1.16.4/entity/sheep/sheep.png')
+                    self.assertEqual(ent_out['sheep']['meshes'][sheep_sheared_idx]['maxV'], 1.0)
+                    self.assertGreater(ent_out['sheep']['meshes'][sheep_fur_idx]['maxV'], 1.8)
+                    self.assertEqual(ent_out['llama_spit']['meshCount'], 1)
+                    self.assertAlmostEqual(ent_out['llama_spit']['meshes'][0]['maxV'], 0.125, places=5)
+                    self.assertEqual(ent_out['player']['meshCount'], 1)
+                    self.assertEqual(ent_out['creeper']['meshCount'], 1)
+                    self.assertEqual(ent_out['villager']['meshCount'], 1)
+                    self.assertEqual(ent_out['villager']['textures'], ['/viewer-assets/textures/1.16.4/entity/villager/villager.png'])
+                    self.assertEqual(ent_out['zombie_villager']['meshCount'], 1)
+                    self.assertEqual(ent_out['zombie_villager']['textures'], ['/viewer-assets/textures/1.16.4/entity/zombie_villager/zombie_villager.png'])
+                    self.assertEqual(ent_out['horse']['meshCount'], 1)
+                    self.assertEqual(ent_out['cat']['meshCount'], 1)
                 wc, whdrs, wbody = req('/viewer-assets/worker.js', headers={'Accept-Encoding': 'gzip'})
                 self.assertEqual(wc, 200)
                 self.assertEqual(whdrs.get('Content-Encoding'), 'gzip')
