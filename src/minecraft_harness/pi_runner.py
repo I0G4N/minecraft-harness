@@ -699,11 +699,9 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "~/memory/team/ (indexed in ~/memory/team/PINNED.md) so any teammate can install them "
             "onto `globalThis` via `mc exec --file ~/memory/team/<file>.js` or bundle them before "
             "running; overwrite/reuse scratch script paths.",
-            "- Parallel work & chat hygiene: split independent sub-tasks across teammates in "
-            "parallel instead of blocking everyone on one local task. Keep game chat rare and "
-            "high-signal—milestones, role handoffs, or urgent warnings only (one short message "
-            "under ~150 chars); put routine coordinates/state in ~/memory/team/ and avoid polling "
-            "teammates for status replies.",
+            "- Chat hygiene: keep game chat rare, concise, and high-signal (one short message under "
+            "~150 chars for key updates only); put detailed state or coordinates in ~/memory/team/ "
+            "and avoid polling teammates for status replies.",
         ])
     else:
         lines.extend([
@@ -713,8 +711,8 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "local error. Store verified reusable helpers or background monitors under "
             "~/memory/private/ and reuse `globalThis` helpers across runs; overwrite/reuse scratch "
             "script paths.",
-            "- Chat hygiene: keep game chat rare and high-signal—milestones or urgent warnings "
-            "only (one short message under ~150 chars); avoid polling for status replies.",
+            "- Chat hygiene: keep game chat rare, concise, and high-signal (one short message under "
+            "~150 chars for key updates only); avoid polling for status replies.",
         ])
 
     lines.append(

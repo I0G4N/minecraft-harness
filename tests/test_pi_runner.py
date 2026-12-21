@@ -960,8 +960,7 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertIn("finally", lowered)
         self.assertIn("mc exec --file ~/memory/team/<file>.js", lowered)
         self.assertIn("overwrite/reuse scratch script paths", lowered)
-        self.assertIn("parallel work", lowered)
-        self.assertIn("keep game chat rare and high-signal", lowered)
+        self.assertIn("keep game chat rare, concise, and high-signal", lowered)
         self.assertIn("avoid polling teammates", lowered)
         self.assertIn("strategy adaptation", lowered)
         self.assertIn("(async function(bot, require, console, globalThis)", prompt)
@@ -977,9 +976,10 @@ class PrctlGuardTests(unittest.TestCase):
         import re
         for strategy_word in (
             "blaze", "fortress", "nether", "stronghold", "diamond", "shield", "food", "apple",
-            "bed", "gold", "piglin", "enderman", "village", "chest", "farm", "lava", "portal",
-            "cave", "mob", "zombie", "skeleton", "iron", "wood", "stone", "armor", "torch",
-            "pickaxe",
+            "bed", "gold", "piglin", "enderman", "village", "chest", "chests", "farm", "lava",
+            "portal", "cave", "mob", "zombie", "skeleton", "iron", "wood", "stone", "armor",
+            "torch", "pickaxe", "role", "roles", "rescue", "rescues", "warning", "warnings",
+            "parallel",
         ):
             with self.subTest(strategy_word=strategy_word):
                 self.assertIsNone(re.search(rf"\b{re.escape(strategy_word)}\b", lowered))
@@ -1002,7 +1002,6 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertNotIn("~/memory/team", prompt_no_shared)
         self.assertNotIn("pinned.md", prompt_no_shared)
         self.assertNotIn("teammates cannot read your /workspace", prompt_no_shared)
-        self.assertNotIn("parallel work", prompt_no_shared)
         self.assertIn("closed-loop programs & helpers:", prompt_no_shared)
         self.assertIn("strategy adaptation:", prompt_no_shared)
 
