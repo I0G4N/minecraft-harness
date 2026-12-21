@@ -228,15 +228,33 @@ def _prismarine_public_dir() -> Path | None:
     return None
 
 
+def _patched_prismarine_worker_js() -> bytes:
+    """Fix Minecraft 1.18+ minY=-64 (co=4) section indexing in prismarine-viewer worker.js."""
+    pub = _prismarine_public_dir()
+    if pub is None:
+        raise ValueError('prismarine-viewer public bundle unavailable')
+    raw = _read_regular_nofollow(pub / 'worker.js', max_bytes=16 * 1024 ** 2).decode('utf-8')
+    patches = [
+        ('i&&i.sections[Math.floor(a/16)]', 'i&&i.sections[(i.co||0)+Math.floor(a/16)]'),
+        ('l&&l.sections[Math.floor(n/16)]', 'l&&l.sections[(l.co||0)+Math.floor(n/16)]'),
+    ]
+    for old, new in patches:
+        if raw.count(old) != 1:
+            raise ValueError(f'Unsupported prismarine-viewer worker.js layout (expected 1 match for {old!r})')
+        raw = raw.replace(old, new, 1)
+    return raw.encode('utf-8')
+
+
 def _patched_prismarine_index_js() -> bytes:
     """Expose prismarine-viewer's bundled THREE/Viewer/Entity/TWEEN/io/Vec3 to viewer-client.js."""
     pub = _prismarine_public_dir()
     if pub is None:
         raise ValueError('prismarine-viewer public bundle unavailable')
     raw = _read_regular_nofollow(pub / 'index.js', max_bytes=8 * 1024 ** 2).decode('utf-8')
+    worker_ver = hashlib.sha256(_patched_prismarine_worker_js()).hexdigest()[:16]
     patches = [
         ('constructor(t,e=4)', 'constructor(t,e=1)'),
-        ('"undefined"!=typeof window?t="worker.js":t+="/worker.js"', '"undefined"!=typeof window?t="/viewer-assets/worker.js":t+="/worker.js"'),
+        ('"undefined"!=typeof window?t="worker.js":t+="/worker.js"', f'"undefined"!=typeof window?t="/viewer-assets/worker.js?v={worker_ver}":t+="/worker.js"'),
         ('this.texturesDataUrl||`textures/${this.version}.png`', 'this.texturesDataUrl||`/viewer-assets/textures/${this.version}.png`'),
         ('o(`blocksStates/${this.version}.json`,t)', 'o(`/viewer-assets/blocksStates/${this.version}.json`,t)'),
         ('n.replace("textures","textures/"+t)+".png"', '"/viewer-assets/"+n.replace("textures","textures/"+t)+".png"'),
@@ -244,6 +262,14 @@ def _patched_prismarine_index_js() -> bytes:
         ('const n=r.textures[e];if(!n)continue;', 'const n=r.textures[e]||Object.values(r.textures||{})[0];if(!n)continue;'),
         ('const h=(n.uv[0]+o(a[3]?p:c,n.size))/r,f=(n.uv[1]+o(a[4]?m:d,n.size))/s', 'const h=(((n.uv&&n.uv[0])||0)+o(a[3]?p:c,n.size))/r,f=(((n.uv&&n.uv[1])||0)+o(a[4]?m:d,n.size))/s'),
         ('const r=new n.MeshBasicMaterial({color:16711935});return new n.Mesh(i,r)', 'const r=new n.MeshLambertMaterial({color:14208960,transparent:!0,opacity:.65});return Object.assign(new n.Mesh(i,r),{userData:{mcFallbackEntity:t.name||"unknown"}})'),
+        (
+            'addColumn(t,e,i){this.loadedChunks[`${t},${e}`]=!0;for(const n of this.workers)n.postMessage({type:"chunk",x:t,z:e,chunk:i});for(let i=0;i<256;i+=16)',
+            'addColumn(t,e,i){this.loadedChunks[`${t},${e}`]=!0;for(const n of this.workers)n.postMessage({type:"chunk",x:t,z:e,chunk:i});for(let i=-64;i<320;i+=16)',
+        ),
+        (
+            'removeColumn(t,e){delete this.loadedChunks[`${t},${e}`];for(const i of this.workers)i.postMessage({type:"unloadChunk",x:t,z:e});for(let i=0;i<256;i+=16)',
+            'removeColumn(t,e){delete this.loadedChunks[`${t},${e}`];for(const i of this.workers)i.postMessage({type:"unloadChunk",x:t,z:e});for(let i=-64;i<320;i+=16)',
+        ),
     ]
     for old, new in patches:
         if raw.count(old) != 1:
@@ -570,7 +596,7 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
     live_report_cache: dict[str, tuple[float, dict]] = {}
 
     def load_static_entry(cache_key: str, raw_loader, *, compress: bool) -> tuple[bytes, bytes | None, str]:
-        if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg', 'viewer.html', 'viewer.css', 'viewer-client.js', 'pv:patched_index.js'}:
+        if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg', 'viewer.html', 'viewer.css', 'viewer-client.js', 'pv:patched_index.js', 'pv:patched_worker.js'}:
             with static_cache_lock:
                 entry = static_cache.get(cache_key)
                 if entry is not None:
@@ -807,6 +833,11 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 return
             if rel == 'index.js':
                 raw, gz, etag = load_static_entry('pv:patched_index.js', _patched_prismarine_index_js, compress=True)
+                cc = _STATIC_IMMUTABLE_CACHE if (version and version == etag.strip('"')) else _STATIC_REVALIDATE_CACHE
+                self.send_static(raw, gz, etag, 'text/javascript; charset=utf-8', cache_control=cc, allow_gzip=True, viewer_frame=True)
+                return
+            if rel == 'worker.js':
+                raw, gz, etag = load_static_entry('pv:patched_worker.js', _patched_prismarine_worker_js, compress=True)
                 cc = _STATIC_IMMUTABLE_CACHE if (version and version == etag.strip('"')) else _STATIC_REVALIDATE_CACHE
                 self.send_static(raw, gz, etag, 'text/javascript; charset=utf-8', cache_control=cc, allow_gzip=True, viewer_frame=True)
                 return

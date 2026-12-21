@@ -16,7 +16,13 @@ const viewDistance = Math.max(1, Math.min(8, Number(config.viewDistance) || 2));
 const firstPerson = config.firstPerson !== false;
 const version = config.version || '1.20.4';
 
+const MAX_CACHED_CHUNKS = 1024;
+const MAX_OVERRIDES_PER_CHUNK = 4096;
+const MAX_CACHED_ENTITIES = 512;
+
 const chunks = new Map();
+const blockOverrides = new Map();
+const entities = new Map();
 const sockets = new Set();
 const views = new Map();
 let latest = { pos: new Vec3(0, 64, 0), yaw: 0, pitch: 0 };
@@ -64,14 +70,71 @@ function positionPacket() {
   return packet;
 }
 
+function recordBlockOverride(block) {
+  if (!block || !block.pos || !Number.isInteger(block.stateId)) return;
+  const x = Number(block.pos.x);
+  const y = Number(block.pos.y);
+  const z = Number(block.pos.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+  const cKey = keyFor(x, z);
+  let perChunk = blockOverrides.get(cKey);
+  if (!perChunk) {
+    perChunk = new Map();
+    blockOverrides.set(cKey, perChunk);
+    if (blockOverrides.size > MAX_CACHED_CHUNKS) {
+      blockOverrides.delete(blockOverrides.keys().next().value);
+    }
+  }
+  const bKey = `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+  perChunk.set(bKey, { pos: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) }, stateId: block.stateId });
+  if (perChunk.size > MAX_OVERRIDES_PER_CHUNK) {
+    perChunk.delete(perChunk.keys().next().value);
+  }
+}
+
+function replayChunkOverrides(socket, blockX, blockZ) {
+  const perChunk = blockOverrides.get(keyFor(blockX, blockZ));
+  if (!perChunk || !perChunk.size) return;
+  for (const override of perChunk.values()) {
+    try { socket.emit('blockUpdate', override); } catch { /* broken socket */ }
+  }
+}
+
+function applyEntityUpdate(entity) {
+  if (!entity || entity.id === undefined) return;
+  if (entity.delete) {
+    entities.delete(entity.id);
+    return;
+  }
+  const prev = entities.get(entity.id);
+  entities.set(entity.id, prev ? { ...prev, ...entity } : { ...entity });
+  if (entities.size > MAX_CACHED_ENTITIES) {
+    entities.delete(entities.keys().next().value);
+  }
+}
+
 io.on('connection', (socket) => {
   sockets.add(socket);
   socket.emit('version', version);
-  const view = new WorldView(world, viewDistance, latest.pos, socket);
+  const viewEmitter = {
+    emit(event, payload) {
+      socket.emit(event, payload);
+      if (event === 'loadChunk' && payload) {
+        replayChunkOverrides(socket, payload.x, payload.z);
+      }
+    },
+    on(...args) { return socket.on(...args); },
+    off(...args) { return typeof socket.off === 'function' ? socket.off(...args) : socket.removeListener(...args); },
+    removeListener(...args) { return socket.removeListener(...args); },
+  };
+  const view = new WorldView(world, viewDistance, latest.pos, viewEmitter);
   views.set(socket, view);
   view.init(latest.pos).catch((error) => send({ type: 'viewer_warning', error: String(error?.message || error).slice(0, 500) }));
   socket.emit('position', positionPacket());
   if (latestHud) socket.emit('hud', latestHud);
+  for (const entity of entities.values()) {
+    try { socket.emit('entity', entity); } catch { /* broken socket */ }
+  }
   socket.on('disconnect', () => { sockets.delete(socket); views.delete(socket); });
 });
 
@@ -82,7 +145,14 @@ function broadcast(message) {
 }
 
 function applyChunk(x, z, json) {
-  chunks.set(`${x},${z}`, json);
+  const cKey = `${x},${z}`;
+  chunks.set(cKey, json);
+  if (chunks.size > MAX_CACHED_CHUNKS) {
+    const oldest = chunks.keys().next().value;
+    chunks.delete(oldest);
+    blockOverrides.delete(oldest);
+  }
+  blockOverrides.delete(cKey);
   for (const view of views.values()) {
     try { view.loadChunk(new Vec3(x * 16, 0, z * 16)); } catch { /* the viewer retries on its own snapshot */ }
   }
@@ -99,8 +169,12 @@ function handleMessage(message) {
     for (const view of views.values()) view.updatePosition(latest.pos).catch(() => {});
     broadcast({ type: 'position', payload: positionPacket() });
   } else if (message.type === 'entity') {
+    applyEntityUpdate(message.entity);
     broadcast({ type: 'entity', payload: message.entity });
+  } else if (message.type === 'resetEntities') {
+    entities.clear();
   } else if (message.type === 'blockUpdate') {
+    recordBlockOverride(message.block);
     broadcast({ type: 'blockUpdate', payload: message.block });
   } else if (message.type === 'hud') {
     latestHud = message.hud || null;
@@ -122,7 +196,11 @@ function close() {
 parentPort.on('message', handleMessage);
 parentPort.on('close', close);
 server.on('error', (error) => send({ type: 'viewer_fatal', error: String(error?.message || error).slice(0, 500) }));
-server.listen(port, bind, () => send({ type: 'viewer_ready', port, bind }));
+server.listen(port, bind, () => {
+  const addr = server.address();
+  const boundPort = (addr && typeof addr === 'object' && typeof addr.port === 'number') ? addr.port : port;
+  send({ type: 'viewer_ready', port: boundPort, bind });
+});
 const heartbeat = setInterval(() => send({ type: 'viewer_heartbeat' }), 3000);
 heartbeat.unref();
 

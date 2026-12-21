@@ -1299,11 +1299,21 @@ function setupViewer() {
   let viewerSwingCount = 0;
   let viewerVersion = null;
   let repaintTimer = null;
+  let dirtyChunkFlushTimer = null;
+  const dirtyViewerChunks = new Set();
   const viewerEntityAt = new Map();
 
   function viewerSend(message) {
     if (!viewerThread) return;
     try { viewerThread.postMessage(message); } catch { /* restart owns recovery */ }
+  }
+  function viewerAllEntities() {
+    try {
+      for (const entity of Object.values(bot?.entities || {})) {
+        if (!entity || entity === bot?.entity || !entity.position) continue;
+        viewerEntity(entity, true);
+      }
+    } catch { /* best-effort telemetry */ }
   }
   function viewerSnapshot() {
     const chunks = [];
@@ -1313,6 +1323,7 @@ function setupViewer() {
     }
     viewerSend({ type: 'chunks', chunks });
     viewerPosition(true);
+    viewerAllEntities();
   }
   function viewerChunk(pos) {
     try {
@@ -1345,12 +1356,24 @@ function setupViewer() {
     viewerSend({ type: 'position', pos: { x: position.x, y: position.y, z: position.z }, yaw: bot.entity.yaw, pitch: bot.entity.pitch });
   }
   function viewerEntity(entity, force = false) {
-    if (!entity || entity === bot?.entity) return;
+    if (!entity || entity === bot?.entity || !entity.position) return;
     const now = Date.now();
     if (!force && now - (viewerEntityAt.get(entity.id) || 0) < 150) return;
     viewerEntityAt.set(entity.id, now);
     if (viewerEntityAt.size > 256) viewerEntityAt.delete(viewerEntityAt.keys().next().value);
-    viewerSend({ type: 'entity', entity: { id: entity.id, name: entity.name, pos: { x: entity.position.x, y: entity.position.y, z: entity.position.z }, width: entity.width, height: entity.height, username: entity.username } });
+    viewerSend({
+      type: 'entity',
+      entity: {
+        id: entity.id,
+        name: entity.name,
+        pos: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
+        yaw: Number.isFinite(entity.yaw) ? entity.yaw : 0,
+        pitch: Number.isFinite(entity.pitch) ? entity.pitch : 0,
+        width: entity.width,
+        height: entity.height,
+        username: entity.username,
+      },
+    });
   }
   function viewerHud(force = false) {
     if (!bot || !viewerThread) return;
@@ -1392,10 +1415,36 @@ function setupViewer() {
       });
     } catch { /* read-only HUD telemetry must never impact bot */ }
   }
+  function flushDirtyViewerChunks() {
+    dirtyChunkFlushTimer = null;
+    if (!dirtyViewerChunks.size) return;
+    const pending = [...dirtyViewerChunks];
+    dirtyViewerChunks.clear();
+    for (const key of pending) {
+      const [cx, cz] = key.split(',').map(Number);
+      if (!Number.isInteger(cx) || !Number.isInteger(cz)) continue;
+      try {
+        const column = bot?.world?.getColumn?.(cx, cz)
+          ?? bot?.world?.getColumnAt?.({ x: cx * 16, y: 0, z: cz * 16 });
+        if (!column || typeof column.toJson !== 'function') continue;
+        viewerChunks.set(key, column.toJson());
+        if (viewerChunks.size > 1024) viewerChunks.delete(viewerChunks.keys().next().value);
+      } catch { /* best-effort snapshot refresh */ }
+    }
+  }
   function viewerBlockUpdate(oldBlock, newBlock) {
     if (!newBlock || !newBlock.position) return;
     const stateId = Number.isInteger(newBlock.stateId) ? newBlock.stateId : ((newBlock.type << 4) | (newBlock.metadata || 0));
     viewerSend({ type: 'blockUpdate', block: { pos: { x: newBlock.position.x, y: newBlock.position.y, z: newBlock.position.z }, stateId } });
+    const cx = Math.floor(newBlock.position.x / 16);
+    const cz = Math.floor(newBlock.position.z / 16);
+    if (Number.isInteger(cx) && Number.isInteger(cz)) {
+      dirtyViewerChunks.add(`${cx},${cz}`);
+      if (!dirtyChunkFlushTimer) {
+        dirtyChunkFlushTimer = setTimeout(flushDirtyViewerChunks, 5000);
+        dirtyChunkFlushTimer.unref?.();
+      }
+    }
   }
   function viewerStart() {
     if (viewerStopping) return;
@@ -1455,6 +1504,8 @@ function setupViewer() {
     detachViewerClient();
     if (viewerRestartTimer) { clearTimeout(viewerRestartTimer); viewerRestartTimer = null; }
     if (repaintTimer) { clearTimeout(repaintTimer); repaintTimer = null; }
+    if (dirtyChunkFlushTimer) { clearTimeout(dirtyChunkFlushTimer); dirtyChunkFlushTimer = null; }
+    dirtyViewerChunks.clear();
     const thread = viewerThread; viewerThread = null;
     if (thread) {
       try { thread.postMessage({ type: 'shutdown' }); } catch {}
@@ -1479,6 +1530,9 @@ function setupViewer() {
     detachViewerClient();
     viewerChunks.clear();
     viewerEntityAt.clear();
+    dirtyViewerChunks.clear();
+    if (dirtyChunkFlushTimer) { clearTimeout(dirtyChunkFlushTimer); dirtyChunkFlushTimer = null; }
+    viewerSend({ type: 'resetEntities' });
     const previousVersion = viewerVersion;
     viewerVersion = client?.version ?? viewerVersion;
     // The pinned MC version never changes across generations, but a version

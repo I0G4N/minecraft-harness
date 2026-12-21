@@ -598,6 +598,8 @@
           if (child.material && child.material.dispose) child.material.dispose();
           rootObj.remove(child);
         } else if (child.isSkinnedMesh || child.isMesh) {
+          // Match vanilla 1.8-block player height (prismarine geometry spans 2.0 blocks)
+          if (child.scale) child.scale.y = (1 / 16) * 0.9;
           // Replace material outright to avoid async race with Entity.js default steve.png load
           child.material = new THREE.MeshLambertMaterial({
             map: skinTex,
