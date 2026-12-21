@@ -462,7 +462,8 @@ class WorldImageCacheTests(unittest.TestCase):
             self.assertEqual(req('/viewer-proxy/unknown/?run=one')[0], 404)
 
             ic, ihdrs, ibody = req('/viewer-assets/index.js')
-            if ic == 200:
+            if dashboard_module._prismarine_public_dir() is not None:
+                self.assertEqual(ic, 200, ibody[:200])
                 self.assertIn(b'/viewer-assets/index.js?v=', vbody)
                 self.assertEqual(ihdrs.get('Cache-Control'), 'private, no-cache')
                 idx_ver = ihdrs['ETag'].strip('"')

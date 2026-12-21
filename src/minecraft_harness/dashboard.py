@@ -233,7 +233,7 @@ def _patched_prismarine_worker_js() -> bytes:
     pub = _prismarine_public_dir()
     if pub is None:
         raise ValueError('prismarine-viewer public bundle unavailable')
-    raw = _read_regular_nofollow(pub / 'worker.js', max_bytes=16 * 1024 ** 2).decode('utf-8')
+    raw = _read_regular_nofollow(pub / 'worker.js', max_bytes=96 * 1024 ** 2).decode('utf-8')
     patches = [
         ('i&&i.sections[Math.floor(a/16)]', 'i&&i.sections[(i.co||0)+Math.floor(a/16)]'),
         ('l&&l.sections[Math.floor(n/16)]', 'l&&l.sections[(l.co||0)+Math.floor(n/16)]'),
