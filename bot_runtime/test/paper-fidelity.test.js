@@ -609,7 +609,7 @@ test('program_output chat delivery suppresses self-chat echo, collapses repeats,
   assert.equal((aliceNext.logs || []).filter(l => l.message.startsWith('[chat]')).length, 0);
 });
 
-test('agent-facing bot.chat clips overlong messages to 200 chars with a warning and preserves short messages', async t => {
+test('agent-facing bot.chat clips overlong messages to 256 chars with a warning and preserves 256-char messages', async t => {
   const f = await fixture(t, {
     lifecycle: 'paper_aligned',
     paperSingleProgram: true,
@@ -621,19 +621,21 @@ test('agent-facing bot.chat clips overlong messages to 200 chars with a warning 
 
   const res = await f.wait(aliceBase, (await f.submit(aliceBase, `
     bot.chat('short hello\\nworld');
-    bot.chat('x'.repeat(260));
+    bot.chat('a'.repeat(256));
+    bot.chat('x'.repeat(270));
     return 'ok';
   `)).execution_id);
   assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
   const warnLogs = (res.logs || []).filter(l => l.level === 'warn').map(l => l.message);
-  assert.ok(warnLogs.some(m => m.includes('[chat] message clipped from 260 to 200')), JSON.stringify(warnLogs));
+  assert.ok(warnLogs.some(m => m.includes('[chat] message clipped from 270 to 256')), JSON.stringify(warnLogs));
   await delay(50);
 
   const bobRun = await f.wait(bobBase, (await f.submit(bobBase, `return 'ok';`)).execution_id);
   const bobChats = (bobRun.logs || []).map(l => l.message).filter(m => m.startsWith('[chat] alice:'));
-  assert.equal(bobChats.length, 2, JSON.stringify(bobChats));
+  assert.equal(bobChats.length, 3, JSON.stringify(bobChats));
   assert.equal(bobChats[0], '[chat] alice: short hello world');
-  assert.equal(bobChats[1], '[chat] alice: ' + 'x'.repeat(197) + '...');
+  assert.equal(bobChats[1], '[chat] alice: ' + 'a'.repeat(256));
+  assert.equal(bobChats[2], '[chat] alice: ' + 'x'.repeat(253) + '...');
 });
 
 test('retained leftover background timer delivers [bg] logs to next execution after creating program completes', async t => {
@@ -705,4 +707,117 @@ test('softReset clears retained leftover timers and surfaces [runtime] notice wh
     notices.some(m => /\[runtime\] Bot reconnected \(.*\); 1 background timer\(s\) and \d+ listener\(s\) were cleared while globalThis values persisted\./.test(m)),
     JSON.stringify(after.logs),
   );
+});
+
+test('paperSingleProgram cancel completes immediately without killing worker or clearing globals', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const bg = await f.wait(base, (await f.submit(base, `
+    globalThis.bgCount = 0;
+    globalThis.bgTimer = setInterval(() => { globalThis.bgCount += 1; }, 20);
+    return 'armed';
+  `)).execution_id);
+  assert.equal(bg.status, 'succeeded');
+  await delay(30);
+
+  const longExec = await f.submit(base, `
+    globalThis.cancelMarker = 'kept';
+    bot.setControlState('forward', true);
+    await bot.fake.wait(5000);
+    return 'never';
+  `, { timeout_ms: 10000 });
+  // Wait until running before cancelling.
+  const startedDeadline = Date.now() + 2000;
+  while (Date.now() < startedDeadline) {
+    const cur = (await f.req('GET', `${base}/programs/${longExec.execution_id}`)).body;
+    if (cur.status === 'running') break;
+    await delay(10);
+  }
+  const t0 = Date.now();
+  const cancelled = await f.req('POST', `${base}/programs/${longExec.execution_id}/cancel`, {});
+  const elapsedMs = Date.now() - t0;
+  assert.equal(cancelled.body.status, 'cancelled');
+  assert.ok(elapsedMs < 700, `expected fast cooperative cancel, took ${elapsedMs}ms`);
+
+  const check = await f.wait(base, (await f.submit(base, `
+    const c = globalThis.bgCount;
+    clearInterval(globalThis.bgTimer);
+    return { marker: globalThis.cancelMarker, bgCount: c, forward: bot.controlState.forward };
+  `)).execution_id);
+  assert.equal(check.status, 'succeeded', JSON.stringify(check.error));
+  assert.equal(check.runtime_epoch, 1);
+  assert.equal(check.result.marker, 'kept');
+  assert.ok(check.result.bgCount >= 1);
+  assert.equal(check.result.forward, false);
+});
+
+test('makeAgentFacingBot fixes Vec3 clone methods, constructor name, listener wrapping, removeAllListeners, protected methods, and subpath require', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const res = await f.wait(base, (await f.submit(base, `
+    // Constructor preservation
+    const entityCtor = bot.entity.constructor.name;
+    // Clone-mutating Vec3 methods do not mutate live entity
+    const beforeX = bot.entity.position.x;
+    const floored = bot.entity.position.floored();
+    // Listener wrapping + off() + removeAllListeners() safety
+    let sawSelfIdentity = false;
+    const handler = (e) => { if (e === bot.entity) sawSelfIdentity = true; };
+    bot.on('customEntity', handler);
+    bot.emit('customEntity', bot.entity);
+    bot.off('customEntity', handler);
+    const countAfterOff = bot.listenerCount('customEntity');
+    // Internal worker chat listener count must survive agent removeAllListeners()
+    const chatCountBefore = bot.listenerCount('chat');
+    bot.on('chat', () => {});
+    bot.removeAllListeners();
+    const chatCountAfter = bot.listenerCount('chat');
+    // Core method delete blocked
+    const deleteChat = Reflect.deleteProperty(bot, 'chat');
+    // Allowed package subpath require works; traversal rejected
+    const movements = require('mineflayer-pathfinder/lib/movements');
+    let traversalBlocked = false;
+    try { require('mineflayer-pathfinder/../../package.json'); } catch { traversalBlocked = true; }
+    // Read-only bot.physics exposed
+    const hasPhysics = typeof bot.physics === 'object' && bot.physics !== null;
+    const setPhysicsProp = Reflect.set(bot.physics, '_fakePhysics', false);
+    return {
+      entityCtor,
+      beforeX,
+      flooredX: floored.x,
+      sawSelfIdentity,
+      countAfterOff,
+      chatCountBefore,
+      chatCountAfter,
+      deleteChat,
+      movementsType: typeof movements,
+      traversalBlocked,
+      hasPhysics,
+      setPhysicsProp,
+      liveFakePhysics: bot.physics._fakePhysics,
+    };
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  assert.equal(res.result.entityCtor, 'Object');
+  assert.equal(res.result.beforeX, 0);
+  assert.equal(res.result.flooredX, 0);
+  assert.equal(res.result.sawSelfIdentity, true);
+  assert.equal(res.result.countAfterOff, 0);
+  assert.equal(res.result.chatCountAfter, res.result.chatCountBefore);
+  assert.equal(res.result.deleteChat, false);
+  assert.equal(res.result.movementsType, 'function');
+  assert.equal(res.result.traversalBlocked, true);
+  assert.equal(res.result.hasPhysics, true);
+  assert.equal(res.result.setPhysicsProp, false);
+  assert.equal(res.result.liveFakePhysics, true);
 });

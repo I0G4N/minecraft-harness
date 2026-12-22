@@ -72,10 +72,38 @@ function isUnattackableEntity(entity) {
  * tracked entity in `bot.entities`. Rejects stale/recycled IDs whose identity
  * fields (`uuid`, `name`, `type`) no longer match the live entity.
  */
+/**
+ * Resolve Ender Dragon multipart sub-entity IDs (`dragon.id + 1 .. dragon.id + 8`)
+ * when Mineflayer only tracks the parent `ender_dragon` entity in `bot.entities`.
+ */
+function resolveDragonPartEntity(bot, entity) {
+  if (!bot || !entity || typeof entity !== 'object' || !Number.isInteger(entity.id)) return null;
+  if (entity.name !== undefined && entity.name !== 'ender_dragon') return null;
+  const self = bot.entity;
+  if (self && entity.id === self.id) return null;
+  const entities = bot.entities;
+  if (!entities || typeof entities !== 'object') return null;
+  for (const candidate of Object.values(entities)) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    if (typeof candidate.name !== 'string' || candidate.name.toLowerCase() !== 'ender_dragon') continue;
+    if (!Number.isInteger(candidate.id)) continue;
+    if (entity.id >= candidate.id + 1 && entity.id <= candidate.id + 8) {
+      if (!finitePoint(candidate.position)) return null;
+      return {
+        id: entity.id,
+        name: 'ender_dragon',
+        type: candidate.type ?? 'mob',
+        position: candidate.position,
+      };
+    }
+  }
+  return null;
+}
+
 export function resolveTrackedEntity(bot, entity) {
   if (!bot || !entity || typeof entity !== 'object' || !Number.isInteger(entity.id)) return null;
   const tracked = bot.entities?.[entity.id];
-  if (!tracked || typeof tracked !== 'object') return null;
+  if (!tracked || typeof tracked !== 'object') return resolveDragonPartEntity(bot, entity);
   if (tracked === entity) return tracked;
   if (entity.uuid !== tracked.uuid) return null;
   if (entity.name !== tracked.name) return null;
@@ -160,8 +188,31 @@ export function installDeathMovementSuppression(bot, options = {}) {
   }
   const original = client.write.bind(client);
   const stats = { installed: true, suppressed: 0, byPacket: {} };
+  let died = false;
+  let inDimensionTransition = false;
+  const onDeath = () => { died = true; inDimensionTransition = false; };
+  const onSpawn = () => { died = false; inDimensionTransition = false; };
+  const onHealth = () => {
+    if (bot.health > 0 && bot.isAlive) {
+      died = false;
+      inDimensionTransition = false;
+    }
+  };
+  const onClientRespawn = () => {
+    if (!died) inDimensionTransition = true;
+  };
+  const hasBotEvents = typeof bot.on === 'function' && typeof bot.removeListener === 'function';
+  const hasClientEvents = typeof client.on === 'function' && typeof client.removeListener === 'function';
+  if (hasBotEvents) {
+    bot.on('death', onDeath);
+    bot.on('spawn', onSpawn);
+    bot.on('health', onHealth);
+  }
+  if (hasClientEvents) {
+    client.on('respawn', onClientRespawn);
+  }
   const guardedWrite = function guardedWrite(name, params) {
-    if (MOVEMENT_PACKETS.has(name) && bot.isAlive === false) {
+    if (MOVEMENT_PACKETS.has(name) && bot.isAlive === false && !inDimensionTransition) {
       stats.suppressed += 1;
       stats.byPacket[name] = (stats.byPacket[name] ?? 0) + 1;
       if (onSuppressed) {
@@ -175,6 +226,14 @@ export function installDeathMovementSuppression(bot, options = {}) {
   return {
     uninstall() {
       if (client.write === guardedWrite) client.write = original;
+      if (hasBotEvents) {
+        try { bot.removeListener('death', onDeath); } catch { /* ignore */ }
+        try { bot.removeListener('spawn', onSpawn); } catch { /* ignore */ }
+        try { bot.removeListener('health', onHealth); } catch { /* ignore */ }
+      }
+      if (hasClientEvents) {
+        try { client.removeListener('respawn', onClientRespawn); } catch { /* ignore */ }
+      }
     },
     stats: () => ({ ...stats, byPacket: { ...stats.byPacket } }),
   };

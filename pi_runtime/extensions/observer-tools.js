@@ -16,6 +16,7 @@
  */
 
 import { Type } from "@earendil-works/pi-ai";
+import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
 import { registerCompactionHygiene } from "./compaction-hygiene.js";
 import { callBridge, getBootstrap, registerProxyProvider } from "./mc-ipc.js";
@@ -151,8 +152,10 @@ const WEB_TOOL_SPECS = [
 
 export default function observerToolsExtension(pi) {
 	const bootstrap = getBootstrap();
-	registerProxyProvider(pi);
-	registerCompactionHygiene(pi);
+	const proxyClient = registerProxyProvider(pi);
+	registerCompactionHygiene(pi, {
+		compactionClient: proxyClient ? { ...proxyClient, convertToLlm, serializeConversation } : null,
+	});
 	const webEnabled = Boolean(bootstrap && bootstrap.web_enabled === true);
 	const specs = webEnabled ? [...TOOL_SPECS, ...WEB_TOOL_SPECS] : TOOL_SPECS;
 	for (const spec of specs) {

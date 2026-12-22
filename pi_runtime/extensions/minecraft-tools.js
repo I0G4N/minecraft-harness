@@ -15,6 +15,7 @@
  */
 
 import { Type } from "@earendil-works/pi-ai";
+import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
 import { registerCompactionHygiene } from "./compaction-hygiene.js";
 import { callBridge, getBootstrap, registerProxyProvider } from "./mc-ipc.js";
@@ -118,9 +119,10 @@ const TOOL_SPECS = [
 
 export default function minecraftToolsExtension(pi) {
 	const bootstrap = getBootstrap();
-	registerProxyProvider(pi);
+	const proxyClient = registerProxyProvider(pi);
 	registerCompactionHygiene(pi, {
 		stateRoot: bootstrap ? bootstrap.state_root : null,
+		compactionClient: proxyClient ? { ...proxyClient, convertToLlm, serializeConversation } : null,
 	});
 	registerTeamMemory(pi, {
 		enabled: Boolean(bootstrap && bootstrap.shared_memory === true && bootstrap.team_memory_root),

@@ -14,7 +14,7 @@ import fs from "node:fs";
 import http from "node:http";
 import { Readable } from "node:stream";
 
-import { openAICompletionsApi } from "@earendil-works/pi-ai";
+import { normalizeContext, openAICompletionsApi } from "@earendil-works/pi-ai";
 
 const BOOTSTRAP_SYMBOL = Symbol.for("__mc_harness_pi_bootstrap__");
 
@@ -146,6 +146,12 @@ function makeAbortError(signal) {
 }
 
 export function createUnixProxyFetch(socketPath) {
+	const keepAliveAgent = new http.Agent({
+		keepAlive: true,
+		maxSockets: 4,
+		maxFreeSockets: 2,
+		keepAliveMsecs: 30000,
+	});
 	return async function unixProxyFetch(input, init = {}) {
 		const urlString =
 			typeof input === "string"
@@ -213,7 +219,7 @@ export function createUnixProxyFetch(socketPath) {
 					path: `${parsed.pathname}${parsed.search}`,
 					method,
 					headers,
-					agent: false,
+					agent: keepAliveAgent,
 				},
 				(res) => {
 					if (settled) {
@@ -266,7 +272,7 @@ export function createUnixProxyFetch(socketPath) {
 export function registerProxyProvider(pi) {
 	const bootstrap = getBootstrap();
 	if (!bootstrap || !bootstrap.proxy_socket || !bootstrap.proxy_token || !bootstrap.model) {
-		return false;
+		return null;
 	}
 	const model = bootstrap.model;
 	const proxyFetch = createUnixProxyFetch(bootstrap.proxy_socket);
@@ -281,7 +287,29 @@ export function registerProxyProvider(pi) {
 				fetch: proxyFetch,
 			}),
 	});
-	return true;
+	return {
+		model,
+		apiKey: bootstrap.proxy_token,
+		fetchFn: proxyFetch,
+		streamSimple: (targetModel, context, options) =>
+			openAICompletionsApi().streamSimple(targetModel, context, options),
+		normalizeContext,
+	};
+}
+
+const bridgeAgents = new Map();
+function getBridgeAgent(socketPath) {
+	let agent = bridgeAgents.get(socketPath);
+	if (!agent) {
+		agent = new http.Agent({
+			keepAlive: true,
+			maxSockets: 4,
+			maxFreeSockets: 2,
+			keepAliveMsecs: 30000,
+		});
+		bridgeAgents.set(socketPath, agent);
+	}
+	return agent;
 }
 
 export async function callBridge(toolName, args, label = "tool") {
@@ -304,7 +332,7 @@ export async function callBridge(toolName, args, label = "tool") {
 					socketPath,
 					path: "/tool",
 					method: "POST",
-					agent: false,
+					agent: getBridgeAgent(socketPath),
 					headers: {
 						host: "mcbridge.invalid",
 						"content-type": "application/json",

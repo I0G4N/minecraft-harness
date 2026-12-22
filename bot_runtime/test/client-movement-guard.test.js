@@ -189,3 +189,59 @@ test('movement suppression only drops position packets while dead', () => {
   assert.deepEqual(writes.map(item => item.name), ['position', 'look', 'look']);
   guard.uninstall();
 });
+
+test('dimension-change respawn exempts movement suppression while real death suppresses until spawn', async () => {
+  const { EventEmitter } = await import('node:events');
+  const writes = [];
+  const client = new EventEmitter();
+  client.write = (name, params) => { writes.push({ name, params }); return true; };
+  const bot = new EventEmitter();
+  bot.isAlive = true;
+  bot.health = 20;
+  bot._client = client;
+
+  const guard = installDeathMovementSuppression(bot);
+  try {
+    // Dimension transition: server sends respawn WITHOUT prior death event.
+    client.emit('respawn');
+    bot.isAlive = false;
+    bot._client.write('position', { x: 1 });
+    assert.equal(writes.length, 1, 'dimension transition must not suppress position');
+
+    // Real death: death event arms suppression until spawn.
+    bot.emit('spawn');
+    bot.emit('death');
+    bot.isAlive = false;
+    bot._client.write('position', { x: 2 });
+    assert.equal(writes.length, 1, 'real death must suppress position');
+
+    bot.emit('spawn');
+    bot.isAlive = true;
+    bot._client.write('position', { x: 3 });
+    assert.equal(writes.length, 2);
+  } finally {
+    guard.uninstall();
+  }
+});
+
+test('ender dragon multipart sub-IDs (id+1..id+8) resolve and attack cleanly', () => {
+  const { bot, writes } = makeBot();
+  const dragon = { id: 20, name: 'ender_dragon', type: 'mob', position: { x: 10, y: 70, z: 0 } };
+  bot.entities[20] = dragon;
+  const dispose = installAttackGuard(bot);
+  try {
+    for (const subId of [21, 24, 28]) {
+      const part = resolveTrackedEntity(bot, { id: subId });
+      assert.ok(part, `expected part ${subId} to resolve`);
+      assert.equal(part.id, subId);
+      assert.equal(part.name, 'ender_dragon');
+      bot.attack({ id: subId });
+      assert.equal(writes.at(-1).target.id, subId);
+    }
+    // Outside multipart range (+9) or mismatched explicit name must NOT resolve.
+    assert.equal(resolveTrackedEntity(bot, { id: 29 }), null);
+    assert.equal(resolveTrackedEntity(bot, { id: 21, name: 'zombie' }), null);
+  } finally {
+    dispose();
+  }
+});

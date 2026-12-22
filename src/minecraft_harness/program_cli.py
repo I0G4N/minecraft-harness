@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 from urllib.parse import urlparse
@@ -17,6 +18,200 @@ import httpx
 
 _PENDING_STATUSES = frozenset({"queued", "accepted", "running"})
 _DEFAULT_PROGRAM_TIMEOUT_MS = 180000
+_LOCAL_REQUIRE_RE = re.compile(r"""(?<![.\w$])require\s*\(\s*(['"])([^'"\n\r]+)\1\s*\)""")
+_MAX_BUNDLED_MODULES = 64
+
+
+def _is_local_require_specifier(spec: str) -> bool:
+    return spec.startswith(("./", "../", "/workspace/", "/memory/team/", "~/memory/team/"))
+
+
+def _strip_js_comments(code: str) -> str:
+    """Replace // and /* ... */ JS comments with spaces, preserving strings and newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    in_quote: str | None = None
+    while i < n:
+        ch = code[i]
+        if in_quote is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(code[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = code[i + 1]
+            if nxt == "/":
+                out.append("  ")
+                i += 2
+                while i < n and code[i] != "\n":
+                    out.append(" ")
+                    i += 1
+                continue
+            if nxt == "*":
+                out.append("  ")
+                i += 2
+                while i < n:
+                    if code[i] == "*" and i + 1 < n and code[i + 1] == "/":
+                        out.append("  ")
+                        i += 2
+                        break
+                    out.append("\n" if code[i] == "\n" else " ")
+                    i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _allowed_bundle_roots(entry_file: Path) -> tuple[list[Path], Path | None]:
+    roots: list[Path] = []
+    team_root: Path | None = None
+    for candidate in (Path.home() / "memory" / "team", Path("/memory/team")):
+        try:
+            if candidate.exists():
+                resolved = candidate.resolve()
+                if team_root is None:
+                    team_root = resolved
+                if resolved not in roots:
+                    roots.append(resolved)
+        except OSError:
+            continue
+    for candidate in (Path.cwd(), Path("/workspace"), entry_file.parent):
+        try:
+            resolved = candidate.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            continue
+    return roots, team_root
+
+
+def _resolve_local_module_path(
+    spec: str,
+    from_dir: Path,
+    allowed_roots: list[Path],
+    team_root: Path | None,
+) -> Path:
+    if spec.startswith("~/memory/team/"):
+        if team_root is None:
+            raise ValueError(f"local require target unavailable: {spec}")
+        base = team_root / spec[len("~/memory/team/"):]
+    elif spec.startswith("/memory/team/"):
+        if team_root is None:
+            base = Path(spec)
+        else:
+            base = team_root / spec[len("/memory/team/"):]
+    elif spec.startswith("/"):
+        base = Path(spec)
+    else:
+        base = from_dir / spec
+    candidates = [base]
+    if base.suffix == "":
+        candidates.extend([
+            base.with_suffix(".js"),
+            base.with_suffix(".cjs"),
+            base.with_suffix(".json"),
+            base / "index.js",
+        ])
+    elif not base.exists():
+        candidates.append(base / "index.js")
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+            raise ValueError(f"local require escapes allowed workspace/team roots: {spec}")
+        return resolved
+    raise ValueError(f"local require target not found or outside allowed roots: {spec}")
+
+
+def bundle_local_requires(source: str, entry_file: Path, *, max_bytes: int = 524288) -> str:
+    """Inline read-only local JS/JSON `require()` targets from workspace/team roots."""
+    if "require" not in source:
+        return source
+    has_local = any(_is_local_require_specifier(m.group(2)) for m in _LOCAL_REQUIRE_RE.finditer(_strip_js_comments(source)))
+    if not has_local:
+        return source
+
+    entry_resolved = entry_file.resolve()
+    allowed_roots, team_root = _allowed_bundle_roots(entry_resolved)
+    modules: dict[str, dict[str, str]] = {}
+    spec_maps: dict[str, dict[str, str]] = {}
+
+    def scan_file_specs(code: str, from_dir: Path, map_key: str) -> None:
+        mapping: dict[str, str] = {}
+        spec_maps[map_key] = mapping
+        for match in _LOCAL_REQUIRE_RE.finditer(_strip_js_comments(code)):
+            spec = match.group(2)
+            if not _is_local_require_specifier(spec):
+                continue
+            target = _resolve_local_module_path(spec, from_dir, allowed_roots, team_root)
+            mod_id = str(target)
+            mapping[spec] = mod_id
+            if mod_id in modules:
+                continue
+            if len(modules) >= _MAX_BUNDLED_MODULES:
+                raise ValueError(f"too many bundled local modules (max {_MAX_BUNDLED_MODULES})")
+            raw = target.read_bytes()
+            if len(raw) > max_bytes:
+                raise ValueError(f"bundled module exceeds {max_bytes} bytes: {target.name}")
+            text = raw.decode("utf-8")
+            if target.suffix.lower() == ".json":
+                modules[mod_id] = {"kind": "json", "code": text}
+            else:
+                modules[mod_id] = {"kind": "js", "code": text}
+                scan_file_specs(text, target.parent, mod_id)
+
+    entry_key = "__entry__"
+    scan_file_specs(source, entry_resolved.parent, entry_key)
+    if not modules:
+        return source
+
+    entries_js: list[str] = []
+    for mod_id, info in modules.items():
+        if info["kind"] == "json":
+            parsed = json.loads(info["code"])
+            entries_js.append(f"{json.dumps(mod_id)}: function(module){{module.exports={json.dumps(parsed, ensure_ascii=False)};}}")
+        else:
+            entries_js.append(
+                f"{json.dumps(mod_id)}: function(module,exports,require){{\n{info['code']}\n}}"
+            )
+    prologue = (
+        "const __mcOrigRequire = require;\n"
+        f"const __mcSpecMaps = {json.dumps(spec_maps, ensure_ascii=False)};\n"
+        "const __mcModules = {\n" + ",\n".join(entries_js) + "\n};\n"
+        "const __mcCache = Object.create(null);\n"
+        "const __mcLoad = (id) => {\n"
+        "  if (id in __mcCache) return __mcCache[id].exports;\n"
+        "  const mod = { exports: {} };\n"
+        "  __mcCache[id] = mod;\n"
+        "  __mcModules[id](mod, mod.exports, __mcMakeReq(id));\n"
+        "  return mod.exports;\n"
+        "};\n"
+        "const __mcMakeReq = (owner) => (name) => {\n"
+        "  const map = __mcSpecMaps[owner];\n"
+        "  if (map && Object.prototype.hasOwnProperty.call(map, name)) return __mcLoad(map[name]);\n"
+        "  return __mcOrigRequire(name);\n"
+        "};\n"
+        f"return await (async (require) => {{\n{source}\n}})(__mcMakeReq({json.dumps(entry_key)}));\n"
+    )
+    if len(prologue.encode("utf-8")) > max_bytes:
+        raise ValueError(f"bundled program exceeds {max_bytes // 1024} KiB")
+    return prologue
 
 
 def _default_timeout_ms() -> int:
@@ -95,6 +290,8 @@ async def invoke(args):
             if len(raw_source) > 524288:
                 raise ValueError("program exceeds 512 KiB")
             source = raw_source.decode("utf-8")
+            if args.command in {"exec", "submit"}:
+                source = bundle_local_requires(source, args.file)
             request_id = args.request_id or uuid.uuid4().hex
             metadata = await client.get(url.rstrip("/") + f"/v1/sessions/{agent}")
             metadata.raise_for_status()
@@ -111,25 +308,52 @@ async def invoke(args):
             result = response.json()
             if args.command == "submit":
                 return result
-            wait_until = time.monotonic() + wait_ms / 1000.0
-            while result.get("status") in _PENDING_STATUSES:
-                remaining = wait_until - time.monotonic()
-                if remaining <= 0:
-                    return {**result, "wait_expired": True}
-                await asyncio.sleep(min(0.1, remaining))
-                remaining = wait_until - time.monotonic()
-                if remaining <= 0:
-                    return {**result, "wait_expired": True}
+            active_execution_id = result.get("execution_id")
+            loop = asyncio.get_running_loop()
+            current_task = asyncio.current_task()
+            installed_signals = []
+            for sig_name in ("SIGTERM", "SIGINT"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None or current_task is None:
+                    continue
                 try:
-                    async with asyncio.timeout(remaining):
-                        response = await client.get(endpoint + "/" + result["execution_id"])
-                        response.raise_for_status()
-                        result = response.json()
-                except asyncio.TimeoutError:
-                    return {**result, "wait_expired": True}
-                except httpx.HTTPError:
-                    return {**result, "status": "unknown", "request_id": request_id, "reason": "lost status connection; query the same execution_id, do not resubmit"}
-            return result
+                    loop.add_signal_handler(sig, current_task.cancel)
+                    installed_signals.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+            try:
+                wait_until = time.monotonic() + wait_ms / 1000.0
+                while result.get("status") in _PENDING_STATUSES:
+                    remaining = wait_until - time.monotonic()
+                    if remaining <= 0:
+                        return {**result, "wait_expired": True}
+                    await asyncio.sleep(min(0.1, remaining))
+                    remaining = wait_until - time.monotonic()
+                    if remaining <= 0:
+                        return {**result, "wait_expired": True}
+                    try:
+                        async with asyncio.timeout(remaining):
+                            response = await client.get(endpoint + "/" + result["execution_id"])
+                            response.raise_for_status()
+                            result = response.json()
+                    except asyncio.TimeoutError:
+                        return {**result, "wait_expired": True}
+                    except httpx.HTTPError:
+                        return {**result, "status": "unknown", "request_id": request_id, "reason": "lost status connection; query the same execution_id, do not resubmit"}
+                return result
+            except asyncio.CancelledError:
+                if active_execution_id and result.get("status") in _PENDING_STATUSES:
+                    try:
+                        await asyncio.shield(client.post(endpoint + "/" + active_execution_id + "/cancel", json={}, timeout=2.0))
+                    except Exception:
+                        pass
+                raise
+            finally:
+                for sig in installed_signals:
+                    try:
+                        loop.remove_signal_handler(sig)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
         if args.command == "jobs":
             response = await client.get(url.rstrip("/") + f"/v1/sessions/{agent}/jobs")
             response.raise_for_status()
@@ -262,6 +486,8 @@ def main(argv=None):
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if result.get("status") in {"failed", "timed_out", "unknown", "interrupted", "rejected"} else 0
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        return 143
     except (ValueError, OSError, httpx.HTTPError) as exc:
         secret = os.environ.get(args.token_env)
         print(f"mc error: {_format_cli_error(exc, secret=secret)}", file=sys.stderr)

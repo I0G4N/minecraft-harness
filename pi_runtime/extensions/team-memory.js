@@ -24,7 +24,11 @@ export const MAX_PINNED_CHARS = 6000;
 export const MAX_INDEX_FILES = 24;
 export const MAX_CODE_INDEX_FILES = 12;
 export const MAX_CHANGED_HINT_FILES = 5;
-export const MAX_SCAN_ENTRIES = 64;
+export const MAX_SCAN_ENTRIES = 1024;
+export const PINNED_HEAD_CHARS = 2400;
+export const PINNED_TAIL_CHARS = 3400;
+const MAX_PINNED_READ_BYTES = 262144;
+const PINNED_EDGE_READ_BYTES = 131072;
 export const TEAM_SNAPSHOT_START = "<shared-memory-snapshot>";
 export const TEAM_SNAPSHOT_END = "</shared-memory-snapshot>";
 
@@ -156,6 +160,20 @@ export function scanTeamMemoryDir(rootDir) {
 	};
 
 	scanLevel(rootDir, "", 0);
+	if (!result.has(PINNED_FILENAME)) {
+		const pinnedPath = path.join(rootDir, PINNED_FILENAME);
+		try {
+			const lstat = fs.lstatSync(pinnedPath);
+			if (!lstat.isSymbolicLink() && lstat.isFile()) {
+				result.set(PINNED_FILENAME, {
+					size: Number(lstat.size) || 0,
+					mtimeMs: Number(lstat.mtimeMs) || 0,
+				});
+			}
+		} catch (_err) {
+			// PINNED.md absent or unreadable
+		}
+	}
 	return result;
 }
 
@@ -170,16 +188,34 @@ function readPinnedContent(rootDir) {
 	if (lstat.isSymbolicLink() || !lstat.isFile()) {
 		return "";
 	}
-	const maxBytes = MAX_PINNED_CHARS + PINNED_READ_MARGIN_BYTES;
+	const fileSize = Math.max(0, Number(lstat.size) || 0);
 	let fd = -1;
-	let bytesRead = 0;
-	let buffer;
+	let headText = "";
+	let tailText = "";
+	let truncatedByBytes = false;
 	try {
 		fd = fs.openSync(pinnedPath, "r");
-		const targetBytes = Math.min(Math.max(0, lstat.size), maxBytes);
-		buffer = Buffer.alloc(targetBytes);
-		if (targetBytes > 0) {
-			bytesRead = fs.readSync(fd, buffer, 0, targetBytes, 0);
+		if (fileSize <= MAX_PINNED_READ_BYTES) {
+			const buffer = Buffer.alloc(fileSize);
+			const bytesRead = fileSize > 0 ? fs.readSync(fd, buffer, 0, fileSize, 0) : 0;
+			const full = buffer.subarray(0, bytesRead).toString("utf8").replaceAll("\0", "").trim();
+			if (!full) {
+				return "";
+			}
+			if (full.length <= MAX_PINNED_CHARS) {
+				return full;
+			}
+			headText = full.slice(0, PINNED_HEAD_CHARS).trimEnd();
+			tailText = full.slice(-PINNED_TAIL_CHARS).trimStart();
+		} else {
+			truncatedByBytes = true;
+			const headBuf = Buffer.alloc(PINNED_EDGE_READ_BYTES);
+			const headRead = fs.readSync(fd, headBuf, 0, PINNED_EDGE_READ_BYTES, 0);
+			const tailOffset = Math.max(0, fileSize - PINNED_EDGE_READ_BYTES);
+			const tailBuf = Buffer.alloc(PINNED_EDGE_READ_BYTES);
+			const tailRead = fs.readSync(fd, tailBuf, 0, PINNED_EDGE_READ_BYTES, tailOffset);
+			headText = headBuf.subarray(0, headRead).toString("utf8").replaceAll("\0", "").trim().slice(0, PINNED_HEAD_CHARS).trimEnd();
+			tailText = tailBuf.subarray(0, tailRead).toString("utf8").replaceAll("\0", "").trim().slice(-PINNED_TAIL_CHARS).trimStart();
 		}
 	} catch (_err) {
 		return "";
@@ -192,17 +228,17 @@ function readPinnedContent(rootDir) {
 			}
 		}
 	}
-	let text = buffer.subarray(0, bytesRead).toString("utf8").replaceAll("\0", "").trim();
-	if (!text) {
+	if (!headText && !tailText) {
 		return "";
 	}
-	const truncatedByBytes = bytesRead < lstat.size;
-	if (text.length > MAX_PINNED_CHARS || truncatedByBytes) {
-		text =
-			text.slice(0, MAX_PINNED_CHARS).trimEnd() +
-			`\n[... truncated at ${MAX_PINNED_CHARS} chars; read ~/memory/team/${PINNED_FILENAME} for full file ...]`;
+	if (truncatedByBytes || headText.length + tailText.length > 0) {
+		return (
+			`${headText}\n\n` +
+			`[... middle omitted; truncated at ${MAX_PINNED_CHARS} chars; read ~/memory/team/${PINNED_FILENAME} for full file ...]\n\n` +
+			`${tailText}`
+		);
 	}
-	return text;
+	return headText;
 }
 
 /**

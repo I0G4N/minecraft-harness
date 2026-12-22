@@ -5,13 +5,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { instrumentLoopDeadlines } from './loop-guard.mjs';
 import { boundedValue, MAX_IPC_FRAME_BYTES, MAX_SERIALIZED_RESULT_BYTES } from './limits.js';
-import { modulePolicy } from './capabilities.js';
+import { modulePolicy, GAME_MODULES, PAPER_GAME_PACKAGES } from './capabilities.js';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { isPathfinderRejection } from './pathfinder-rejection.js';
 import { quiesceNativeActions } from './native-action-guard.js';
 import { installPhysicsGuard, installVelocityPacketNormalizer, clientState as physicsClientState, stateIsFinite as physicsStateIsFinite, nonfiniteFields as physicsNonfiniteFields, rateLimitDecision } from './physics-guard.js';
 import { installAttackGuard, installDeathMovementSuppression, normalizeAttackGuardMode } from './client-movement-guard.js';
+import { installFindBlocksFix } from './find-blocks-guard.js';
 
 const nativeRequire = createRequire(import.meta.url);
 const config = JSON.parse(process.env.BOT_WORKER_CONFIG);
@@ -116,6 +117,7 @@ let pendingExecutions = []; // execute messages that arrived during reset/startu
 const softResetTimes = [];
 let softResetCount = 0;
 let physicsGuard = null;
+let findBlocksGuardDispose = null;
 let attackGuardDispose = null;
 let deathMovementGuard = null;
 let botListenerDisposers = [];
@@ -323,8 +325,20 @@ function instrumentMethod(target, name) {
   };
 }
 
+function wrapEventArg(arg) {
+  if (!arg || typeof arg !== 'object') return arg;
+  if (arg === bot?.entity || (Number.isInteger(arg.id) && bot?.entities?.[arg.id] === arg)) {
+    return entityView(arg);
+  }
+  if (typeof arg.username === 'string' && bot?.players?.[arg.username] === arg) {
+    return playerView(arg);
+  }
+  return arg;
+}
+
 function instrumentEmitter(target) {
   const on = target.on;
+  const prepend = target.prependListener;
   for (const method of ['on', 'addListener', 'once', 'prependListener', 'prependOnceListener']) {
     const original = target[method];
     target[method] = function (event, listener) {
@@ -332,18 +346,43 @@ function instrumentEmitter(target) {
       if (scope?.closed) throw new Error('Execution has ended');
       if (!scope) return original.call(this, event, listener);
       const wrapped = (...args) => scopes.run(scope, () => {
-        if (!scope.closed) return trackPromise(scope, listener.apply(this, args));
+        if (!scope.closed) return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
       });
       // Register once explicitly to avoid registering wrapper internals twice.
       if (method.includes('Once') || method === 'once') {
         const one = (...args) => { this.removeListener(event, one); scope.listeners = scope.listeners.filter(entry => entry[2] !== one); return wrapped(...args); };
         one.listener = listener;
         scope.listeners.push([this, event, one]);
-        return on.call(this, event, one);
+        const registrar = method === 'prependOnceListener' ? prepend : on;
+        return registrar.call(this, event, one);
       }
       wrapped.listener = listener;
       scope.listeners.push([this, event, wrapped]);
       return original.call(this, event, wrapped);
+    };
+  }
+  const origRemoveListener = target.removeListener;
+  const origOff = target.off;
+  for (const [method, orig] of [['removeListener', origRemoveListener], ['off', origOff]]) {
+    if (typeof orig !== 'function') continue;
+    target[method] = function (event, listener) {
+      const candidateScopes = new Set([...leftoverScopes, ...jobs.values()]);
+      const activeScope = scopes.getStore();
+      if (activeScope) candidateScopes.add(activeScope);
+      if (currentScope) candidateScopes.add(currentScope);
+      let removed = false;
+      for (const s of candidateScopes) {
+        for (let i = s.listeners.length - 1; i >= 0; i -= 1) {
+          const [emitter, ev, registered] = s.listeners[i];
+          if (emitter === this && ev === event && (registered === listener || registered.listener === listener)) {
+            origRemoveListener.call(this, ev, registered);
+            s.listeners.splice(i, 1);
+            removed = true;
+          }
+        }
+      }
+      if (!removed) return orig.call(this, event, listener);
+      return this;
     };
   }
 }
@@ -355,6 +394,11 @@ const arrayViewCache = new WeakMap();
 const entitiesViewCache = new WeakMap();
 const playerViewCache = new WeakMap();
 const playersViewCache = new WeakMap();
+const physicsViewCache = new WeakMap();
+
+const CLONE_MUTATING_VEC3_METHODS = new Set([
+  'floor', 'round', 'add', 'subtract', 'translate', 'multiply', 'divide', 'scale', 'normalize',
+]);
 
 function makeReadOnlyVectorProxy(getVec) {
   const read = () => {
@@ -370,10 +414,16 @@ function makeReadOnlyVectorProxy(getVec) {
       const vector = read();
       if (!vector) return undefined;
       const value = Reflect.get(vector, prop, receiver);
-      // Keep `this` bound to the read-only proxy so pure Vec3 methods
-      // (.distanceTo, .offset, .clone, .floored) work on live coordinates while
-      // mutating methods (.set, .add, .floor) hit the `set` trap and fail safely.
-      if (typeof value === 'function') {
+      if (typeof value === 'function' && prop !== 'constructor') {
+        if (CLONE_MUTATING_VEC3_METHODS.has(prop) && typeof vector.clone === 'function') {
+          return function (...args) {
+            const cloned = vector.clone();
+            return cloned[prop](...args);
+          };
+        }
+        // Keep `this` bound to the read-only proxy so pure Vec3 methods
+        // (.distanceTo, .offset, .clone, .floored) work on live coordinates while
+        // in-place setters (.set, .update) hit the `set` trap and fail safely.
         return function (...args) { return value.apply(receiver, args); };
       }
       return value;
@@ -430,7 +480,7 @@ function readOnlyArrayView(arr) {
   proxy = new Proxy(arr, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
-      if (typeof value === 'function') {
+      if (typeof value === 'function' && prop !== 'constructor') {
         return function (...args) { return value.apply(receiver, args); };
       }
       return value;
@@ -450,6 +500,33 @@ function readOnlyArrayView(arr) {
   return proxy;
 }
 
+function readOnlyPhysicsView(physics) {
+  if (!physics || typeof physics !== 'object') return physics;
+  let proxy = physicsViewCache.get(physics);
+  if (proxy) return proxy;
+  proxy = new Proxy(physics, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value === 'function' && prop !== 'constructor') {
+        return value.bind(target);
+      }
+      return value;
+    },
+    set() { return false; },
+    defineProperty() { return false; },
+    deleteProperty() { return false; },
+    setPrototypeOf() { return false; },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (!desc) return undefined;
+      if (!desc.configurable && !desc.writable) return desc;
+      return { ...desc, configurable: true, writable: false };
+    },
+  });
+  physicsViewCache.set(physics, proxy);
+  return proxy;
+}
+
 function entityView(entity) {
   if (!entity || typeof entity !== 'object') return entity;
   if (proxyToRealEntity.has(entity)) return entity;
@@ -461,7 +538,7 @@ function entityView(entity) {
       if (prop === 'metadata' && Array.isArray(target.metadata)) return readOnlyArrayView(target.metadata);
       if (prop === 'vehicle') return entityView(target.vehicle);
       const value = Reflect.get(target, prop, receiver);
-      if (typeof value === 'function') {
+      if (typeof value === 'function' && prop !== 'constructor') {
         return function (...args) { return value.apply(receiver, args); };
       }
       return value;
@@ -588,7 +665,29 @@ function assertFiniteGoalCoordinates(goal) {
   }
 }
 
+function toHostRegExp(val) {
+  if (val && typeof val === 'object' && !(val instanceof RegExp) && Object.prototype.toString.call(val) === '[object RegExp]') {
+    return new RegExp(val.source, val.flags);
+  }
+  return val;
+}
+
+function formatReason(reason) {
+  if (reason === null || reason === undefined) return '';
+  if (typeof reason === 'string') return reason;
+  if (typeof reason === 'object') {
+    try { return JSON.stringify(reason); } catch {}
+  }
+  return String(reason);
+}
+
 function makeAgentFacingBot(getReal) {
+  const CORE_PROTECTED_METHODS = new Set([
+    'on', 'once', 'addListener', 'prependListener', 'prependOnceListener',
+    'off', 'removeListener', 'removeAllListeners', 'emit',
+    'chat', 'attack', 'look', 'lookAt', 'quit', 'end',
+    'findBlocks', 'findBlock', 'blockAt', 'nearestEntity', 'entityAtCursor', 'pathfinder',
+  ]);
   // `bot._client` exposes the raw protocol object.  Model-generated programs
   // have used it to monkey-patch sock.write/splitter.push and to change the
   // compression threshold, which corrupts the Minecraft stream for the whole
@@ -601,11 +700,11 @@ function makeAgentFacingBot(getReal) {
   let pathfinderTarget = null;
   let pathfinderProxy = null;
   const chatWarnLogger = scopedLogger();
-  const MAX_OUTGOING_CHAT_CHARS = 200;
-  const hidden = new Set(['_client', 'client', 'creative', '_events', '_socket', 'physics']);
-  const readonly = new Set(['physicsEnabled']);
+  const MAX_OUTGOING_CHAT_CHARS = 256;
+  const hidden = new Set(['_client', 'client', 'creative', '_events', '_socket']);
+  const readonly = new Set(['physicsEnabled', 'physics']);
   const snapshotProps = new Set(['entity', 'entities', 'players']);
-  const protectedProps = new Set([...hidden, ...readonly, ...snapshotProps]);
+  const protectedProps = new Set([...hidden, ...readonly, ...snapshotProps, ...CORE_PROTECTED_METHODS]);
   const current = () => {
     try { return typeof getReal === 'function' ? getReal() : getReal; } catch { return null; }
   };
@@ -636,6 +735,39 @@ function makeAgentFacingBot(getReal) {
       if (prop === 'entity') return entityView(real.entity);
       if (prop === 'entities') return entitiesView(real.entities);
       if (prop === 'players') return playersView(real.players);
+      if (prop === 'physics') return readOnlyPhysicsView(real.physics);
+      if (prop === 'removeAllListeners') return (event) => {
+        const allScopes = new Set([...leftoverScopes, ...jobs.values()]);
+        if (currentScope) allScopes.add(currentScope);
+        for (const s of allScopes) {
+          for (let i = s.listeners.length - 1; i >= 0; i -= 1) {
+            const [emitter, ev, fn] = s.listeners[i];
+            if (emitter === real && (event === undefined || ev === event)) {
+              try { real.removeListener(ev, fn); } catch {}
+              s.listeners.splice(i, 1);
+            }
+          }
+        }
+        return proxy;
+      };
+      if (prop === 'addChatPattern' && typeof real.addChatPattern === 'function') return (name, pattern, options) => (
+        real.addChatPattern(name, toHostRegExp(pattern), options)
+      );
+      if (prop === 'addChatPatternSet' && typeof real.addChatPatternSet === 'function') return (name, patterns, options) => (
+        real.addChatPatternSet(name, Array.isArray(patterns) ? patterns.map(toHostRegExp) : toHostRegExp(patterns), options)
+      );
+      if (prop === 'awaitMessage' && typeof real.awaitMessage === 'function') return (...args) => (
+        real.awaitMessage(...args.map(toHostRegExp))
+      );
+      if (prop === 'findPlayer' && typeof real.findPlayer === 'function') return (filter) => {
+        const normalized = typeof filter === 'function' ? p => filter(playerView(p)) : toHostRegExp(filter);
+        return playerView(real.findPlayer(normalized));
+      };
+      if (prop === 'findPlayers' && typeof real.findPlayers === 'function') return (filter) => {
+        const normalized = typeof filter === 'function' ? p => filter(playerView(p)) : toHostRegExp(filter);
+        const found = real.findPlayers(normalized);
+        return Array.isArray(found) ? found.map(playerView) : found;
+      };
       if (prop === 'nearestEntity') return (match) => {
         if (typeof real.nearestEntity !== 'function') return undefined;
         if (typeof match === 'function') {
@@ -703,6 +835,9 @@ function makeAgentFacingBot(getReal) {
         }
         if (prop === 'players') {
           return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: playersView(real.players) };
+        }
+        if (prop === 'physics') {
+          return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: readOnlyPhysicsView(real.physics) };
         }
         if (prop === 'pathfinder' && real.pathfinder) {
           return { configurable: true, enumerable: Boolean(descriptor.enumerable), writable: false, value: getPathfinderProxy(real) };
@@ -846,7 +981,7 @@ function waitForSpawn(client, timeoutMs = SPAWN_TIMEOUT_MS) {
     };
     const onSpawn = () => finish(resolve);
     const onError = error => finish(reject, error);
-    const onKicked = reason => finish(reject, new Error('Kicked: ' + String(reason)));
+    const onKicked = reason => finish(reject, new Error('Kicked: ' + formatReason(reason)));
     const onEnd = reason => finish(reject, new Error('Connection ended before spawn: ' + String(reason)));
     const timer = setTimeout(
       () => finish(reject, new Error('Bot spawn timed out after ' + timeoutMs + ' ms')),
@@ -886,6 +1021,7 @@ function detachBotListeners() {
     try { dispose(); } catch {}
   }
   if (physicsGuard) { try { physicsGuard.uninstall(); } catch {} physicsGuard = null; }
+  if (findBlocksGuardDispose) { try { findBlocksGuardDispose(); } catch {} findBlocksGuardDispose = null; }
   if (attackGuardDispose) { try { attackGuardDispose(); } catch {} attackGuardDispose = null; }
   if (deathMovementGuard) { try { deathMovementGuard.uninstall(); } catch {} deathMovementGuard = null; }
   if (viewer?.detach) { try { viewer.detach(); } catch {} }
@@ -958,6 +1094,11 @@ function installBot(client) {
       stderrEvidence('PHYSICS_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 500) });
     }
   }
+  try {
+    findBlocksGuardDispose = installFindBlocksFix(client);
+  } catch (error) {
+    stderrEvidence('FIND_BLOCKS_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 300) });
+  }
   const emitterMethods = new Set(['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'off', 'removeListener', 'removeAllListeners', 'emit']);
   try {
     for (const name of Object.keys(client)) if (!emitterMethods.has(name)) instrumentMethod(client, name);
@@ -980,7 +1121,7 @@ function installBot(client) {
   });
   addBotListener(client, 'kicked', reason => {
     if (intentionalBotQuit || resetState) return;
-    softReset('bot_disconnected', { reason: 'kicked', detail: String(reason ?? '').slice(0, 500) });
+    softReset('bot_disconnected', { reason: 'kicked', detail: formatReason(reason).slice(0, 500) });
   });
   if (config.chatDelivery === 'program_output') {
     const selfName = String(client.username || config.username || '');
@@ -1336,9 +1477,76 @@ function setupViewer() {
   let viewerVersion = null;
   let repaintTimer = null;
   let dirtyChunkFlushTimer = null;
+  let chunkDrainTimer = null;
+  const pendingViewerChunkKeys = new Set();
   const dirtyViewerChunks = new Set();
   const viewerEntityAt = new Map();
   const knownItemEntities = new Set();
+
+  function clearChunkDrainTimer() {
+    if (chunkDrainTimer) { clearTimeout(chunkDrainTimer); chunkDrainTimer = null; }
+  }
+  function drainViewerChunks() {
+    chunkDrainTimer = null;
+    if (viewerStopping || !pendingViewerChunkKeys.size) return;
+    let keys = [...pendingViewerChunkKeys];
+    if (keys.length > 16 && bot?.entity?.position) {
+      const pcx = Math.floor(bot.entity.position.x / 16);
+      const pcz = Math.floor(bot.entity.position.z / 16);
+      const maxDistSq = (viewDistance + 3) * (viewDistance + 3);
+      const scored = [];
+      for (const key of keys) {
+        const [cx, cz] = key.split(',').map(Number);
+        if (!Number.isInteger(cx) || !Number.isInteger(cz)) {
+          pendingViewerChunkKeys.delete(key);
+          continue;
+        }
+        const dx = cx - pcx;
+        const dz = cz - pcz;
+        const dSq = dx * dx + dz * dz;
+        if (dSq > maxDistSq) {
+          pendingViewerChunkKeys.delete(key);
+          continue;
+        }
+        scored.push([dSq, key]);
+      }
+      scored.sort((a, b) => a[0] - b[0]);
+      keys = scored.map(item => item[1]);
+    }
+    const batch = keys.slice(0, 2);
+    for (const key of batch) {
+      pendingViewerChunkKeys.delete(key);
+      const [cx, cz] = key.split(',').map(Number);
+      if (!Number.isInteger(cx) || !Number.isInteger(cz)) continue;
+      try {
+        const column = bot?.world?.getColumn?.(cx, cz)
+          ?? bot?.world?.getColumnAt?.({ x: cx * 16, y: 0, z: cz * 16 });
+        if (!column || typeof column.toJson !== 'function') continue;
+        const json = column.toJson();
+        viewerChunks.set(key, json);
+        if (viewerChunks.size > 1024) viewerChunks.delete(viewerChunks.keys().next().value);
+        viewerSend({ type: 'chunk', x: cx, z: cz, json });
+      } catch (error) {
+        process.stderr.write(`viewer chunk capture failed: ${String(error?.message ?? error).slice(0, 300)}\n`);
+      }
+    }
+    if (pendingViewerChunkKeys.size > 0 && !viewerStopping) {
+      chunkDrainTimer = setTimeout(drainViewerChunks, 15);
+      chunkDrainTimer.unref?.();
+    }
+  }
+  function enqueueViewerChunkKey(cx, cz) {
+    if (!Number.isInteger(cx) || !Number.isInteger(cz)) return;
+    const key = `${cx},${cz}`;
+    pendingViewerChunkKeys.add(key);
+    while (pendingViewerChunkKeys.size > 512) {
+      pendingViewerChunkKeys.delete(pendingViewerChunkKeys.values().next().value);
+    }
+    if (!chunkDrainTimer && !viewerStopping) {
+      chunkDrainTimer = setTimeout(drainViewerChunks, 15);
+      chunkDrainTimer.unref?.();
+    }
+  }
 
   function resolveDroppedItemName(entity) {
     if (!entity || (entity.name !== 'item' && entity.name !== 'Item' && entity.name !== 'item_stack')) return null;
@@ -1374,15 +1582,8 @@ function setupViewer() {
     viewerAllEntities();
   }
   function viewerChunk(pos) {
-    try {
-      const column = bot?.world?.getColumnAt(pos);
-      if (!column || typeof column.toJson !== 'function') return;
-      const x = Math.floor(pos.x / 16), z = Math.floor(pos.z / 16);
-      const json = column.toJson();
-      viewerChunks.set(`${x},${z}`, json);
-      if (viewerChunks.size > 1024) viewerChunks.delete(viewerChunks.keys().next().value);
-      viewerSend({ type: 'chunk', x, z, json });
-    } catch (error) { process.stderr.write(`viewer chunk capture failed: ${String(error?.message ?? error).slice(0, 300)}\n`); }
+    if (!pos) return;
+    enqueueViewerChunkKey(Math.floor(pos.x / 16), Math.floor(pos.z / 16));
   }
   function viewerAllChunks() {
     try {
@@ -1391,7 +1592,7 @@ function setupViewer() {
         if (!column || typeof column.toJson !== 'function') continue;
         const [x, z] = String(key).split(',').map(Number);
         if (!Number.isInteger(x) || !Number.isInteger(z)) continue;
-        viewerChunks.set(`${x},${z}`, column.toJson());
+        enqueueViewerChunkKey(x, z);
       }
     } catch (error) { process.stderr.write(`viewer snapshot failed: ${String(error?.message ?? error).slice(0, 300)}\n`); }
   }
@@ -1482,13 +1683,7 @@ function setupViewer() {
     for (const key of pending) {
       const [cx, cz] = key.split(',').map(Number);
       if (!Number.isInteger(cx) || !Number.isInteger(cz)) continue;
-      try {
-        const column = bot?.world?.getColumn?.(cx, cz)
-          ?? bot?.world?.getColumnAt?.({ x: cx * 16, y: 0, z: cz * 16 });
-        if (!column || typeof column.toJson !== 'function') continue;
-        viewerChunks.set(key, column.toJson());
-        if (viewerChunks.size > 1024) viewerChunks.delete(viewerChunks.keys().next().value);
-      } catch { /* best-effort snapshot refresh */ }
+      enqueueViewerChunkKey(cx, cz);
     }
   }
   function viewerBlockUpdate(oldBlock, newBlock) {
@@ -1557,6 +1752,8 @@ function setupViewer() {
     for (const dispose of viewerClientDisposers.splice(0)) {
       try { dispose(); } catch {}
     }
+    pendingViewerChunkKeys.clear();
+    clearChunkDrainTimer();
   }
   function viewerStop() {
     viewerStopping = true;
@@ -1880,8 +2077,16 @@ if (config.paperSingleProgram !== true) {
   });
 }
 const mcWindowCheck = () => {
+  if (!currentScope) return;
   const active = scopes.getStore();
-  if (!active || active !== currentScope || active.aborted) return;
+  if (!active) return;
+  if (active.cancelled && config.paperSingleProgram === true) {
+    const error = new Error('Cancelled by caller');
+    error.name = 'CancelledError';
+    error.code = 'ERR_EXECUTION_CANCELLED';
+    throw error;
+  }
+  if (active !== currentScope || active.aborted) return;
   if (active.checkDeadline && performance.now() > active.checkDeadline) {
     const error = new Error('Program exceeded its deadline inside a loop');
     error.name = 'TimeoutError';
@@ -1924,8 +2129,21 @@ function hooksIntact() {
 }
 // vm is used for persistent JavaScript globals, never as a security boundary.
 const allowedModules = new Set(modulePolicy(config.lifecycle).allowed);
+const subpathAllowedPackages = new Set([
+  ...GAME_MODULES,
+  ...(config.lifecycle === 'paper_aligned' ? ['mineflayer', ...PAPER_GAME_PACKAGES] : []),
+]);
+const SUBPATH_MODULE_RE = /^[a-z0-9._-]+\/[a-zA-Z0-9._\/-]+$/;
 const requireAllowed = (name) => {
-  if (!allowedModules.has(name)) throw new Error(`Module is not enabled: ${name}`);
+  if (!allowedModules.has(name)) {
+    const isSafeSubpath = typeof name === 'string'
+      && SUBPATH_MODULE_RE.test(name)
+      && !name.includes('\\')
+      && !name.includes('\0')
+      && !name.split('/').includes('..')
+      && subpathAllowedPackages.has(name.split('/')[0]);
+    if (!isSafeSubpath) throw new Error(`Module is not enabled: ${name}`);
+  }
   const loaded = nativeRequire(name);
   if (name === 'fs' || name === 'node:fs') return readOnlyFs(loaded);
   if (name === 'fs/promises' || name === 'node:fs/promises') return readOnlyFs(loaded);
@@ -2150,7 +2368,25 @@ process.on('message', (message) => {
       failQueuedExecution(queued, 'Program cancelled before it started', 'CancelledError');
       return;
     }
-    if (currentScope?.id === message.execution_id) currentScope.cancelled = true;
+    if (currentScope?.id === message.execution_id) {
+      const scope = currentScope;
+      scope.cancelled = true;
+      if (config.paperSingleProgram === true && leftoverPolicy) {
+        scopes.run(undefined, () => {
+          for (const [name, owner] of controlOwners) if (owner === scope) {
+            try { bot?.setControlState?.(name, false); } catch {}
+            controlOwners.delete(name);
+          }
+          if (goalOwner === scope) {
+            try { bot?.pathfinder?.setGoal?.(null); } catch {}
+            goalOwner = null;
+          }
+        });
+        scope.aborted = true;
+        completeScope(scope, null, { name: 'CancelledError', message: 'Cancelled by caller' }, false, { forceNeedsReset: false, resetReason: 'cancelled' });
+        drainPendingExecutions();
+      }
+    }
     return;
   }
   if (message.type === 'cancel_job') {

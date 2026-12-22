@@ -21,6 +21,8 @@
 import * as acorn from './vendor/acorn.mjs';
 
 const CHECK = '__mcWindowCheck';
+const TICKS_VAR = '__mcLoopGuardTicks';
+const DEFAULT_STRIDE = 64;
 const WRAP_PREFIX = '(async function(){\n';
 const WRAP_SUFFIX = '\n})';
 const LOOP_TYPES = new Set([
@@ -36,15 +38,24 @@ function parseWrapped(source) {
 }
 
 // Collect `{at, text}` edits in source coordinates. Never mutates the AST.
-function collectEdits(ast, sourceLength) {
+function collectEdits(ast, sourceLength, { stride = DEFAULT_STRIDE } = {}) {
   const edits = [];
   let invalid = null;
+  const checkStmt = stride > 1
+    ? `if(((${TICKS_VAR}=(${TICKS_VAR}|0)+1)&${stride - 1})===1)${CHECK}();`
+    : `${CHECK}();`;
   function fail(reason) { if (!invalid) invalid = reason; }
-  function walk(node) {
+  function walk(node, inFinalizer = false) {
     if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) { for (const child of node) walk(child); return; }
+    if (Array.isArray(node)) { for (const child of node) walk(child, inFinalizer); return; }
     if (typeof node.type !== 'string') return;
-    if (LOOP_TYPES.has(node.type)) {
+    if (node.type === 'TryStatement') {
+      if (node.block) walk(node.block, inFinalizer);
+      if (node.handler) walk(node.handler, inFinalizer);
+      if (node.finalizer) walk(node.finalizer, true);
+      return;
+    }
+    if (!inFinalizer && LOOP_TYPES.has(node.type)) {
       const body = node.body;
       if (!body || typeof body !== 'object') {
         fail('missing-loop-body');
@@ -55,11 +66,11 @@ function collectEdits(ast, sourceLength) {
         const end = body.end - WRAP_PREFIX.length;
         if (body.type === 'BlockStatement') {
           // Insert immediately after the opening `{` of the body block.
-          edits.push({ at: start + 1, kind: 'check', text: CHECK + '();' });
+          edits.push({ at: start + 1, kind: 'check', text: checkStmt });
         } else {
           // Wrap a single-statement or empty body so the check is a statement:
           // `for (...)` + `{CHECK; original-statement}`.
-          edits.push({ at: start, kind: 'wrap-open', text: '{' + CHECK + '();' });
+          edits.push({ at: start, kind: 'wrap-open', text: '{' + checkStmt });
           edits.push({ at: end, kind: 'wrap-close', text: '}' });
         }
       }
@@ -67,10 +78,10 @@ function collectEdits(ast, sourceLength) {
     for (const key of Object.keys(node)) {
       if (key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
       const value = node[key];
-      if (value && typeof value === 'object') walk(value);
+      if (value && typeof value === 'object') walk(value, inFinalizer);
     }
   }
-  walk(ast);
+  walk(ast, false);
   for (const edit of edits) {
     if (!Number.isInteger(edit.at) || edit.at < 0 || edit.at > sourceLength) {
       fail('invalid-edit-offset');
@@ -130,10 +141,18 @@ export function instrumentLoopDeadlines(source, options = {}) {
     return fallback('original-parse-error');
   }
   try {
-    const { edits, invalid } = collectEdits(ast, source.length);
+    const requestedStride = typeof options === 'object' && options && Number.isInteger(options.stride)
+      ? options.stride : DEFAULT_STRIDE;
+    const isPowerOfTwo = requestedStride >= 1 && (requestedStride & (requestedStride - 1)) === 0;
+    let stride = isPowerOfTwo ? requestedStride : DEFAULT_STRIDE;
+    if (stride > 1 && source.includes(TICKS_VAR)) stride = 1;
+    const { edits, invalid } = collectEdits(ast, source.length, { stride });
     if (invalid) return fallback(invalid);
     if (!edits.length) return source;
-    const output = applyEdits(source, edits);
+    let output = applyEdits(source, edits);
+    if (stride > 1) {
+      output += `\nvar ${TICKS_VAR}=0;`;
+    }
     try {
       parseWrapped(output);
     } catch {

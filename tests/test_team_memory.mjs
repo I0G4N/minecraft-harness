@@ -522,3 +522,34 @@ test("skips staging filenames while keeping new.md, and suppresses python3 hered
 		}
 	});
 });
+
+test("scanTeamMemoryDir scans >80 files keeping PINNED.md & newest, and preserves head+tail of long PINNED.md", () => {
+	withTempDir((root) => {
+		for (let i = 0; i < 80; i += 1) {
+			const name = `a_${String(i).padStart(2, "0")}.md`;
+			const filePath = path.join(root, name);
+			fs.writeFileSync(filePath, `old ${i}`);
+			const oldDate = new Date(Date.now() - 3600_000 - (80 - i) * 1000);
+			fs.utimesSync(filePath, oldDate, oldDate);
+		}
+		const newest = path.join(root, "z_newest.md");
+		fs.writeFileSync(newest, "latest note");
+		const pinnedText =
+			"HEAD_MARKER_START\n" +
+			"middle line\n".repeat(700) +
+			"\nTAIL_MARKER_RECENT_UPDATE";
+		fs.writeFileSync(path.join(root, PINNED_FILENAME), pinnedText, "utf8");
+
+		const scanned = scanTeamMemoryDir(root);
+		assert.ok(scanned.has(PINNED_FILENAME));
+		assert.ok(scanned.has("z_newest.md"));
+		assert.equal(scanned.size, 82);
+
+		const snap = buildTeamMemorySnapshot(root);
+		assert.ok(snap.includes("PINNED.md"));
+		assert.ok(snap.includes("z_newest.md"));
+		assert.ok(snap.includes("HEAD_MARKER_START"));
+		assert.ok(snap.includes("TAIL_MARKER_RECENT_UPDATE"));
+		assert.ok(snap.includes("truncated at 6000 chars"));
+	});
+});

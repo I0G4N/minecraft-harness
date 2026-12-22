@@ -106,6 +106,42 @@ class ProgramCliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "queued")
         self.assertEqual(result["execution_id"], "still-queued")
 
+    async def test_cancelled_exec_sends_best_effort_cancel(self):
+        cancelled_paths = []
+        polling_started = asyncio.Event()
+
+        async def handle(request):
+            if request.url.path.endswith("/sessions/alice"):
+                return httpx.Response(200, json={"run_id": "run", "world_epoch": 1})
+            if request.method == "POST" and request.url.path.endswith("/programs"):
+                return httpx.Response(202, json={"status": "running", "execution_id": "exec-cancel-1"})
+            if request.method == "POST" and request.url.path.endswith("/programs/exec-cancel-1/cancel"):
+                cancelled_paths.append(request.url.path)
+                return httpx.Response(200, json={"status": "cancelled"})
+            polling_started.set()
+            await asyncio.sleep(5)
+            return httpx.Response(200, json={"status": "running", "execution_id": "exec-cancel-1"})
+
+        original = httpx.AsyncClient
+        def client(**kwargs):
+            return original(**kwargs, transport=httpx.MockTransport(handle))
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "action.js"
+            source.write_text("return 1")
+            args = argparse.Namespace(
+                url="http://runtime.test", agent="alice", token_env="TEST_PLAYER_TOKEN",
+                command="exec", file=source, request_id="req-cancel", timeout_ms=60000, wait_ms=5000,
+            )
+            with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": "tok"}), \
+                 patch("minecraft_harness.program_cli.httpx.AsyncClient", client):
+                task = asyncio.create_task(invoke(args))
+                await asyncio.wait_for(polling_started.wait(), timeout=2.0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(cancelled_paths, ["/v1/sessions/alice/programs/exec-cancel-1/cancel"])
+
 
 class RenderProgramTextTests(unittest.TestCase):
     """The paper text output keeps a bounded source location for errors.
@@ -257,3 +293,76 @@ class RenderProgramTextTests(unittest.TestCase):
             self.assertEqual(_default_timeout_ms(), 180000)
         with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "0"}, clear=False):
             self.assertEqual(_default_timeout_ms(), 180000)
+
+    def test_bundle_local_requires_handles_relative_json_cycles_and_blocks_escape(self):
+        from minecraft_harness.program_cli import bundle_local_requires
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "helper.js"
+            helper.write_text("const cfg = require('./cfg.json'); module.exports = { v: cfg.v + 1 };\n", encoding="utf-8")
+            (root / "cfg.json").write_text('{"v": 41}\n', encoding="utf-8")
+            # Cycle check
+            (root / "a.js").write_text("require('./b.js'); module.exports = 1;\n", encoding="utf-8")
+            (root / "b.js").write_text("require('./a.js'); module.exports = 2;\n", encoding="utf-8")
+
+            # No local requires -> byte-for-byte unchanged
+            plain = "const fs = require('fs'); return 1;"
+            entry = root / "main.js"
+            self.assertEqual(bundle_local_requires(plain, entry), plain)
+
+            # Bundles helper + json + cycles cleanly
+            src = "const h = require('./helper'); require('./a'); return h.v;"
+            bundled = bundle_local_requires(src, entry)
+            self.assertIn("__mcOrigRequire", bundled)
+            self.assertIn('"v": 41', bundled)
+            self.assertIn("return await (async (require) => {", bundled)
+
+            # Reject path escape outside workspace/team roots
+            escape_src = "return require('../../../../etc/passwd');"
+            with self.assertRaises(ValueError):
+                bundle_local_requires(escape_src, entry)
+
+    def test_bundle_local_requires_ignores_commented_out_requires(self):
+        from minecraft_harness.program_cli import bundle_local_requires
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sub.js").write_text("module.exports = 'from-sub';\n", encoding="utf-8")
+            (root / "helper.js").write_text(
+                "// const old = require('./deleted.js');\n"
+                "/* require('./also-missing.js') */\n"
+                "const url = \"http://example.com\"; const sub = require('./sub.js');\n"
+                "module.exports = { ok: true, url, sub };\n",
+                encoding="utf-8",
+            )
+            entry = root / "main.js"
+            only_comments = (
+                "// require('./missing1.js');\n"
+                "/* require('./missing2.js'); */\n"
+                "return 1;\n"
+            )
+            self.assertEqual(bundle_local_requires(only_comments, entry), only_comments)
+
+            active_src = (
+                "// require('./missing-in-entry.js');\n"
+                "/* const x = require('./block-missing.js'); */\n"
+                "const h = require('./helper');\n"
+                "return h.ok;\n"
+            )
+            bundled = bundle_local_requires(active_src, entry)
+            self.assertIn("__mcOrigRequire", bundled)
+            self.assertIn("module.exports = { ok: true, url, sub }", bundled)
+            self.assertIn("from-sub", bundled)
+
+    def test_workspaces_documentation_recovers_case_insensitive_readme_and_doc_api(self):
+        from minecraft_harness.workspaces import WorkspaceProvisioner
+
+        with tempfile.TemporaryDirectory() as directory:
+            mgr = WorkspaceProvisioner({"network": "none"}, directory, run_id="test-run")
+            doc_dir = mgr._documentation()
+            manifest = json.loads((doc_dir / "manifest.json").read_text(encoding="utf-8"))
+            paths = {item["path"].lower() for item in manifest}
+            self.assertIn("mineflayer-pathfinder/readme.md", paths)
+            self.assertIn("minecraft-data/doc/api.md", paths)
+            self.assertTrue(any(p.startswith("prismarine-chunk/") for p in paths))

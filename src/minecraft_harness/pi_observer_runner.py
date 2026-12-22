@@ -720,6 +720,7 @@ def prepare_observer(environment: _pi.PiEnvironment,
             spec.pi_context_window,
             max_output_tokens=int(spec.pi_model.get("max_output_tokens", 4096)),
             compaction_trigger_tokens=spec.pi_compaction_trigger_tokens,
+            max_retries=spec.pi_model.get("max_retries"),
         )
         _pi._write_private(paths.system_prompt_path, system_prompt)
         prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()

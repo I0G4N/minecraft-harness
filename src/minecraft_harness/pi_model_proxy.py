@@ -601,6 +601,8 @@ class _SSECapture:
         self.done = False
         self._content: list[str] = []
         self._content_chars = 0
+        self._reasoning: list[str] = []
+        self._reasoning_chars = 0
         self._tool_calls: dict[int, dict[str, Any]] = {}
         self._tool_call_chars = 0
         self._server_tool_calls: list[Any] = []
@@ -668,6 +670,13 @@ class _SSECapture:
                 self._content_chars += len(content)
                 if self._content_chars > MAX_CAPTURE_CHARS:
                     self.truncated = True
+            reasoning = delta.get("reasoning_content")
+            if not isinstance(reasoning, str) or not reasoning:
+                reasoning = delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning and self._reasoning_chars < MAX_CAPTURE_CHARS:
+                remaining = MAX_CAPTURE_CHARS - self._reasoning_chars
+                self._reasoning.append(reasoning[:remaining])
+                self._reasoning_chars += min(len(reasoning), remaining)
             tool_calls = delta.get("tool_calls")
             if isinstance(tool_calls, list):
                 for call in tool_calls:
@@ -731,6 +740,8 @@ class _SSECapture:
             "chunks": self.chunks,
             "truncated": bool(self.truncated or self._server_truncated),
         }
+        if self._reasoning:
+            result["reasoning_content"] = "".join(self._reasoning)[:MAX_CAPTURE_CHARS]
         if self._server_tool_calls:
             result["server_tool_calls"] = self._server_tool_calls
         if self._annotations:
@@ -1088,10 +1099,49 @@ class PiModelProxy:
             # finally block and no response can be delivered.
             return
 
-    def _build_upstream_body(self, body: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _is_compaction_request(body: dict[str, Any]) -> bool:
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return False
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") not in {"system", "developer"}:
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = " ".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+                )
+            else:
+                text = ""
+            if "context summarization assistant" in text.lower():
+                return True
+        return False
+
+    def _build_upstream_body(self, body: dict[str, Any], *, is_compaction: bool = False) -> dict[str, Any]:
         """Apply operator-configured extra_body defaults without clobbering protocol keys."""
         upstream_body = dict(body)
         extra_body = self.model.get("extra_body")
+        if is_compaction:
+            upstream_body.pop("reasoning_effort", None)
+            if isinstance(extra_body, dict):
+                for key, value in extra_body.items():
+                    if not isinstance(key, str) or key in _PROTECTED_UPSTREAM_KEYS:
+                        continue
+                    if key == "reasoning_effort":
+                        continue
+                    if key == "thinking":
+                        upstream_body["thinking"] = {"type": "disabled"}
+                        continue
+                    upstream_body[key] = copy.deepcopy(value)
+            elif "thinking" in upstream_body:
+                upstream_body["thinking"] = {"type": "disabled"}
+            upstream_body["model"] = self.model_id
+            return upstream_body
         if isinstance(extra_body, dict):
             for key, value in extra_body.items():
                 if isinstance(key, str) and key not in _PROTECTED_UPSTREAM_KEYS:
@@ -1184,6 +1234,11 @@ class PiModelProxy:
 
         turn = self._next_turn()
         started = time.monotonic()
+        is_compaction = (
+            str(handler.headers.get("x-mc-request-purpose", "")).strip().lower() == "compaction"
+            or self._is_compaction_request(body)
+        )
+        effective_purpose = "compaction" if is_compaction else self.purpose
         usage: dict[str, Any] = dict(ZERO_USAGE)
         response_document: dict[str, Any] | None = None
         sent = False
@@ -1193,14 +1248,14 @@ class PiModelProxy:
         upstream_error_status: int | None = None
         upstream_error_excerpt = ""
         try:
-            upstream_body = self._build_upstream_body(body)
+            upstream_body = self._build_upstream_body(body, is_compaction=is_compaction)
             # 3. Durable request evidence before invoking the provider. A ledger
             #    failure is fail-closed: never spend budget without the record.
             try:
                 request_ref = self._put_artifact(upstream_body, MAX_REQUEST_ARTIFACT_BYTES,
                                                  kind="model_request")
                 self._append("model_request", {
-                    "turn": turn, "request_ref": request_ref, "purpose": self.purpose,
+                    "turn": turn, "request_ref": request_ref, "purpose": effective_purpose,
                     "role": self.role, "reservation_id": reservation, "runtime": "pi"})
             except Exception:
                 self._note_ledger_error()
@@ -1341,7 +1396,7 @@ class PiModelProxy:
                                                       kind="model_response")
                     self._append("model_response", {
                         "turn": turn, "response_ref": response_ref, "usage": settle_usage,
-                        "latency_ms": round(latency_ms, 3), "purpose": self.purpose,
+                        "latency_ms": round(latency_ms, 3), "purpose": effective_purpose,
                         "role": self.role, "reservation_id": reservation, "runtime": "pi"})
                 except Exception:
                     self._note_ledger_error()
@@ -1538,7 +1593,6 @@ class _ForwarderHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", content_type or "text/event-stream")
         self.send_header("cache-control", "no-cache")
-        self.send_header("connection", "close")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
 

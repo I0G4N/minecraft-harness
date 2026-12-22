@@ -525,3 +525,130 @@ test("authoritative exec_telemetry.json overrides wrapper-blind bash counts and 
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("runStructuredCompaction merges split-turn messages, strips thinking, tags compaction purpose, and falls back cleanly", async () => {
+	const { runStructuredCompaction, buildStructuredCompactionPrompt } = await import(
+		"../pi_runtime/extensions/compaction-hygiene.js"
+	);
+	const prompt = buildStructuredCompactionPrompt("user: hello", "## (1) Overall Goal & Phase\nDone.", "<!-- run-telemetry:start -->\n[Session clock: elapsed 10m]\n<!-- run-telemetry:end -->");
+	for (const heading of [
+		"## (1) Overall Goal & Phase",
+		"## (2) Permanent Lessons & Constraints",
+		"## (3) Reusable Helpers & Shared Files",
+		"## (4) Current Blockers / Repeated Failures",
+		"## (5) Current State & Immediate Next Steps",
+	]) {
+		assert.ok(prompt.includes(heading), `missing ${heading}`);
+	}
+	for (const forbidden of ["minecraft", "mineflayer", "ender dragon", "nether", "stronghold", "blaze", "harness"]) {
+		assert.ok(!prompt.toLowerCase().includes(forbidden), `unexpected term ${forbidden}`);
+	}
+
+	let capturedModel = null;
+	let capturedPurpose = null;
+	let capturedPrompt = "";
+	const fakeFetch = async (_url, init) => {
+		capturedPurpose = new Headers(init.headers).get("x-mc-request-purpose");
+		return new Response("ok");
+	};
+	const fakeStream = async (model, ctx, opts) => {
+		capturedModel = model;
+		const userMsg = ctx.messages.find((m) => m.role === "user");
+		capturedPrompt = userMsg.content[0].text;
+		await opts.fetch("http://mcproxy.invalid/v1/chat/completions", { headers: {} });
+		return {
+			result: async () => ({
+				stopReason: "stop",
+				content: [{ type: "text", text: "## (1) Overall Goal & Phase\nContinue task." }],
+				usage: { input: 100, output: 20, totalTokens: 120 },
+			}),
+		};
+	};
+	const prep = {
+		isSplitTurn: true,
+		firstKeptEntryId: "entry-keep-1",
+		tokensBefore: 170500,
+		messagesToSummarize: [],
+		turnPrefixMessages: [{ role: "user", content: "split turn content" }],
+		previousSummary: "",
+		fileOps: { read: new Set(["/memory/team/PINNED.md"]), written: new Set(), edited: new Set() },
+	};
+	const result = await runStructuredCompaction({
+		preparation: prep,
+		model: {
+			id: "deepseek-v4.1-flash-1214",
+			reasoning: true,
+			samplingParams: { thinking: { type: "enabled" }, reasoning_effort: "high" },
+		},
+		apiKey: "tok",
+		fetchFn: fakeFetch,
+		telemetryBlock: "<!-- run-telemetry:start -->\n[Session clock: elapsed 15m | deaths: 3]\n<!-- run-telemetry:end -->",
+		streamSimple: fakeStream,
+		convertToLlmFn: (msgs) => msgs,
+		serializeConversationFn: (msgs) => msgs.map((m) => m.content).join("\n"),
+	});
+	assert.ok(result);
+	assert.equal(capturedPurpose, "compaction");
+	assert.equal(capturedModel.reasoning, false);
+	assert.deepEqual(capturedModel.samplingParams.thinking, { type: "disabled" });
+	assert.equal(capturedModel.samplingParams.reasoning_effort, undefined);
+	assert.ok(capturedPrompt.includes("split turn content"));
+	assert.ok(!capturedPrompt.includes("No prior history."));
+	assert.ok(result.summary.includes("deaths: 3"));
+	assert.ok(result.summary.includes("<read-files>\n/memory/team/PINNED.md\n</read-files>"));
+	assert.equal(result.firstKeptEntryId, "entry-keep-1");
+
+	// Failure returns undefined so caller can fall back to Pi native compaction.
+	const failed = await runStructuredCompaction({
+		preparation: prep,
+		model: { id: "m", reasoning: false },
+		apiKey: "tok",
+		streamSimple: async () => ({ result: async () => ({ stopReason: "error", content: [] }) }),
+		convertToLlmFn: (msgs) => msgs,
+		serializeConversationFn: () => "x",
+	});
+	assert.equal(failed, undefined);
+});
+
+test("runStructuredCompaction normalizes context with real pi-ai normalizeContext into a system message", async () => {
+	const { runStructuredCompaction, COMPACTION_SYSTEM_PROMPT } = await import(
+		"../pi_runtime/extensions/compaction-hygiene.js"
+	);
+	const { normalizeContext } = await import(
+		"../pi_runtime/node_modules/@earendil-works/pi-ai/dist/compat.js"
+	);
+	let capturedContext = null;
+	const prep = {
+		isSplitTurn: false,
+		firstKeptEntryId: "entry-keep-2",
+		tokensBefore: 171000,
+		messagesToSummarize: [{ role: "user", content: "earlier turn" }],
+		turnPrefixMessages: [],
+		previousSummary: "",
+		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+	};
+	const result = await runStructuredCompaction({
+		preparation: prep,
+		model: { id: "m", reasoning: false },
+		apiKey: "tok",
+		normalizeContextFn: normalizeContext,
+		streamSimple: async (_model, ctx) => {
+			capturedContext = ctx;
+			return {
+				result: async () => ({
+					stopReason: "stop",
+					content: [{ type: "text", text: "## (1) Overall Goal & Phase\nDone." }],
+					usage: { input: 10, output: 5, totalTokens: 15 },
+				}),
+			};
+		},
+		convertToLlmFn: (msgs) => msgs,
+		serializeConversationFn: (msgs) => msgs.map((m) => m.content).join("\n"),
+	});
+	assert.ok(result);
+	assert.ok(capturedContext && Array.isArray(capturedContext.messages));
+	assert.equal(capturedContext.messages[0].role, "system");
+	assert.equal(capturedContext.messages[0].content, COMPACTION_SYSTEM_PROMPT);
+	assert.equal(capturedContext.messages[1].role, "user");
+	assert.ok(capturedContext.messages[1].content[0].text.includes("earlier turn"));
+});

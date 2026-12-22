@@ -405,7 +405,11 @@ export function installPhysicsGuard(bot, options = {}) {
   };
 
   const guardSimulate = function guardedSimulatePlayer(input, world) {
-    if (uninstalled || isDead()) return originalSimulate.apply(this, [input, world]);
+    const isSpeculative = Boolean(
+      input && typeof input === 'object' && input.control
+      && bot?.controlState && input.control !== bot.controlState
+    );
+    if (uninstalled || isDead() || isSpeculative) return originalSimulate.apply(this, [input, world]);
     let before = null;
     try { before = currentState(); } catch { before = null; }
     const output = originalSimulate.apply(this, [input, world]);
@@ -528,6 +532,10 @@ export function installPhysicsGuard(bot, options = {}) {
       try { ready = Boolean(isReady()); } catch { ready = true; }
       if (!ready) return;
       if (bot?.isAlive === false) {
+        lastPhysicsTickAt = now;
+        return;
+      }
+      if (bot?.vehicle || bot?.entity?.vehicle) {
         lastPhysicsTickAt = now;
         return;
       }

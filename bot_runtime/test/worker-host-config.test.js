@@ -153,11 +153,18 @@ test('buildContainerCreateArgs emits Docker/Podman read-only, runsc, and P1-33 n
   assert.equal(dockerRunsc[dockerRunsc.indexOf('--ulimit') + 1], 'nproc=256:256');
   assert.equal(dockerRunsc[dockerRunsc.indexOf('--runtime') + 1], 'runsc');
 
-  // Podman + default (crun): adds --read-only-tmpfs=false + --pids-limit 64.
+  // Podman + default (crun): adds --read-only-tmpfs=false + --pids-limit 64 + --cpus 1.
   const podmanDefault = buildContainerCreateArgs({ ...baseConfig, containerEngine: 'podman' }, { name: 'w1', label: 'l=1', safeWorker });
   assert.equal(podmanDefault[0], 'create');
   assert.ok(podmanDefault.includes('--read-only-tmpfs=false'));
   assert.ok(podmanDefault.includes('--pids-limit'));
+  assert.equal(podmanDefault[podmanDefault.indexOf('--cpus') + 1], '1');
+
+  // Viewer enabled bumps default worker CPUs to 2; explicit workerCpus overrides both.
+  const withViewer = buildContainerCreateArgs({ ...baseConfig, containerEngine: 'podman', viewerPort: 34141 }, { name: 'w1', label: 'l=1', safeWorker });
+  assert.equal(withViewer[withViewer.indexOf('--cpus') + 1], '2');
+  const explicitCpus = buildContainerCreateArgs({ ...baseConfig, containerEngine: 'podman', viewerPort: 34141, workerCpus: '3' }, { name: 'w1', label: 'l=1', safeWorker });
+  assert.equal(explicitCpus[explicitCpus.indexOf('--cpus') + 1], '3');
 
   // Podman + runsc: global --runtime /usr/local/bin/runsc --runtime-flag=ignore-cgroups BEFORE create + --ulimit nproc=128:128.
   const podmanRunsc = buildContainerCreateArgs(

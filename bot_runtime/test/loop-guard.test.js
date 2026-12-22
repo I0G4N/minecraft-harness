@@ -77,7 +77,7 @@ for (const key in { x: 1 }) { }`;
   const instrumented = instrumentLoopDeadlines(source);
   // 3 for + 1 while + 1 do-while + 1 for-in = 6 loops
   assert.equal(countChecks(instrumented), 6);
-  assert.match(instrumented, /\{__mcWindowCheck\(\);/);
+  assert.match(instrumented, /\{if\(\(\(__mcLoopGuardTicks=\(__mcLoopGuardTicks\|0\)\+1\)&63\)===1\)__mcWindowCheck\(\);/);
   assert.equal(/[\w$]__mcWindowCheck/.test(instrumented), false);
 });
 
@@ -154,6 +154,48 @@ return 'unreachable';`;
   const fn = vm.runInContext(WRAP_PREFIX + instrumented + WRAP_SUFFIX, context, { filename: 'loop-guard-deadline.js' });
   await assert.rejects(fn(), /deadline reached/);
   assert.ok(checks > 5);
+});
+
+test('strided check fires on iteration 1 and reduces check calls ~64x', async () => {
+  const source = `let sum = 0;
+for (let i = 0; i < 2000; i++) { sum += i; }
+return sum;`;
+  const instrumented = instrumentLoopDeadlines(source);
+  let checks = 0;
+  const context = vm.createContext({
+    __mcWindowCheck: () => { checks++; },
+  });
+  const fn = vm.runInContext(WRAP_PREFIX + instrumented + WRAP_SUFFIX, context, { filename: 'loop-guard-stride.js' });
+  const sum = await fn();
+  assert.equal(sum, (2000 * 1999) / 2);
+  // 2000 iterations with stride 64 -> checks at 1, 65, ..., 1985 => 32 calls.
+  assert.equal(checks, 32);
+});
+
+test('loops inside finally blocks are not instrumented so cleanup finishes after deadline errors', async () => {
+  const source = `'use strict';
+const cleaned = [];
+try {
+  while (true) { }
+} finally {
+  for (const name of ['forward', 'jump', 'sprint']) cleaned.push(name);
+}
+return cleaned; // trailing comment`;
+  const instrumented = instrumentLoopDeadlines(source);
+  assertParses(instrumented);
+  assert.equal(countChecks(instrumented), 1);
+  let checks = 0;
+  let sawCleaned = null;
+  const context = vm.createContext({
+    __mcWindowCheck: () => {
+      checks++;
+      if (checks === 1) throw new Error('deadline boom');
+    },
+  });
+  const wrapped = `(async function(onDone){\n${instrumented.replace('cleaned.push(name);', 'cleaned.push(name); onDone(cleaned.length);')}\n})`;
+  const fn = vm.runInContext(wrapped, context, { filename: 'loop-guard-finally.js' });
+  await assert.rejects(fn(n => { sawCleaned = n; }), /deadline boom/);
+  assert.equal(sawCleaned, 3);
 });
 
 test('invalid original source is returned unchanged and the fallback callback fires', () => {

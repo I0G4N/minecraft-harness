@@ -81,6 +81,18 @@ export function buildContainerStartArgs(config, { name, existsSyncFn = existsSyn
   ];
 }
 
+export function resolveWorkerCpus(config) {
+  const explicit = config?.workerCpus;
+  if (explicit !== undefined && explicit !== null && explicit !== '') {
+    const num = Number(explicit);
+    if (!Number.isFinite(num) || num < 0.25 || num > 8) {
+      throw new Error('WORKER_CPUS must be a finite number between 0.25 and 8');
+    }
+    return String(num);
+  }
+  return Number(config?.viewerPort) > 0 ? '2' : '1';
+}
+
 export function buildContainerCreateArgs(config, { name, label, safeWorker, existsSyncFn = existsSync }) {
   const engine = config.containerEngine ?? 'docker';
   const runtimePath = resolveSandboxRuntime(engine, config.sandboxRuntime, existsSyncFn);
@@ -91,7 +103,7 @@ export function buildContainerCreateArgs(config, { name, label, safeWorker, exis
   const readOnlyArgs = engine === 'podman'
     ? ['--read-only', '--read-only-tmpfs=false']
     : ['--read-only'];
-  const resourceLimits = ['--memory', config.maxWorkerMemory, '--cpus', '1'];
+  const resourceLimits = ['--memory', config.maxWorkerMemory, '--cpus', resolveWorkerCpus(config)];
   // runsc rejects --pids-limit (unsupported cgroup knob) and would fail to
   // create the sandbox. Keep --pids-limit 64 under runc/crun, and apply
   // --ulimit nproc=<N>:<N> whenever an OCI sandbox runtime is active so
@@ -199,6 +211,7 @@ export async function startWorkerHost(options = {}) {
     mcPort: Number(options.mcPort ?? process.env.WORKER_MC_PORT ?? 25565),
     maxWatchdogMs: Number(options.maxWatchdogMs ?? 10000),
     maxWorkerMemory: options.maxWorkerMemory ?? process.env.WORKER_MAX_MEMORY ?? '512m',
+    workerCpus: options.workerCpus ?? process.env.WORKER_CPUS ?? '',
     sandboxRuntime: options.sandboxRuntime ?? process.env.WORKER_SANDBOX_RUNTIME ?? '',
     nprocLimit: Number(options.nprocLimit ?? process.env.WORKER_NPROC_LIMIT ?? DEFAULT_WORKER_NPROC_LIMIT),
     viewerPort: Number(options.viewerPort ?? process.env.WORKER_VIEWER_PORT ?? 0),

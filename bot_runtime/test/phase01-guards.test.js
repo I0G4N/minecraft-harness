@@ -115,8 +115,12 @@ test('P1-20: makeAgentFacingBot hides internals from ownKeys/getOwnPropertyDescr
 
   const record = await f.wait(base, (await f.submit(base, `
     const own = Reflect.ownKeys(bot);
-    const hiddenLeaks = ['_client', 'client', 'creative', '_events', '_socket', 'physics']
+    const hiddenLeaks = ['_client', 'client', 'creative', '_events', '_socket']
       .filter(k => own.includes(k) || (k in bot) || Object.getOwnPropertyDescriptor(bot, k) !== undefined);
+    const physicsReadonly = typeof bot.physics === 'object' && bot.physics !== null
+      && !Reflect.set(bot.physics, '_fakePhysics', false)
+      && !Reflect.deleteProperty(bot, 'physics')
+      && !Reflect.defineProperty(bot, 'physics', { value: {}, configurable: true });
     const entityDesc = Object.getOwnPropertyDescriptor(bot, 'entity');
     entityDesc.value.position.x = 9999;
     const defineReadonly = Reflect.defineProperty(bot, 'physicsEnabled', { value: false, configurable: true, writable: true });
@@ -125,6 +129,7 @@ test('P1-20: makeAgentFacingBot hides internals from ownKeys/getOwnPropertyDescr
     const deleteEntity = Reflect.deleteProperty(bot, 'entity');
     return {
       hiddenLeaks,
+      physicsReadonly,
       liveEntityX: bot.entity.position.x,
       physicsEnabled: bot.physicsEnabled,
       defineReadonly,
@@ -136,6 +141,7 @@ test('P1-20: makeAgentFacingBot hides internals from ownKeys/getOwnPropertyDescr
 
   assert.equal(record.status, 'succeeded', JSON.stringify(record.error));
   assert.deepEqual(record.result.hiddenLeaks, []);
+  assert.equal(record.result.physicsReadonly, true);
   assert.equal(record.result.liveEntityX, 0);
   assert.equal(record.result.physicsEnabled, true);
   assert.equal(record.result.defineReadonly, false);

@@ -672,12 +672,19 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "cautions when conditions change.",
         ])
 
+    local_modules_hint = (
+        "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, or `~/memory/team/` "
+        if shared
+        else "local read-only JS/JSON modules under `./`, `../`, or `/workspace/` "
+    )
     lines.append(
         "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
         "runs that single file as `(async function(bot, require, console, globalThis) { ... })`—"
-        "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads only "
-        "Node.js built-ins and installed Mineflayer packages (not workspace files), and `process` "
-        "is unavailable. Do not call the game any other way."
+        "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
+        "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
+        f"{local_modules_hint}"
+        "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
+        "`process` is unavailable. Do not call the game any other way."
     )
 
     if leftover_allowed:
@@ -783,10 +790,18 @@ def _pi_model_descriptor(spec: Any, proxy_base_url: str = "http://mcproxy.invali
         "supportsStore": False,
         "supportsDeveloperRole": False,
         "supportsReasoningEffort": False,
+        "supportsStrictMode": False,
         "maxTokensField": "max_tokens",
     }
+    raw_compat = spec.pi_model.get("compat")
+    if isinstance(raw_compat, dict) and isinstance(raw_compat.get("supportsStrictMode"), bool):
+        compat["supportsStrictMode"] = raw_compat["supportsStrictMode"]
     if thinking_enabled:
         compat["requiresReasoningContentOnAssistantMessages"] = True
+        if isinstance(thinking_cfg, dict) or "deepseek" in model_id.lower():
+            compat["thinkingFormat"] = "deepseek"
+        if isinstance(effort, str) and effort.strip():
+            compat["supportsReasoningEffort"] = True
     model: dict[str, Any] = {
         "id": model_id,
         "name": str(spec.pi_model.get("name") or model_id),
@@ -883,6 +898,7 @@ def _pi_compaction_settings(
     context_window: int,
     max_output_tokens: int = 4096,
     compaction_trigger_tokens: int | None = None,
+    max_retries: int | None = None,
 ) -> dict[str, Any]:
     """Scale Pi compaction bounds with context_window, output limit, and trigger.
 
@@ -902,14 +918,21 @@ def _pi_compaction_settings(
         reserve = max(base_reserve, window - effective_trigger)
     else:
         reserve = base_reserve
-    keep_recent = min(16000, max(512, min(window // 8, max(512, (window - reserve) // 3))))
-    return {
+    keep_recent = min(32000, max(512, min(window // 6, max(512, (window - reserve) // 3))))
+    settings: dict[str, Any] = {
         "compaction": {
             "enabled": True,
             "reserveTokens": reserve,
             "keepRecentTokens": keep_recent,
         }
     }
+    if isinstance(max_retries, int) and not isinstance(max_retries, bool) and max_retries >= 0:
+        settings["retry"] = {
+            "enabled": max_retries > 0,
+            "maxRetries": max_retries,
+            "provider": {"maxRetries": max_retries},
+        }
+    return settings
 
 
 def _write_pi_settings_file(
@@ -918,8 +941,9 @@ def _write_pi_settings_file(
     *,
     max_output_tokens: int = 4096,
     compaction_trigger_tokens: int | None = None,
+    max_retries: int | None = None,
 ) -> Path:
-    """Write secret-free compaction settings into PI_CODING_AGENT_DIR/settings.json."""
+    """Write secret-free compaction/retry settings into PI_CODING_AGENT_DIR/settings.json."""
     settings_path = agent_dir / "settings.json"
     _write_private(
         settings_path,
@@ -928,6 +952,7 @@ def _write_pi_settings_file(
                 context_window,
                 max_output_tokens=max_output_tokens,
                 compaction_trigger_tokens=compaction_trigger_tokens,
+                max_retries=max_retries,
             ),
             indent=2,
             sort_keys=True,
@@ -1504,6 +1529,29 @@ def _prctl_guard_path(spec: Any) -> Path | None:
         "prctl_guard.c is missing from pi_runtime; cannot enforce PR_SET_DUMPABLE=0")
 
 
+def _pi_thinking_level_for_spec(spec: PiSpec) -> str | None:
+    extra_body = spec.pi_model.get("extra_body") if isinstance(spec.pi_model, dict) else None
+    if not isinstance(extra_body, dict):
+        return None
+    thinking_cfg = extra_body.get("thinking")
+    effort = extra_body.get("reasoning_effort")
+    if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "disabled":
+        return "off"
+    thinking_enabled = (
+        (isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "enabled")
+        or (isinstance(effort, str) and effort.strip().lower() not in {"", "none", "off"})
+    )
+    if not thinking_enabled:
+        return None
+    if isinstance(effort, str):
+        norm = effort.strip().lower()
+        if norm in {"minimal", "low", "medium", "high", "xhigh"}:
+            return norm
+        if norm == "max":
+            return "xhigh"
+    return "high"
+
+
 def _pi_command(spec: PiSpec, *, prompt_path: Path, session_dir: Path,
                 node: str, resume: bool, extension_path: Path,
                 tools: tuple[str, ...] | None = None) -> list[str]:
@@ -1525,6 +1573,9 @@ def _pi_command(spec: PiSpec, *, prompt_path: Path, session_dir: Path,
         "--no-mcp",
         "--extension", str(extension_path),
     ]
+    thinking_level = _pi_thinking_level_for_spec(spec)
+    if thinking_level is not None:
+        command.extend(["--thinking", thinking_level])
     if resume:
         command.append("--continue")
     return command
@@ -1562,6 +1613,49 @@ class PreparedPiRunner:
     session_resume: bool
     session_rotated: bool
     ready_params: dict[str, Any]
+    _event_queue: asyncio.Queue | None = None
+    _event_worker: asyncio.Task | None = None
+
+    def start_event_writer(self) -> None:
+        if self._event_worker is not None and not self._event_worker.done():
+            return
+        self._event_queue = asyncio.Queue()
+        self._event_worker = asyncio.create_task(self._drain_events(), name="pi-event-writer")
+
+    async def _drain_events(self) -> None:
+        assert self._event_queue is not None
+        while True:
+            item = await self._event_queue.get()
+            if item is None:
+                self._event_queue.task_done()
+                return
+            try:
+                await asyncio.to_thread(item)
+            except Exception:
+                pass
+            finally:
+                self._event_queue.task_done()
+
+    def enqueue_event(self, fn: Any) -> None:
+        if self._event_queue is not None and self._event_worker is not None and not self._event_worker.done():
+            self._event_queue.put_nowait(fn)
+        else:
+            fn()
+
+    async def flush_events(self, timeout_s: float = 10.0) -> None:
+        worker = self._event_worker
+        queue = self._event_queue
+        if worker is None or queue is None:
+            return
+        self._event_worker = None
+        self._event_queue = None
+        if not worker.done():
+            queue.put_nowait(None)
+            try:
+                await asyncio.wait_for(worker, timeout=timeout_s)
+            except (asyncio.TimeoutError, Exception):
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
     def append_event(self, kind: str, payload: dict[str, Any]) -> None:
         try:
@@ -1677,6 +1771,7 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
             spec.pi_context_window,
             max_output_tokens=int(spec.pi_model.get("max_output_tokens", 4096)),
             compaction_trigger_tokens=spec.pi_compaction_trigger_tokens,
+            max_retries=spec.pi_model.get("max_retries"),
         )
         _write_private(paths.system_prompt_path, system_prompt)
         merged_cli_secrets = dict(_cli_environment_secrets(spec.cli_environment))
@@ -1995,33 +2090,47 @@ def _handle_pi_event(prepared: PreparedPiRunner, record: dict[str, Any],
     record_type = record.get("type")
     if record_type == "agent_start":
         state["agent_runs"] = state.get("agent_runs", 0) + 1
-        prepared.append_event("agent_started", {
-            "runtime": "pi", "round": _turns(state),
+        round_num = _turns(state)
+        model_name = str(prepared.spec.pi_model.get("model", ""))[:200]
+        pi_pid = int(state["pi_pid"]) if state.get("pi_pid") else None
+        prepared.enqueue_event(lambda: prepared.append_event("agent_started", {
+            "runtime": "pi", "round": round_num,
             "resumed": prepared.session_resume,
-            "model": str(prepared.spec.pi_model.get("model", ""))[:200],
-            "pi_pid": int(state["pi_pid"]) if state.get("pi_pid") else None,
-        })
+            "model": model_name,
+            "pi_pid": pi_pid,
+        }))
     elif record_type == "tool_execution_start":
         tool = str(record.get("toolName", ""))[:100]
-        prepared.append_event("tool_intent", {
+        call_id = str(record.get("toolCallId", ""))[:200]
+        args_sha = _sha256_args(record.get("args"))
+        idempotency = "read_only" if tool in PI_READ_ONLY_TOOLS else "side_effect"
+        prepared.enqueue_event(lambda: prepared.append_event("tool_intent", {
             "tool": tool,
-            "call_id": str(record.get("toolCallId", ""))[:200],
-            "args_sha256": _sha256_args(record.get("args")),
-            "idempotency": "read_only" if tool in PI_READ_ONLY_TOOLS else "side_effect",
+            "call_id": call_id,
+            "args_sha256": args_sha,
+            "idempotency": idempotency,
             "runtime": "pi",
-        })
+        }))
     elif record_type == "tool_execution_end":
         result = record.get("result")
-        reference = prepared.put_artifact(result, MAX_TOOL_RESULT_ARTIFACT_BYTES,
-                                          kind="tool_result")
-        prepared.append_event("tool_result", {
-            "tool": str(record.get("toolName", ""))[:100],
-            "tool_call_id": str(record.get("toolCallId", ""))[:200],
-            "is_error": bool(record.get("isError")),
-            "duration_ms": record.get("durationMs"),
-            "result_ref": reference,
-            "runtime": "pi",
-        })
+        tool_name = str(record.get("toolName", ""))[:100]
+        tool_call_id = str(record.get("toolCallId", ""))[:200]
+        is_error = bool(record.get("isError"))
+        duration_ms = record.get("durationMs")
+
+        def _record_tool_end() -> None:
+            reference = prepared.put_artifact(result, MAX_TOOL_RESULT_ARTIFACT_BYTES,
+                                              kind="tool_result")
+            prepared.append_event("tool_result", {
+                "tool": tool_name,
+                "tool_call_id": tool_call_id,
+                "is_error": is_error,
+                "duration_ms": duration_ms,
+                "result_ref": reference,
+                "runtime": "pi",
+            })
+
+        prepared.enqueue_event(_record_tool_end)
         if not record.get("isError"):
             # A successful tool call is observable progress; a run that only
             # produces text/errors for many continuations is stalled.
@@ -2030,18 +2139,25 @@ def _handle_pi_event(prepared: PreparedPiRunner, record: dict[str, Any],
         state["compaction_reason"] = record.get("reason")
     elif record_type == "compaction_end":
         result = record.get("result")
-        reference = prepared.put_artifact(result, MAX_COMPACTION_ARTIFACT_BYTES,
-                                          kind="compaction")
-        prepared.append_event("context_compacted", {
-            "runtime": "pi",
-            "reason": state.get("compaction_reason") or record.get("reason"),
-            "result_ref": reference,
-        })
+        reason = state.get("compaction_reason") or record.get("reason")
+
+        def _record_compact() -> None:
+            reference = prepared.put_artifact(result, MAX_COMPACTION_ARTIFACT_BYTES,
+                                              kind="compaction")
+            prepared.append_event("context_compacted", {
+                "runtime": "pi",
+                "reason": reason,
+                "result_ref": reference,
+            })
+
+        prepared.enqueue_event(_record_compact)
     elif record_type == "agent_settled":
-        prepared.append_event("agent_turn", {
-            "runtime": "pi", "round": _turns(state),
-            "aborted": bool(record.get("aborted")),
-        })
+        round_num = _turns(state)
+        aborted = bool(record.get("aborted"))
+        prepared.enqueue_event(lambda: prepared.append_event("agent_turn", {
+            "runtime": "pi", "round": round_num,
+            "aborted": aborted,
+        }))
 
 
 def _initial_prompt(prepared: PreparedPiRunner) -> str:
@@ -2144,6 +2260,21 @@ async def _session_loop(prepared: PreparedPiRunner,
     stdin = process.stdin
     if stdin is None:
         raise PiRunnerError("Pi subprocess has no stdin pipe")
+    prepared.start_event_writer()
+    try:
+        return await _session_loop_inner(prepared, process, stdin, queue, stop_event, stop_wait, state, initial_prompt)
+    finally:
+        await prepared.flush_events()
+
+
+async def _session_loop_inner(prepared: PreparedPiRunner,
+                              process: asyncio.subprocess.Process,
+                              stdin: asyncio.StreamWriter,
+                              queue: asyncio.Queue,
+                              stop_event: asyncio.Event,
+                              stop_wait: asyncio.Task,
+                              state: dict[str, Any],
+                              initial_prompt: str | None = None) -> dict[str, Any]:
     prompt_counter = _turns(state)
 
     async def send_prompt(message: str) -> None:
@@ -2575,6 +2706,10 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             try:
                 prepared.proxy.stop()
+            except Exception:
+                pass
+            try:
+                prepared.client.close()
             except Exception:
                 pass
             try:

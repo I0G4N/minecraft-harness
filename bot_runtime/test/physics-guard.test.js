@@ -471,3 +471,34 @@ test('velocity packet normalizer fixes MC 1.20.4 vec3i16 packets before mineflay
   assert.equal(client.listenerCount('spawn_entity'), 1);
   assert.equal(client.listenerCount('explosion'), 1);
 });
+
+test('vehicle exemption prevents physics_stalled and speculative simulatePlayer calls do not trip onRepeated', async t => {
+  const bot = makeBot();
+  bot.controlState = { forward: false };
+  bot.vehicle = { id: 77 };
+  let stalled = 0;
+  let repeated = 0;
+  let now = 1000;
+  const guard = installPhysicsGuard(bot, {
+    stallMs: 50,
+    intervalMs: 15,
+    now: () => now,
+    onStalled: () => { stalled += 1; },
+    onRepeated: () => { repeated += 1; },
+  });
+  t.after(() => guard.uninstall());
+
+  // Advance clock well past stallMs while mounted in a vehicle -> must NOT stall.
+  now += 5000;
+  await delay(40);
+  assert.equal(stalled, 0);
+
+  // Speculative pathfinder simulatePlayer calls (distinct control object) must bypass guard counters.
+  bot.__nextState = () => badState(bot);
+  const specControl = { forward: true };
+  for (let i = 0; i < CONSECUTIVE_BAD_LIMIT + 2; i += 1) {
+    bot.physics.simulatePlayer({ control: specControl }, {});
+  }
+  assert.equal(repeated, 0);
+  assert.equal(guard.stats().consecutive, 0);
+});

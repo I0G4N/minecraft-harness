@@ -59,7 +59,7 @@ class Recorder:
         self.db = sqlite3.connect(self.run_dir / 'events.sqlite3', check_same_thread=False, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('PRAGMA synchronous=NORMAL')
         self.db.execute('PRAGMA busy_timeout=10000')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS events (
@@ -188,18 +188,27 @@ class Recorder:
                 raise StorageLimitError('artifact quota exhausted')
             if shutil.disk_usage(self.run_dir).free-len(data)<self.limits.get('min_free_disk_bytes',256*1024**2):
                 raise StorageLimitError('disk reserve would be exhausted')
-            descriptor, temporary = tempfile.mkstemp(prefix='.pending-',dir=self.artifact_dir)
-            try:
-                with os.fdopen(descriptor,'wb') as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+        descriptor, temporary = tempfile.mkstemp(prefix='.pending-',dir=self.artifact_dir)
+        try:
+            with os.fdopen(descriptor,'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            with self.lock:
+                if target.exists():
+                    if target.is_symlink() or self._file_digest(target)!=digest:
+                        raise ValueError('artifact integrity violation')
+                    return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
+                if self.artifact_bytes+len(data)>self.limits.get('max_artifact_bytes',16*1024**3):
+                    raise StorageLimitError('artifact quota exhausted')
+                if shutil.disk_usage(self.run_dir).free-len(data)<self.limits.get('min_free_disk_bytes',256*1024**2):
+                    raise StorageLimitError('disk reserve would be exhausted')
                 os.replace(temporary,target)
                 fsync_directory(self.artifact_dir)
                 self.artifact_bytes += len(data)
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
         return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
 
     def get_state(self,key,default=None):

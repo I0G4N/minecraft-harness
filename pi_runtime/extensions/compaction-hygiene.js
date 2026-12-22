@@ -514,7 +514,206 @@ export function sanitizeCompactionPreparation(preparation, options = {}) {
 	return { readCount, modifiedCount, summaryChars };
 }
 
-export function registerCompactionHygiene(pi, { stateRoot = null, now = Date.now } = {}) {
+export const COMPACTION_SYSTEM_PROMPT =
+	"You are a concise context summarization assistant. Produce a single structured checkpoint summary following the exact format requested. Do not call tools or continue the conversation.";
+
+function stripSummaryMarkers(raw) {
+	const text = typeof raw === "string" ? raw : "";
+	return text
+		.replace(READ_FILES_BLOCK_RE, "")
+		.replace(MODIFIED_FILES_BLOCK_RE, "")
+		.replace(HYGIENE_BLOCK_RE, "")
+		.replace(TELEMETRY_BLOCK_RE, "")
+		.replace(LEGACY_HYGIENE_LINE_RE, "")
+		.trim()
+		.replace(/\n{3,}/g, "\n\n");
+}
+
+function buildTaggedCompactionFetch(baseFetch) {
+	if (typeof baseFetch !== "function") {
+		return undefined;
+	}
+	return async function compactionTaggedFetch(input, init = {}) {
+		const nextHeaders = new Headers(init && init.headers ? init.headers : undefined);
+		nextHeaders.set("x-mc-request-purpose", "compaction");
+		return baseFetch(input, { ...init, headers: nextHeaders });
+	};
+}
+
+function buildNonReasoningModel(model) {
+	const copy = { ...model, reasoning: false };
+	if (copy.samplingParams && typeof copy.samplingParams === "object") {
+		const sp = { ...copy.samplingParams };
+		delete sp.reasoning_effort;
+		if (sp.thinking && typeof sp.thinking === "object") {
+			sp.thinking = { type: "disabled" };
+		}
+		copy.samplingParams = sp;
+	}
+	return copy;
+}
+
+function extractResponseText(content) {
+	if (typeof content === "string") {
+		return content;
+	}
+	if (!Array.isArray(content)) {
+		return "";
+	}
+	return content
+		.filter((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+		.map((part) => part.text)
+		.join("");
+}
+
+function formatBoundedFileOperations(fileOps) {
+	if (!fileOps || typeof fileOps !== "object") {
+		return { block: "", readFiles: [], modifiedFiles: [] };
+	}
+	const readSet = fileOps.read instanceof Set ? fileOps.read : new Set();
+	const writtenSet = fileOps.written instanceof Set ? fileOps.written : new Set();
+	const editedSet = fileOps.edited instanceof Set ? fileOps.edited : new Set();
+	const modifiedSet = new Set([...writtenSet, ...editedSet]);
+	const readFiles = [...readSet].filter((p) => typeof p === "string" && !modifiedSet.has(p)).sort();
+	const modifiedFiles = [...modifiedSet].filter((p) => typeof p === "string").sort();
+	const parts = [];
+	if (readFiles.length > 0) {
+		parts.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
+	}
+	if (modifiedFiles.length > 0) {
+		parts.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);
+	}
+	return {
+		block: parts.length > 0 ? `\n\n${parts.join("\n\n")}` : "",
+		readFiles,
+		modifiedFiles,
+	};
+}
+
+export function buildStructuredCompactionPrompt(conversationText, previousSummary = "", telemetryBlock = "") {
+	const sections = [`<conversation>\n${conversationText}\n</conversation>`];
+	if (previousSummary) {
+		sections.push(`<previous-summary>\n${previousSummary}\n</previous-summary>`);
+	}
+	if (telemetryBlock) {
+		sections.push(telemetryBlock);
+	}
+	sections.push(
+		"Produce a concise, updated checkpoint summary (under ~8,000 characters). " +
+		"Drop superseded steps, resolved errors, and obsolete temporary values/locations. " +
+		"Preserve exact paths, helper names, identifiers, and error messages. " +
+		"Use this EXACT 5-section format:\n\n" +
+		"## (1) Overall Goal & Phase\n" +
+		"[Active objective and current phase]\n\n" +
+		"## (2) Permanent Lessons & Constraints\n" +
+		"- [Separate verified invariants from temporary workarounds or re-evaluable negative assumptions—re-check early 'unavailable' conclusions when conditions change]\n\n" +
+		"## (3) Reusable Helpers & Shared Files\n" +
+		"- [Reusable helper paths under ~/memory/team/ and ~/memory/private/; promote proven helpers into reusable files]\n\n" +
+		"## (4) Current Blockers / Repeated Failures\n" +
+		"- [Audit elapsed time, exec duration, deaths, and chat overhead vs. progress; retire workarounds or stale assumptions that stopped advancing the objective]\n\n" +
+		"## (5) Current State & Immediate Next Steps\n" +
+		"- [Current inventory/state/locations, active background tasks, and highest-leverage next step]",
+	);
+	return sections.join("\n\n");
+}
+
+export async function runStructuredCompaction({
+	preparation,
+	model,
+	apiKey,
+	fetchFn = null,
+	signal = undefined,
+	telemetryBlock = "",
+	streamSimple = null,
+	normalizeContextFn = null,
+	convertToLlmFn = null,
+	serializeConversationFn = null,
+} = {}) {
+	if (!preparation || typeof preparation !== "object" || !model || !preparation.firstKeptEntryId) {
+		return undefined;
+	}
+	sanitizeCompactionPreparation(preparation, { telemetryBlock });
+	const allMessages = [
+		...(Array.isArray(preparation.messagesToSummarize) ? preparation.messagesToSummarize : []),
+		...(Array.isArray(preparation.turnPrefixMessages) ? preparation.turnPrefixMessages : []),
+	];
+	if (allMessages.length === 0) {
+		return undefined;
+	}
+	let convertFn = convertToLlmFn;
+	let serializeFn = serializeConversationFn;
+	let streamFn = streamSimple;
+	let normalizeFn = normalizeContextFn;
+	if (!convertFn || !serializeFn) {
+		const agentMod = await import("@earendil-works/pi-coding-agent");
+		convertFn = convertFn || agentMod.convertToLlm;
+		serializeFn = serializeFn || agentMod.serializeConversation;
+	}
+	if (!streamFn || !normalizeFn) {
+		const aiMod = await import("@earendil-works/pi-ai/compat");
+		streamFn = streamFn || ((targetModel, ctx, opts) => aiMod.openAICompletionsApi().streamSimple(targetModel, ctx, opts));
+		normalizeFn = normalizeFn || aiMod.normalizeContext;
+	}
+
+	const cleanedPrev = stripSummaryMarkers(preparation.previousSummary);
+	const boundedPrev = cleanedPrev.length > MAX_PREVIOUS_SUMMARY_CHARS
+		? `${cleanedPrev.slice(0, HEAD_KEEP_CHARS).trimEnd()}${OMITTED_BANNER}${cleanedPrev.slice(-TAIL_KEEP_CHARS).trimStart()}`
+		: cleanedPrev;
+
+	const llmMessages = convertFn(allMessages);
+	const conversationText = serializeFn(llmMessages);
+	const userPrompt = buildStructuredCompactionPrompt(conversationText, boundedPrev, telemetryBlock);
+	const summaryModel = buildNonReasoningModel(model);
+	const taggedFetch = buildTaggedCompactionFetch(fetchFn);
+	const options = {
+		apiKey,
+		signal,
+		cacheRetention: "none",
+		...(taggedFetch ? { fetch: taggedFetch } : {}),
+	};
+	const rawContext = {
+		systemPrompt: COMPACTION_SYSTEM_PROMPT,
+		messages: [
+			{
+				role: "user",
+				content: [{ type: "text", text: userPrompt }],
+				timestamp: Date.now(),
+			},
+		],
+	};
+	const context = typeof normalizeFn === "function" ? normalizeFn(rawContext) : rawContext;
+	const response = await (
+		await streamFn(summaryModel, context, options)
+	).result();
+	if (!response || response.stopReason === "error" || response.stopReason === "length") {
+		return undefined;
+	}
+	if (Array.isArray(response.content) && response.content.some((block) => block && block.type === "toolCall")) {
+		return undefined;
+	}
+	const bodyText = stripSummaryMarkers(extractResponseText(response.content));
+	if (!bodyText) {
+		return undefined;
+	}
+	const { block: fileBlock, readFiles, modifiedFiles } = formatBoundedFileOperations(preparation.fileOps);
+	const summaryParts = [bodyText];
+	if (telemetryBlock) {
+		summaryParts.push(telemetryBlock);
+	}
+	const summary = summaryParts.join("\n\n") + fileBlock;
+	return {
+		summary,
+		firstKeptEntryId: preparation.firstKeptEntryId,
+		tokensBefore: preparation.tokensBefore,
+		usage: response.usage,
+		details: { readFiles, modifiedFiles },
+	};
+}
+
+export function registerCompactionHygiene(
+	pi,
+	{ stateRoot = null, now = Date.now, compactionClient = null } = {},
+) {
 	const tracker = createTelemetryTracker({ stateRoot, now });
 	const activeExecStarts = new Map();
 	const telemetryByEpoch = new Map();
@@ -574,14 +773,53 @@ export function registerCompactionHygiene(pi, { stateRoot = null, now = Date.now
 	});
 
 	pi.on("session_before_compact", (event) => {
-		if (event && event.preparation) {
-			const snap = tracker.snapshot();
-			const telemetryBlock = formatRunTelemetryBlock(
-				{ ...snap, compactionCount: snap.compactionCount + 1 },
-				safeNowMs(now),
-			);
-			sanitizeCompactionPreparation(event.preparation, { telemetryBlock });
+		if (!event || !event.preparation) {
+			return undefined;
 		}
+		const snap = tracker.snapshot();
+		const telemetryBlock = formatRunTelemetryBlock(
+			{ ...snap, compactionCount: snap.compactionCount + 1 },
+			safeNowMs(now),
+		);
+		if (compactionClient && compactionClient.model && compactionClient.apiKey) {
+			return (async () => {
+				try {
+					const compaction = await runStructuredCompaction({
+						preparation: event.preparation,
+						model: compactionClient.model,
+						apiKey: compactionClient.apiKey,
+						fetchFn: compactionClient.fetchFn ?? null,
+						signal: event.signal,
+						telemetryBlock,
+						streamSimple: compactionClient.streamSimple ?? null,
+						normalizeContextFn: compactionClient.normalizeContext ?? null,
+						convertToLlmFn: compactionClient.convertToLlm ?? null,
+						serializeConversationFn: compactionClient.serializeConversation ?? null,
+					});
+					if (compaction) {
+						return { compaction };
+					}
+				} catch {
+					if (event.signal?.aborted) {
+						throw new Error("Compaction aborted");
+					}
+				}
+				const prep = event.preparation;
+				if (
+					prep.isSplitTurn
+					&& (!Array.isArray(prep.messagesToSummarize) || prep.messagesToSummarize.length === 0)
+					&& Array.isArray(prep.turnPrefixMessages)
+					&& prep.turnPrefixMessages.length > 0
+				) {
+					prep.messagesToSummarize = [...prep.turnPrefixMessages];
+					prep.turnPrefixMessages = [];
+					prep.isSplitTurn = false;
+				}
+				sanitizeCompactionPreparation(prep, { telemetryBlock });
+				return undefined;
+			})();
+		}
+		sanitizeCompactionPreparation(event.preparation, { telemetryBlock });
 		return undefined;
 	});
 

@@ -59,18 +59,48 @@ class WorkspaceProvisioner:
         directory = self.run_dir / 'reference-docs'
         directory.mkdir(exist_ok=True)
         packages = Path(__file__).resolve().parents[2] / 'bot_runtime' / 'node_modules'
+        required_packages = ('mineflayer', 'mineflayer-pathfinder', 'minecraft-data', 'vec3')
+        optional_packages = (
+            'prismarine-item', 'prismarine-block', 'prismarine-entity', 'prismarine-windows',
+            'prismarine-recipe', 'prismarine-chat', 'prismarine-world', 'prismarine-chunk',
+            'prismarine-nbt', 'prismarine-physics', 'prismarine-registry', 'prismarine-biome',
+            'minecraft-protocol',
+        )
+        root_names = {'readme.md', 'index.d.ts', 'package.json', 'license', 'license.md'}
+        sub_dirs = {'docs', 'doc', 'types'}
+        sub_names = {'api.md', 'unstable_api.md', 'tutorial.md', 'index.d.ts'}
         references = []
-        for package in ('mineflayer', 'mineflayer-pathfinder', 'minecraft-data', 'vec3'):
+        seen = set()
+        for package in required_packages + optional_packages:
             source = packages / package
             if not source.is_dir():
-                raise RuntimeError('Locked runtime dependencies must be installed before coding workspaces')
-            for relative in ('README.md', 'index.d.ts', 'package.json', 'docs/api.md', 'docs/API.md', 'LICENSE'):
-                path = source / relative
-                if path.is_file() and not path.is_symlink() and path.stat().st_size <= 4 * 1024 ** 2:
-                    destination = directory / package / relative
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, destination)
-                    references.append({'path': f'{package}/{relative}', 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+                if package in required_packages:
+                    raise RuntimeError('Locked runtime dependencies must be installed before coding workspaces')
+                continue
+            candidates = []
+            try:
+                for entry in sorted(source.iterdir(), key=lambda p: p.name):
+                    if entry.is_file() and not entry.is_symlink() and entry.name.lower() in root_names:
+                        candidates.append(entry)
+                    elif entry.is_dir() and not entry.is_symlink() and entry.name.lower() in sub_dirs:
+                        for child in sorted(entry.iterdir(), key=lambda p: p.name):
+                            if child.is_file() and not child.is_symlink() and child.name.lower() in sub_names:
+                                candidates.append(child)
+            except OSError:
+                continue
+            for path in candidates:
+                if path.stat().st_size > 4 * 1024 ** 2:
+                    continue
+                relative = path.relative_to(source).as_posix()
+                ref_key = f'{package}/{relative}'
+                if ref_key in seen:
+                    continue
+                seen.add(ref_key)
+                destination = directory / package / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, destination)
+                references.append({'path': ref_key, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+        references.sort(key=lambda item: item['path'])
         (directory / 'manifest.json').write_text(json.dumps(references, indent=2))
         return directory
 

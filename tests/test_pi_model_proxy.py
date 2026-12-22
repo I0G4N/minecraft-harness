@@ -1380,6 +1380,71 @@ class ServerToolsTests(unittest.TestCase):
         self.assertEqual(resp3.status_code, 200)
         self.assertEqual(self.upstream.requests[-1]["body"]["messages"], original_snapshot)
 
+    def test_compaction_request_disables_thinking_and_sse_captures_reasoning_content(self):
+        client = httpx.Client(trust_env=False, timeout=10.0)
+        self.addCleanup(client.close)
+        proxy = self.proxy(extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "high"})
+
+        # 1. Normal request keeps reasoning_effort: high and captures reasoning_content in SSE artifact.
+        self.upstream.script = [{
+            "kind": "sse",
+            "chunks": [
+                b'data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"step 1 ","content":""},"finish_reason":null}]}\n\n',
+                b'data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n',
+                b"data: [DONE]\n\n",
+            ],
+        }]
+        resp = client.post(proxy.base_url + "/chat/completions", json=request_body(stream=True))
+        self.assertEqual(resp.status_code, 200)
+        sent_normal = self.upstream.requests[-1]["body"]
+        self.assertEqual(sent_normal.get("thinking"), {"type": "enabled"})
+        self.assertEqual(sent_normal.get("reasoning_effort"), "high")
+        model_resp = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
+        last_artifact = json.loads(self.rpc.artifacts[model_resp["payload"]["response_ref"]["hash"]])
+        self.assertEqual(last_artifact.get("reasoning_content"), "step 1 ")
+        self.assertEqual(last_artifact.get("content"), "done")
+
+        # 2. Compaction request via header disables thinking and strips reasoning_effort.
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary", usage=openai_usage(5, 2))}]
+        resp_hdr = client.post(
+            proxy.base_url + "/chat/completions",
+            headers={"x-mc-request-purpose": "compaction"},
+            json={**request_body(stream=True), "reasoning_effort": "high"},
+        )
+        self.assertEqual(resp_hdr.status_code, 200)
+        sent_hdr = self.upstream.requests[-1]["body"]
+        self.assertEqual(sent_hdr.get("thinking"), {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", sent_hdr)
+
+        # 3. Compaction request detected by system prompt disables thinking too.
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary2", usage=openai_usage(5, 2))}]
+        sys_req = {
+            **request_body(stream=True),
+            "messages": [
+                {"role": "system", "content": "You are a concise context summarization assistant."},
+                {"role": "user", "content": "summarize"},
+            ],
+        }
+        resp_sys = client.post(proxy.base_url + "/chat/completions", json=sys_req)
+        self.assertEqual(resp_sys.status_code, 200)
+        sent_sys = self.upstream.requests[-1]["body"]
+        self.assertEqual(sent_sys.get("thinking"), {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", sent_sys)
+        last_resp_event = [ev for ev in self.rpc.events if ev["kind"] == "model_response"][-1]
+        self.assertEqual(last_resp_event["payload"]["purpose"], "compaction")
+
+    def test_forwarder_sse_stream_omits_connection_close(self):
+        from minecraft_harness.pi_model_proxy import _ForwarderHandler
+        captured_headers = []
+        fake_handler = object.__new__(_ForwarderHandler)
+        fake_handler.send_response = lambda code: captured_headers.append((":status", str(code)))
+        fake_handler.send_header = lambda k, v: captured_headers.append((k.lower(), str(v)))
+        fake_handler.end_headers = lambda: None
+        fake_handler._send_stream_headers("text/event-stream")
+        header_map = dict(captured_headers)
+        self.assertEqual(header_map.get("transfer-encoding"), "chunked")
+        self.assertNotIn("connection", header_map)
+
 
 if __name__ == "__main__":
     unittest.main()

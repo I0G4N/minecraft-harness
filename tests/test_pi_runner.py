@@ -817,24 +817,24 @@ class PrctlGuardTests(unittest.TestCase):
         s64 = _pi_compaction_settings(64000)["compaction"]
         self.assertTrue(s64["enabled"])
         self.assertEqual(s64["reserveTokens"], 12800)
-        self.assertEqual(s64["keepRecentTokens"], 8000)
+        self.assertEqual(s64["keepRecentTokens"], 10666)
 
         s128 = _pi_compaction_settings(128000)["compaction"]
         self.assertTrue(s128["enabled"])
         self.assertEqual(s128["reserveTokens"], 24576)
-        self.assertEqual(s128["keepRecentTokens"], 16000)
+        self.assertEqual(s128["keepRecentTokens"], 21333)
         self.assertLess(128000 - s128["reserveTokens"], 128000 - 4096 - 4096)
 
         s256_16k = _pi_compaction_settings(256000, max_output_tokens=16384)["compaction"]
         self.assertTrue(s256_16k["enabled"])
         self.assertEqual(s256_16k["reserveTokens"], 36864)
-        self.assertEqual(s256_16k["keepRecentTokens"], 16000)
+        self.assertEqual(s256_16k["keepRecentTokens"], 32000)
         self.assertLess(256000 - s256_16k["reserveTokens"], 256000 - 16384 - 4096)
 
         s256_64k = _pi_compaction_settings(256000, max_output_tokens=65536)["compaction"]
         self.assertTrue(s256_64k["enabled"])
         self.assertEqual(s256_64k["reserveTokens"], 85333)
-        self.assertEqual(s256_64k["keepRecentTokens"], 16000)
+        self.assertEqual(s256_64k["keepRecentTokens"], 32000)
         self.assertLess(256000 - s256_64k["reserveTokens"], 256000 - 65536 - 4096)
 
         s256_trig = _pi_compaction_settings(
@@ -842,13 +842,18 @@ class PrctlGuardTests(unittest.TestCase):
         )["compaction"]
         self.assertTrue(s256_trig["enabled"])
         self.assertEqual(s256_trig["reserveTokens"], 144000)
-        self.assertEqual(s256_trig["keepRecentTokens"], 16000)
+        self.assertEqual(s256_trig["keepRecentTokens"], 32000)
 
         s256_high_trig = _pi_compaction_settings(
             256000, max_output_tokens=65536, compaction_trigger_tokens=200000
         )["compaction"]
         self.assertEqual(s256_high_trig["reserveTokens"], 85333)
-        self.assertEqual(s256_high_trig["keepRecentTokens"], 16000)
+        self.assertEqual(s256_high_trig["keepRecentTokens"], 32000)
+
+        s_retry0 = _pi_compaction_settings(256000, max_retries=0)
+        self.assertEqual(s_retry0["retry"], {"enabled": False, "maxRetries": 0, "provider": {"maxRetries": 0}})
+        s_retry3 = _pi_compaction_settings(256000, max_retries=3)
+        self.assertEqual(s_retry3["retry"], {"enabled": True, "maxRetries": 3, "provider": {"maxRetries": 3}})
 
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_pi_settings_file(Path(tmp), 128000)
@@ -929,13 +934,22 @@ class PrctlGuardTests(unittest.TestCase):
         )
         d_on = _pi_model_descriptor(enabled_spec)
         self.assertTrue(d_on["reasoning"])
-        self.assertFalse(d_on["compat"]["supportsReasoningEffort"])
+        self.assertTrue(d_on["compat"]["supportsReasoningEffort"])
+        self.assertEqual(d_on["compat"]["thinkingFormat"], "deepseek")
+        self.assertFalse(d_on["compat"]["supportsStrictMode"])
         self.assertTrue(d_on["compat"]["requiresReasoningContentOnAssistantMessages"])
         self.assertEqual(d_on["maxTokens"], 65536)
         self.assertEqual(
             d_on["samplingParams"],
             {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
         )
+        self.assertFalse(d_off["compat"]["supportsStrictMode"])
+
+        from minecraft_harness.pi_runner import _pi_thinking_level_for_spec
+        self.assertEqual(_pi_thinking_level_for_spec(enabled_spec), "xhigh")
+        self.assertEqual(_pi_thinking_level_for_spec(disabled_spec), "off")
+        high_spec = SimpleNamespace(pi_model={"extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}})
+        self.assertEqual(_pi_thinking_level_for_spec(high_spec), "high")
 
     def test_system_prompt_includes_domain_neutral_hygiene_without_harness_terms(self):
         from types import SimpleNamespace
@@ -976,7 +990,7 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertNotIn("avoid polling teammates", lowered)
         self.assertIn("(async function(bot, require, console, globalThis)", prompt)
         self.assertIn("do not redeclare", lowered)
-        self.assertIn("not workspace files", lowered)
+        self.assertIn("bundled automatically on submit", lowered)
         self.assertIn("`process` is unavailable", lowered)
         self.assertIn("`globalThis`/`global`", prompt)
         self.assertIn("web search tools (web_search, web_fetch):", lowered)

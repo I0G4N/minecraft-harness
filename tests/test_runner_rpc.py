@@ -461,6 +461,40 @@ class RpcAsyncTests(unittest.IsolatedAsyncioTestCase):
             await self.client().call("recorder.read_events")
         self.assertEqual(raised.exception.error_type, "ValueError")
 
+    async def test_sync_client_reuses_persistent_socket_and_recovers_after_close(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        async def handler(agent_id, role, method, params):
+            return {"echo": params.get("n")}
+
+        await self.start_server(handler)
+        client = self.client()
+        loop = asyncio.get_running_loop()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                r1, sock1 = await loop.run_in_executor(
+                    pool, lambda: (client.call_sync("echo", {"n": 1}), getattr(client._local, "sock", None))
+                )
+                r2, sock2 = await loop.run_in_executor(
+                    pool, lambda: (client.call_sync("echo", {"n": 2}), getattr(client._local, "sock", None))
+                )
+                self.assertEqual(r1, {"echo": 1})
+                self.assertEqual(r2, {"echo": 2})
+                self.assertIsNotNone(sock1)
+                self.assertIs(sock1, sock2)
+                # Simulate server closing idle connection and confirm transparent reconnect.
+                for w in list(self.server._writers):
+                    w.close()
+                    await w.wait_closed()
+                r3, sock3 = await loop.run_in_executor(
+                    pool, lambda: (client.call_sync("echo", {"n": 3}), getattr(client._local, "sock", None))
+                )
+                self.assertEqual(r3, {"echo": 3})
+                self.assertIsNotNone(sock3)
+                self.assertIsNot(sock1, sock3)
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
