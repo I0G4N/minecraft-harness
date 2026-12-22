@@ -1445,6 +1445,25 @@ class ServerToolsTests(unittest.TestCase):
         self.assertEqual(header_map.get("transfer-encoding"), "chunked")
         self.assertNotIn("connection", header_map)
 
+    def test_compaction_model_error_records_compaction_purpose_and_bounded_pool_limits(self):
+        from minecraft_harness.pi_model_proxy import _HTTP_POOL_LIMITS
+
+        self.assertEqual(_HTTP_POOL_LIMITS.max_keepalive_connections, 4)
+        client = httpx.Client(trust_env=False, timeout=10.0)
+        self.addCleanup(client.close)
+        proxy = self.proxy(extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "high"})
+        self.upstream.script = [{"kind": "json", "status": 502, "body": {"error": {"message": "bad gateway"}}}]
+        resp = client.post(
+            proxy.base_url + "/chat/completions",
+            headers={"x-mc-request-purpose": "compaction"},
+            json=request_body(stream=False),
+        )
+        self.assertEqual(resp.status_code, 502)
+        self.assertTrue(self.rpc.settle_event.wait(5))
+        err_events = [ev for ev in self.rpc.events if ev.get("kind") == "model_error"]
+        self.assertTrue(err_events)
+        self.assertEqual(err_events[-1]["payload"]["purpose"], "compaction")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ in-flight work instead of leaving a shell/gateway call running for hours.
 from __future__ import annotations
 
 import asyncio
+import collections
 import itertools
 import json
 import os
@@ -130,12 +131,19 @@ def _timeout_message(exc):
 class RpcServer:
     """Concurrent, token-authenticated RPC server for runner/control-plane traffic."""
 
-    def __init__(self, socket_path, tokens, handler, *, max_frame_bytes=MAX_FRAME_BYTES, backlog=64):
+    def __init__(self, socket_path, tokens, handler, *, max_frame_bytes=MAX_FRAME_BYTES, backlog=64,
+                 idle_timeout_s=30.0):
         self.socket_path = Path(socket_path)
         self.tokens = dict(tokens)
         self.handler = handler
         self.max_frame_bytes = int(max_frame_bytes)
         self.backlog = int(backlog)
+        if idle_timeout_s is None:
+            self.idle_timeout_s = None
+        else:
+            if isinstance(idle_timeout_s, bool) or not isinstance(idle_timeout_s, (int, float)) or float(idle_timeout_s) <= 0:
+                raise ValueError("idle_timeout_s must be None or a positive number")
+            self.idle_timeout_s = float(idle_timeout_s)
         self.server = None
         self._started = False
         self._closed = False
@@ -246,9 +254,12 @@ class RpcServer:
             await self._send(writer, {"id": 0, "ok": True, "result": {"agent_id": agent_id, "role": role}})
             while not self._closing:
                 try:
-                    frame = await self._read_frame(reader)
+                    if self.idle_timeout_s is not None:
+                        frame = await asyncio.wait_for(self._read_frame(reader), timeout=self.idle_timeout_s)
+                    else:
+                        frame = await self._read_frame(reader)
                     request_id, method, params = self._validate_request(frame)
-                except (_FramingError, asyncio.IncompleteReadError, ConnectionError):
+                except (asyncio.TimeoutError, TimeoutError, _FramingError, asyncio.IncompleteReadError, ConnectionError):
                     return
                 keep_open = await self._serve_request(reader, writer, agent_id, role, request_id, method, params)
                 if not keep_open:
@@ -376,10 +387,16 @@ class RpcServer:
             pass
 
 
-def _close_pooled_sockets(lock: threading.Lock, sockets_set: set[socket.socket]) -> None:
+def _close_pooled_sockets(
+    lock: threading.Lock,
+    pool: collections.deque[socket.socket],
+    active: set[socket.socket],
+) -> None:
     with lock:
-        sockets = list(sockets_set)
-        sockets_set.clear()
+        sockets = list(pool)
+        pool.clear()
+        sockets.extend(active)
+        active.clear()
     for sock in sockets:
         try:
             sock.close()
@@ -388,10 +405,10 @@ def _close_pooled_sockets(lock: threading.Lock, sockets_set: set[socket.socket])
 
 
 class RpcClient:
-    """Per-process RPC client with thread-local persistent Unix sockets for sync calls."""
+    """Per-process RPC client with a bounded idle Unix-socket pool for sync calls."""
 
     def __init__(self, socket_path, token, agent_id, role, *, max_frame_bytes=MAX_FRAME_BYTES,
-                 connect_timeout_s=10.0, default_call_timeout_s=None):
+                 connect_timeout_s=10.0, default_call_timeout_s=None, max_pool_size=4):
         self.socket_path = Path(socket_path)
         self.token = token
         self.agent_id = agent_id
@@ -407,38 +424,31 @@ class RpcClient:
                 or not 0 < float(default_call_timeout_s) <= 3600):
             raise ValueError("default_call_timeout_s must be a positive number <= 3600")
         self.default_call_timeout_s = float(default_call_timeout_s)
+        self._max_pool_size = max(0, int(max_pool_size))
         self._request_ids = itertools.count(1)
         self._read_limit = self.max_frame_bytes + _HEADER_BYTES
         self._hello = {"id": 0, "method": "hello",
                        "params": {"token": token, "agent_id": agent_id, "role": role}}
-        self._local = threading.local()
         self._sockets_lock = threading.Lock()
-        self._all_sockets: set[socket.socket] = set()
+        self._pool: collections.deque[socket.socket] = collections.deque()
+        self._active_sockets: set[socket.socket] = set()
+        self._closed = False
         self._finalizer = weakref.finalize(
-            self, _close_pooled_sockets, self._sockets_lock, self._all_sockets
+            self, _close_pooled_sockets, self._sockets_lock, self._pool, self._active_sockets
         )
 
     def close(self) -> None:
         with self._sockets_lock:
-            sockets = list(self._all_sockets)
-            self._all_sockets.clear()
-        if getattr(self._local, "sock", None) is not None:
-            self._local.sock = None
+            self._closed = True
+            sockets = list(self._pool)
+            self._pool.clear()
+            sockets.extend(self._active_sockets)
+            self._active_sockets.clear()
         for sock in sockets:
             try:
                 sock.close()
             except OSError:
                 pass
-
-    def _discard_thread_socket(self, sock) -> None:
-        if getattr(self._local, "sock", None) is sock:
-            self._local.sock = None
-        with self._sockets_lock:
-            self._all_sockets.discard(sock)
-        try:
-            sock.close()
-        except OSError:
-            pass
 
     @staticmethod
     def _socket_looks_alive(sock) -> bool:
@@ -451,12 +461,28 @@ class RpcClient:
         except OSError:
             return False
 
-    def _get_or_connect_sync_socket(self):
-        cached = getattr(self._local, "sock", None)
-        if cached is not None:
+    def _checkout_sync_socket(self):
+        while True:
+            with self._sockets_lock:
+                if self._closed:
+                    raise ConnectionError("RPC client is closed")
+                cached = self._pool.pop() if self._pool else None
+            if cached is None:
+                break
             if self._socket_looks_alive(cached):
+                with self._sockets_lock:
+                    if self._closed:
+                        try:
+                            cached.close()
+                        except OSError:
+                            pass
+                        raise ConnectionError("RPC client is closed")
+                    self._active_sockets.add(cached)
                 return cached, True
-            self._discard_thread_socket(cached)
+            try:
+                cached.close()
+            except OSError:
+                pass
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.settimeout(self.connect_timeout_s)
@@ -469,10 +495,29 @@ class RpcClient:
             except OSError:
                 pass
             raise
-        self._local.sock = sock
         with self._sockets_lock:
-            self._all_sockets.add(sock)
+            if self._closed:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise ConnectionError("RPC client is closed")
+            self._active_sockets.add(sock)
         return sock, False
+
+    def _release_sync_socket(self, sock, *, reusable: bool) -> None:
+        should_close = False
+        with self._sockets_lock:
+            self._active_sockets.discard(sock)
+            if reusable and not self._closed and len(self._pool) < self._max_pool_size:
+                self._pool.append(sock)
+            else:
+                should_close = True
+        if should_close:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _call_timeout(self, method, timeout_s):
         """Explicit timeout wins; long-running game calls are exempt from the default."""
@@ -491,16 +536,16 @@ class RpcClient:
         for attempt in range(2):
             sock = None
             reused = False
-            sent = False
+            released = False
             try:
-                sock, reused = self._get_or_connect_sync_socket()
+                sock, reused = self._checkout_sync_socket()
                 sock.settimeout(timeout)
                 try:
                     self._sync_send(sock, request)
-                    sent = True
                 except (BrokenPipeError, ConnectionResetError):
                     if reused and attempt == 0:
-                        self._discard_thread_socket(sock)
+                        self._release_sync_socket(sock, reusable=False)
+                        released = True
                         continue
                     raise
                 try:
@@ -509,31 +554,42 @@ class RpcClient:
                     if reused and attempt == 0:
                         # Server may have closed an idle keep-alive socket right as we wrote;
                         # reconnect once only when the socket was reused.
-                        self._discard_thread_socket(sock)
+                        self._release_sync_socket(sock, reusable=False)
+                        released = True
                         continue
                     raise
-                return self._unwrap(frame, request_id)
-            except RpcError:
+                result = self._unwrap(frame, request_id)
+                self._release_sync_socket(sock, reusable=True)
+                released = True
+                return result
+            except RpcError as exc:
+                if sock is not None and not released:
+                    self._release_sync_socket(sock, reusable=(exc.error_type != "CancelledError"))
+                    released = True
                 raise
             except _TransportClosed as exc:
-                if sock is not None:
-                    self._discard_thread_socket(sock)
+                if sock is not None and not released:
+                    self._release_sync_socket(sock, reusable=False)
+                    released = True
                 raise RpcError("ConnectionError", str(exc), retryable=True) from exc
             except _FramingError as exc:
-                if sock is not None:
-                    self._discard_thread_socket(sock)
+                if sock is not None and not released:
+                    self._release_sync_socket(sock, reusable=False)
+                    released = True
                 raise RpcError("ProtocolError", str(exc), retryable=exc.retryable) from exc
             except TimeoutError as exc:
-                if sock is not None:
-                    self._discard_thread_socket(sock)
+                if sock is not None and not released:
+                    self._release_sync_socket(sock, reusable=False)
+                    released = True
                 raise RpcError("TimeoutError", _timeout_message(exc), retryable=True) from exc
             except OSError as exc:
-                if sock is not None:
-                    self._discard_thread_socket(sock)
+                if sock is not None and not released:
+                    self._release_sync_socket(sock, reusable=False)
+                    released = True
                 raise RpcError(type(exc).__name__, str(exc), retryable=isinstance(exc, ConnectionError)) from exc
             finally:
-                if sent is False and sock is not None and attempt == 1:
-                    self._discard_thread_socket(sock)
+                if sock is not None and not released:
+                    self._release_sync_socket(sock, reusable=False)
 
     def _sync_send(self, sock, frame):
         sock.sendall(_encode_frame(frame, self.max_frame_bytes))

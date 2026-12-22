@@ -56,6 +56,10 @@ ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 # keeps a disconnected Pi request alive and can spend a model call after resume;
 # bound the wait and abort the attempt instead.
 ADMISSION_WAIT_TIMEOUT_S = 30.0
+_HTTP_POOL_LIMITS = httpx.Limits(
+    max_connections=16, max_keepalive_connections=4, keepalive_expiry=25.0
+)
+_HANDLER_IDLE_TIMEOUT_S = 30.0
 # Random per-run credential Pi must present on every loopback model request.
 # Pi's models.json provider apiKey carries it; the file is removed after the
 # first authenticated request so a model-directed shell cannot read it.
@@ -896,6 +900,7 @@ class PiModelProxy:
             if self._http_client is None:
                 self._http_client = httpx.Client(
                     timeout=self.timeout_s, transport=self._transport,
+                    limits=_HTTP_POOL_LIMITS,
                     trust_env=(self.forwarder_socket is None
                                and not _is_loopback_url(self.upstream_url)))
             return self._http_client
@@ -1411,7 +1416,7 @@ class PiModelProxy:
                         "message": (upstream_error_excerpt
                                     or f"upstream model returned HTTP {upstream_error_status}"),
                         "latency_ms": round(latency_ms, 3),
-                        "purpose": self.purpose,
+                        "purpose": effective_purpose,
                         "role": self.role,
                         "reservation_id": reservation,
                     })
@@ -1428,7 +1433,7 @@ class PiModelProxy:
                         "error": type(error).__name__ if error is not None else "IncompleteUpstreamStream",
                         "message": (str(error)[:300] if error is not None else
                                     "upstream stream ended before completion"),
-                        "purpose": self.purpose,
+                        "purpose": effective_purpose,
                         "role": self.role,
                         "reservation_id": reservation,
                     })
@@ -1445,7 +1450,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         try:
-            self.connection.settimeout(max(30.0, self.proxy.timeout_s + 30.0))
+            self.connection.settimeout(_HANDLER_IDLE_TIMEOUT_S)
         except OSError:
             pass
 
@@ -1474,7 +1479,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.proxy._handle_get(self)
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self.proxy._handle_post(self)
+        try:
+            self.connection.settimeout(max(_HANDLER_IDLE_TIMEOUT_S, self.proxy.timeout_s + 30.0))
+        except OSError:
+            pass
+        try:
+            self.proxy._handle_post(self)
+        finally:
+            try:
+                self.connection.settimeout(_HANDLER_IDLE_TIMEOUT_S)
+            except OSError:
+                pass
 
     def _send_json(self, status: int, value: Any) -> None:
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -1553,7 +1568,7 @@ class _ForwarderHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         try:
-            self.connection.settimeout(max(30.0, self.forwarder.timeout_s + 30.0))
+            self.connection.settimeout(_HANDLER_IDLE_TIMEOUT_S)
         except OSError:
             pass
 
@@ -1570,7 +1585,17 @@ class _ForwarderHandler(BaseHTTPRequestHandler):
                                         "type": "invalid_request_error"}})
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self.forwarder._handle_post(self)
+        try:
+            self.connection.settimeout(max(_HANDLER_IDLE_TIMEOUT_S, self.forwarder.timeout_s + 30.0))
+        except OSError:
+            pass
+        try:
+            self.forwarder._handle_post(self)
+        finally:
+            try:
+                self.connection.settimeout(_HANDLER_IDLE_TIMEOUT_S)
+            except OSError:
+                pass
 
     def _send_json(self, status: int, value: Any) -> None:
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -1690,6 +1715,7 @@ class PiModelForwarder:
             if self._http_client is None:
                 self._http_client = httpx.Client(
                     timeout=self.timeout_s, transport=self._transport,
+                    limits=_HTTP_POOL_LIMITS,
                     trust_env=False)
             return self._http_client
 

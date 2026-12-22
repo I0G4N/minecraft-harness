@@ -1767,6 +1767,10 @@ def main(argv: list[str] | None = None) -> int:
         if guard.stop_event.is_set():
             prepared.bridge.stop()
             prepared.proxy.stop()
+            try:
+                prepared.client.close()
+            except Exception:
+                pass
             return 0
         try:
             return asyncio.run(_run_prepared(prepared, guard.stop_event,
@@ -1783,6 +1787,10 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             try:
                 prepared.proxy.stop()
+            except Exception:
+                pass
+            try:
+                prepared.client.close()
             except Exception:
                 pass
             try:

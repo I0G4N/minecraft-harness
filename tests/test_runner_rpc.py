@@ -473,10 +473,10 @@ class RpcAsyncTests(unittest.IsolatedAsyncioTestCase):
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 r1, sock1 = await loop.run_in_executor(
-                    pool, lambda: (client.call_sync("echo", {"n": 1}), getattr(client._local, "sock", None))
+                    pool, lambda: (client.call_sync("echo", {"n": 1}), client._pool[-1] if client._pool else None)
                 )
                 r2, sock2 = await loop.run_in_executor(
-                    pool, lambda: (client.call_sync("echo", {"n": 2}), getattr(client._local, "sock", None))
+                    pool, lambda: (client.call_sync("echo", {"n": 2}), client._pool[-1] if client._pool else None)
                 )
                 self.assertEqual(r1, {"echo": 1})
                 self.assertEqual(r2, {"echo": 2})
@@ -487,11 +487,67 @@ class RpcAsyncTests(unittest.IsolatedAsyncioTestCase):
                     w.close()
                     await w.wait_closed()
                 r3, sock3 = await loop.run_in_executor(
-                    pool, lambda: (client.call_sync("echo", {"n": 3}), getattr(client._local, "sock", None))
+                    pool, lambda: (client.call_sync("echo", {"n": 3}), client._pool[-1] if client._pool else None)
                 )
                 self.assertEqual(r3, {"echo": 3})
                 self.assertIsNotNone(sock3)
                 self.assertIsNot(sock1, sock3)
+        finally:
+            client.close()
+
+    async def test_sync_client_bounded_pool_does_not_leak_across_ephemeral_threads(self):
+        import threading
+
+        async def handler(agent_id, role, method, params):
+            return {"echo": params.get("n")}
+
+        await self.start_server(handler)
+        client = self.client()
+        errors = []
+        results = []
+        lock = threading.Lock()
+
+        def worker(n):
+            try:
+                res = client.call_sync("echo", {"n": n})
+                with lock:
+                    results.append(res)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        try:
+            for i in range(30):
+                t = threading.Thread(target=worker, args=(i,))
+                t.start()
+                await asyncio.to_thread(t.join, 5)
+                self.assertFalse(t.is_alive())
+            await asyncio.sleep(0.05)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 30)
+            self.assertLessEqual(len(client._pool), 4)
+            self.assertEqual(len(client._active_sockets), 0)
+            self.assertLessEqual(len(self.server._writers), 4)
+        finally:
+            client.close()
+
+    async def test_server_idle_timeout_closes_stale_keepalive_and_client_reconnects(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        async def handler(agent_id, role, method, params):
+            return {"echo": params.get("n")}
+
+        await self.start_server(handler, idle_timeout_s=0.15)
+        client = self.client()
+        loop = asyncio.get_running_loop()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                r1 = await loop.run_in_executor(pool, lambda: client.call_sync("echo", {"n": 1}))
+                self.assertEqual(r1, {"echo": 1})
+                await asyncio.sleep(0.30)
+                self.assertEqual(len(self.server._writers), 0)
+                r2 = await loop.run_in_executor(pool, lambda: client.call_sync("echo", {"n": 2}))
+                self.assertEqual(r2, {"echo": 2})
         finally:
             client.close()
 

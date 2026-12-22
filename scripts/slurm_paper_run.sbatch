@@ -119,6 +119,11 @@ MC_STACK_START_TIMEOUT_S="${MC_STACK_START_TIMEOUT_S:-300}"
 
 mkdir -p "/ssd_data1/users/${USER}/logs" "$(dirname "$MC_LOG")" "$MC_BACKUP_DIR"
 
+# Raise soft open-file limit for long-running Supervisor + multi-runner RPC/HTTP servers.
+if [ "$(ulimit -Sn 2>/dev/null || echo 0)" -lt 65536 ] 2>/dev/null; then
+  ulimit -n 65536 2>/dev/null || true
+fi
+
 # Ensure Rootless Podman runtime directory is available in non-interactive Slurm shells.
 if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
   UID_NUM="$(id -u)"
