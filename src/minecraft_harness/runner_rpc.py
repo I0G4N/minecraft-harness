@@ -453,12 +453,27 @@ class RpcClient:
     @staticmethod
     def _socket_looks_alive(sock) -> bool:
         try:
-            readable, _, _ = select.select([sock], [], [], 0)
-            if not readable:
-                return True
+            fd = sock.fileno()
+            if fd < 0:
+                return False
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(
+                    fd,
+                    select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL,
+                )
+                events = poller.poll(0)
+                if not events:
+                    return True
+                if events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    return False
+            else:
+                readable, _, _ = select.select([sock], [], [], 0)
+                if not readable:
+                    return True
             peek = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
             return bool(peek)
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def _checkout_sync_socket(self):

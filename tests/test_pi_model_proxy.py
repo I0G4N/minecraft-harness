@@ -1477,6 +1477,71 @@ class ServerToolsTests(unittest.TestCase):
         self.assertTrue(err_events)
         self.assertEqual(err_events[-1]["payload"]["purpose"], "compaction")
 
+    def test_local_503_tracks_proxy_errors_closes_connection_and_skips_pause_timeout(self):
+        client = httpx.Client(trust_env=False, timeout=10.0)
+        self.addCleanup(client.close)
+
+        # 1. Pause TimeoutError must NOT count as a proxy error.
+        self.rpc.admission_timeout = True
+        proxy = self.proxy()
+        resp_pause = client.post(proxy.base_url + "/chat/completions", json=request_body())
+        self.assertEqual(resp_pause.status_code, 503)
+        self.assertEqual(proxy.proxy_errors, 0)
+        self.assertEqual(proxy.consecutive_proxy_errors, 0)
+        self.assertNotEqual(resp_pause.headers.get("connection", "").lower(), "close")
+
+        # 2. Local budget.wait_admission RPC failure counts and sets Connection: close.
+        self.rpc.admission_timeout = False
+        orig_call = self.rpc.call_sync
+
+        def fail_admission(method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> Any:
+            if method == "budget.wait_admission":
+                raise FakeRpcError("ConnectionError", "rpc dead")
+            return orig_call(method, params, timeout_s=timeout_s)
+
+        with mock.patch.object(self.rpc, "call_sync", side_effect=fail_admission):
+            resp_adm = client.post(proxy.base_url + "/chat/completions", json=request_body())
+        self.assertEqual(resp_adm.status_code, 503)
+        self.assertEqual(resp_adm.headers.get("connection", "").lower(), "close")
+        self.assertEqual(proxy.proxy_errors, 1)
+        self.assertEqual(proxy.consecutive_proxy_errors, 1)
+        self.assertEqual(proxy.last_proxy_error, "budget admission unavailable")
+
+        # 3. Local budget.validate_request failure increments streak and closes connection.
+        self.rpc.validate_error = ("RuntimeError", "validator crashed")
+        resp_val = client.post(proxy.base_url + "/chat/completions", json=request_body())
+        self.assertEqual(resp_val.status_code, 503)
+        self.assertEqual(resp_val.headers.get("connection", "").lower(), "close")
+        self.assertEqual(proxy.proxy_errors, 2)
+        self.assertEqual(proxy.consecutive_proxy_errors, 2)
+        self.assertEqual(proxy.last_proxy_error, "budget validation unavailable")
+
+        # 4. Recovery resets consecutive_proxy_errors after model_request is recorded.
+        self.rpc.validate_error = None
+        resp_ok = client.post(proxy.base_url + "/chat/completions", json=request_body())
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(proxy.proxy_errors, 2)
+        self.assertEqual(proxy.consecutive_proxy_errors, 0)
+        self.assertIsNone(proxy.last_proxy_error)
+
+    def test_client_alive_uses_poll_even_if_select_raises_value_error(self):
+        import minecraft_harness.pi_model_proxy as mp
+        from types import SimpleNamespace
+
+        sock_a, sock_b = socket.socketpair()
+        try:
+            handler = SimpleNamespace(connection=sock_a)
+            with mock.patch.object(mp.select, "select", side_effect=ValueError("fd out of range")):
+                self.assertTrue(PiModelProxy._client_alive(handler))
+                sock_b.close()
+                self.assertFalse(PiModelProxy._client_alive(handler))
+        finally:
+            sock_a.close()
+            try:
+                sock_b.close()
+            except OSError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -834,6 +834,9 @@ class PiModelProxy:
         self.fatal_upstream_error = False
         self.last_upstream_status: int | None = None
         self.ledger_errors = 0
+        self.proxy_errors = 0
+        self.consecutive_proxy_errors = 0
+        self.last_proxy_error: str | None = None
         self.closed = False
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -990,6 +993,19 @@ class PiModelProxy:
         with self._lock:
             self.consecutive_upstream_errors = 0
             self.last_upstream_status = None
+            self.consecutive_proxy_errors = 0
+            self.last_proxy_error = None
+
+    def _note_proxy_error(self, reason: str) -> None:
+        with self._lock:
+            self.proxy_errors += 1
+            self.consecutive_proxy_errors += 1
+            self.last_proxy_error = str(reason)[:200]
+
+    def _clear_proxy_errors(self) -> None:
+        with self._lock:
+            self.consecutive_proxy_errors = 0
+            self.last_proxy_error = None
 
     @staticmethod
     def _client_alive(handler: "_ProxyHandler") -> bool:
@@ -998,13 +1014,28 @@ class PiModelProxy:
         if connection is None:
             return False
         try:
-            readable, _, _ = select.select([connection], [], [], 0)
-            if not readable:
-                return True
-            return bool(connection.recv(1, socket.MSG_PEEK))
+            fd = connection.fileno()
+            if fd < 0:
+                return False
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(
+                    fd,
+                    select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL,
+                )
+                events = poller.poll(0)
+                if not events:
+                    return True
+                if events[0][1] & (select.POLLERR | select.POLLNVAL):
+                    return False
+            else:
+                readable, _, _ = select.select([connection], [], [], 0)
+                if not readable:
+                    return True
+            return bool(connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
         except (BlockingIOError, InterruptedError):
             return True
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def _note_ledger_error(self) -> None:
@@ -1188,6 +1219,8 @@ class PiModelProxy:
                     "message": "run is paused; model admission timed out",
                     "type": "service_unavailable"}})
             else:
+                self._note_proxy_error("budget admission unavailable")
+                handler.close_connection = True
                 handler._send_json(503, {"error": {"message": "budget admission unavailable",
                                                    "type": "service_unavailable"}})
             return
@@ -1210,6 +1243,8 @@ class PiModelProxy:
                     "message": "model request exceeds the budget bound",
                     "type": "budget_exhausted"}})
             else:
+                self._note_proxy_error("budget validation unavailable")
+                handler.close_connection = True
                 handler._send_json(503, {"error": {
                     "message": "budget validation unavailable",
                     "type": "service_unavailable"}})
@@ -1235,11 +1270,15 @@ class PiModelProxy:
                     "message": "team model budget exhausted",
                     "type": "budget_exhausted"}})
             else:
+                self._note_proxy_error("model admission unavailable")
+                handler.close_connection = True
                 handler._send_json(503, {"error": {
                     "message": "model admission unavailable",
                     "type": "service_unavailable"}})
             return
         if not isinstance(reservation, str) or not reservation:
+            self._note_proxy_error("model admission returned no reservation")
+            handler.close_connection = True
             handler._send_json(503, {"error": {"message": "model admission returned no reservation",
                                               "type": "service_unavailable"}})
             return
@@ -1266,10 +1305,13 @@ class PiModelProxy:
                     "role": self.role, "reservation_id": reservation, "runtime": "pi"})
             except Exception:
                 self._note_ledger_error()
+                self._note_proxy_error("model request could not be recorded")
+                handler.close_connection = True
                 handler._send_json(503, {"error": {
                     "message": "model request could not be recorded",
                     "type": "service_unavailable"}})
                 return
+            self._clear_proxy_errors()
 
             # 4. Upstream call; relay bytes and capture bounded evidence.
             encoded = json.dumps(upstream_body, ensure_ascii=False, default=str).encode("utf-8")
@@ -1501,8 +1543,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _send_raw(self, status: int, headers: dict[str, str], payload: bytes) -> None:
         try:
             self.send_response(status)
+            has_connection = any(k.lower() == "connection" for k in headers)
             for name, value in headers.items():
                 self.send_header(name, str(value))
+            if self.close_connection and not has_connection:
+                self.send_header("connection", "close")
             self.end_headers()
             if payload:
                 self.wfile.write(payload)
@@ -1607,8 +1652,11 @@ class _ForwarderHandler(BaseHTTPRequestHandler):
     def _send_raw(self, status: int, headers: dict[str, str], payload: bytes) -> None:
         try:
             self.send_response(status)
+            has_connection = any(k.lower() == "connection" for k in headers)
             for name, value in headers.items():
                 self.send_header(name, str(value))
+            if self.close_connection and not has_connection:
+                self.send_header("connection", "close")
             self.end_headers()
             if payload:
                 self.wfile.write(payload)

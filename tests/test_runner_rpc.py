@@ -551,6 +551,34 @@ class RpcAsyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             client.close()
 
+    def test_socket_looks_alive_uses_poll_and_handles_select_value_error(self):
+        from unittest import mock
+        import minecraft_harness.runner_rpc as rr
+
+        sock_a, sock_b = socket.socketpair()
+        try:
+            # Even if select.select would raise ValueError (FD >= 1024), poll() succeeds.
+            with mock.patch.object(rr.select, "select", side_effect=ValueError("fd out of range")):
+                self.assertTrue(RpcClient._socket_looks_alive(sock_a))
+                sock_b.close()
+                self.assertFalse(RpcClient._socket_looks_alive(sock_a))
+            # On platforms without poll(), ValueError from select() returns False instead of leaking.
+            sock_c, sock_d = socket.socketpair()
+            try:
+                with mock.patch.object(rr.select, "poll", create=True) as _poll, \
+                     mock.patch.object(rr.select, "select", side_effect=ValueError("fd out of range")):
+                    delattr(rr.select, "poll")
+                    self.assertFalse(RpcClient._socket_looks_alive(sock_c))
+            finally:
+                sock_c.close()
+                sock_d.close()
+        finally:
+            sock_a.close()
+            try:
+                sock_b.close()
+            except OSError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

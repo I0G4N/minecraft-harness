@@ -2142,6 +2142,12 @@ def _handle_pi_event(prepared: PreparedPiRunner, record: dict[str, Any],
         state["compaction_reason"] = record.get("reason")
     elif record_type == "compaction_end":
         result = record.get("result")
+        if result is None:
+            state["consecutive_failed_compactions"] = (
+                int(state.get("consecutive_failed_compactions", 0) or 0) + 1
+            )
+        else:
+            state["consecutive_failed_compactions"] = 0
         reason = state.get("compaction_reason") or record.get("reason")
 
         def _record_compact() -> None:
@@ -2388,6 +2394,60 @@ async def _session_loop_inner(prepared: PreparedPiRunner,
                 "runtime": "pi", "status": result["status"],
                 "turns": _turns(state), "reason": "pi_upstream_errors"})
             return result
+        raw_cpe = getattr(prepared.proxy, "consecutive_proxy_errors", 0)
+        consecutive_proxy_errors = raw_cpe if type(raw_cpe) is int else 0
+        raw_pe = getattr(prepared.proxy, "proxy_errors", 0)
+        proxy_errors = raw_pe if type(raw_pe) is int else 0
+        last_proxy_error = getattr(prepared.proxy, "last_proxy_error", None)
+        if not isinstance(last_proxy_error, str):
+            last_proxy_error = None
+        if consecutive_proxy_errors >= max_model_failures:
+            await _terminate_process(process)
+            result = {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "turns": _turns(state),
+                "reason": "pi_proxy_errors",
+                "proxy_errors": proxy_errors,
+                "consecutive_proxy_errors": consecutive_proxy_errors,
+                "last_proxy_error": last_proxy_error,
+            }
+            prepared.append_event("agent_error", {
+                "runtime": "pi",
+                "error": "pi_proxy_errors",
+                "proxy_errors": proxy_errors,
+                "consecutive_proxy_errors": consecutive_proxy_errors,
+                "last_proxy_error": last_proxy_error,
+            })
+            prepared.append_event("agent_stopped", {
+                "runtime": "pi",
+                "status": result["status"],
+                "turns": _turns(state),
+                "reason": "pi_proxy_errors",
+            })
+            return result
+        consecutive_failed_compactions = int(state.get("consecutive_failed_compactions", 0) or 0)
+        if consecutive_failed_compactions >= max_model_failures:
+            await _terminate_process(process)
+            result = {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "turns": _turns(state),
+                "reason": "pi_compaction_loop",
+                "consecutive_failed_compactions": consecutive_failed_compactions,
+            }
+            prepared.append_event("agent_error", {
+                "runtime": "pi",
+                "error": "pi_compaction_loop",
+                "consecutive_failed_compactions": consecutive_failed_compactions,
+            })
+            prepared.append_event("agent_stopped", {
+                "runtime": "pi",
+                "status": result["status"],
+                "turns": _turns(state),
+                "reason": "pi_compaction_loop",
+            })
+            return result
         no_progress_limit = int(prepared.spec.agent_config.get("max_no_progress_turns", 120) or 120)
         no_progress_limit = max(1, min(no_progress_limit, 100000))
         state["no_progress_turns"] = int(state.get("no_progress_turns", 0)) + 1
@@ -2408,6 +2468,24 @@ async def _session_loop_inner(prepared: PreparedPiRunner,
             prepared.append_event("agent_stopped", {
                 "runtime": "pi", "status": "turns_exhausted", "turns": _turns(state)})
             return result
+        fault_streak = max(consecutive_proxy_errors, consecutive_failed_compactions - 1)
+        if fault_streak > 0:
+            raw_base = prepared.spec.agent_config.get("proxy_error_backoff_base_s", 0.5)
+            try:
+                base_backoff = max(0.0, float(raw_base))
+            except (TypeError, ValueError):
+                base_backoff = 0.5
+            delay = min(15.0, base_backoff * (2 ** min(fault_streak - 1, 5)))
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+                if stop_event.is_set():
+                    state["stop_requested"] = True
+                    reason = ("session_limit" if state.get("session_limit")
+                              else "budget_stop" if state.get("budget_stopped") else "signal")
+                    return await _abort_and_wait(prepared, process, queue, state, reason)
         await send_prompt(CONTINUATION_PROMPT)
 
 

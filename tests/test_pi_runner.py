@@ -1106,5 +1106,127 @@ class PrctlGuardTests(unittest.TestCase):
             })
 
 
+class PiSessionLoopCircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_loop_circuit_breaks_on_proxy_errors_and_compaction_loop(self):
+        from types import SimpleNamespace
+        from minecraft_harness.pi_runner import _session_loop_inner
+
+        class FakeStdin:
+            def __init__(self) -> None:
+                self.writes: list[bytes] = []
+
+            def write(self, data: bytes) -> None:
+                self.writes.append(data)
+
+            async def drain(self) -> None:
+                return None
+
+            def is_closing(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                return None
+
+        class FakeClient:
+            async def call(self, method: str, params: Any = None, *, timeout_s: float | None = None) -> Any:
+                return False
+
+        def make_prepared(proxy: Any, agent_config: dict[str, Any]) -> tuple[Any, list[tuple[str, dict[str, Any]]]]:
+            events: list[tuple[str, dict[str, Any]]] = []
+            spec = SimpleNamespace(
+                agent_id="player1",
+                pi_model={"model": "fake"},
+                agent_config=agent_config,
+            )
+            prepared = SimpleNamespace(
+                spec=spec,
+                proxy=proxy,
+                client=FakeClient(),
+                session_resume=False,
+                session_rotated=False,
+                append_event=lambda kind, payload: events.append((kind, payload)),
+                enqueue_event=lambda fn: fn(),
+                put_artifact=lambda value, limit, kind="": {"sha256": "deadbeef"},
+            )
+            return prepared, events
+
+        # 1. Local proxy error streak trips pi_proxy_errors immediately.
+        proxy_err = SimpleNamespace(
+            denials=0,
+            fatal_upstream_error=False,
+            consecutive_upstream_errors=0,
+            upstream_errors=0,
+            last_upstream_status=None,
+            proxy_errors=3,
+            consecutive_proxy_errors=3,
+            last_proxy_error="budget admission unavailable",
+        )
+        prepared, events = make_prepared(proxy_err, {
+            "max_turns": 100,
+            "max_no_progress_turns": 100,
+            "max_model_failures": 3,
+            "proxy_error_backoff_base_s": 0.001,
+        })
+        queue: asyncio.Queue = asyncio.Queue()
+        await queue.put({"type": "agent_settled", "aborted": False})
+        stop_event = asyncio.Event()
+        stop_wait = asyncio.create_task(stop_event.wait())
+        process = SimpleNamespace(returncode=None, pid=12345, stdin=FakeStdin())
+        try:
+            with mock.patch("minecraft_harness.pi_runner._terminate_process", new=mock.AsyncMock()) as term:
+                result = await _session_loop_inner(
+                    prepared, process, process.stdin, queue, stop_event, stop_wait, {"rounds": 0},
+                    initial_prompt="go",
+                )
+        finally:
+            stop_wait.cancel()
+            await asyncio.gather(stop_wait, return_exceptions=True)
+        term.assert_awaited_once()
+        self.assertEqual(result["status"], "infra_failed")
+        self.assertEqual(result["reason"], "pi_proxy_errors")
+        self.assertEqual(result["proxy_errors"], 3)
+        self.assertEqual(result["last_proxy_error"], "budget admission unavailable")
+        self.assertTrue(any(k == "agent_error" and p.get("error") == "pi_proxy_errors" for k, p in events))
+
+        # 2. Repeated compaction_end(result=None) trips pi_compaction_loop with backoff.
+        healthy_proxy = SimpleNamespace(
+            denials=0,
+            fatal_upstream_error=False,
+            consecutive_upstream_errors=0,
+            upstream_errors=0,
+            last_upstream_status=None,
+            proxy_errors=0,
+            consecutive_proxy_errors=0,
+            last_proxy_error=None,
+        )
+        prepared2, events2 = make_prepared(healthy_proxy, {
+            "max_turns": 100,
+            "max_no_progress_turns": 100,
+            "max_model_failures": 3,
+            "proxy_error_backoff_base_s": 0.001,
+        })
+        queue2: asyncio.Queue = asyncio.Queue()
+        for _ in range(3):
+            await queue2.put({"type": "compaction_end", "reason": "threshold", "result": None})
+            await queue2.put({"type": "agent_settled", "aborted": False})
+        stop_event2 = asyncio.Event()
+        stop_wait2 = asyncio.create_task(stop_event2.wait())
+        process2 = SimpleNamespace(returncode=None, pid=12346, stdin=FakeStdin())
+        try:
+            with mock.patch("minecraft_harness.pi_runner._terminate_process", new=mock.AsyncMock()) as term2:
+                result2 = await _session_loop_inner(
+                    prepared2, process2, process2.stdin, queue2, stop_event2, stop_wait2, {"rounds": 0},
+                    initial_prompt="go",
+                )
+        finally:
+            stop_wait2.cancel()
+            await asyncio.gather(stop_wait2, return_exceptions=True)
+        term2.assert_awaited_once()
+        self.assertEqual(result2["status"], "infra_failed")
+        self.assertEqual(result2["reason"], "pi_compaction_loop")
+        self.assertEqual(result2["consecutive_failed_compactions"], 3)
+        self.assertTrue(any(k == "agent_error" and p.get("error") == "pi_compaction_loop" for k, p in events2))
+
+
 if __name__ == "__main__":
     unittest.main()
