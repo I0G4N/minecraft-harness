@@ -172,7 +172,7 @@ const jobs = new Map();
 const controlOwners = new Map();
 let goalOwner = null;
 const runDeadline = performance.now() + (config.runDeadlineAt ? Math.max(0, config.runDeadlineAt - Date.now()) : config.remainingRunMs ?? 129600000);
-const makeScope = (id, jobId = null) => ({ id, jobId, actions: new Set(), timers: new Map(), listeners: [], closed: false, cancelled: false, functionDone: false, logCount: 0, logBytes: 0, logsSuppressed: 0, logsTruncated: 0 });
+const makeScope = (id, jobId = null) => ({ id, jobId, actions: new Set(), timers: new Map(), listeners: [], closed: false, cancelled: false, functionDone: false, logCount: 0, logBytes: 0, logsSuppressed: 0, logsTruncated: 0, lastLogLevel: null, lastLogMessage: null, consecutiveSameLog: 0, repeatedLogCount: 0 });
 function cleanup(scope) {
   scope.closed = true;
   let controlsStopped = 0; let goalStopped = false;
@@ -202,6 +202,35 @@ const errorValue = error => {
   try { stack = safeString(error?.stack ?? '', ''); } catch {}
   return { name: name.slice(0, 128), message: message.slice(0, 16384), stack: stack.slice(0, 32768) };
 };
+const CONSECUTIVE_LOG_COALESCE_AFTER = 3;
+const REPEATED_LOG_FLUSH_BATCH = 1000;
+function emitScopedLogLine(scope, level, message, argTruncated = false) {
+  if (!scope || scope.closed) return;
+  if (pendingSends >= 48 || scope.logCount >= (config.maxLogs ?? 128) || scope.logBytes >= (config.maxLogBytes ?? 262144)) { scope.logsSuppressed++; return; }
+  const text = String(message ?? '');
+  const limit = Math.min(16384, Math.max(0, (config.maxLogBytes ?? 262144) - scope.logBytes));
+  let bounded = Buffer.from(text).subarray(0, limit).toString('utf8');
+  while (Buffer.byteLength(bounded) > limit) bounded = bounded.slice(0, -1);
+  if (Buffer.byteLength(text) > limit || argTruncated) scope.logsTruncated++;
+  scope.logBytes += Buffer.byteLength(bounded); scope.logCount++;
+  if (scope === currentScope) recordLog(level, bounded);
+  send({ type: 'log', execution_id: scope.id, job_id: scope.jobId, level, message: bounded });
+}
+function flushRepeatedLog(scope) {
+  if (!scope || scope.closed || scope.repeatedLogCount <= 0) return;
+  const count = scope.repeatedLogCount;
+  const level = scope.lastLogLevel || 'log';
+  const base = scope.lastLogMessage ?? '';
+  scope.repeatedLogCount = 0;
+  const suffix = ` (repeated ${count} more time${count === 1 ? '' : 's'})`;
+  let prefix = base;
+  const maxPrefixBytes = Math.max(0, 16384 - Buffer.byteLength(suffix));
+  if (Buffer.byteLength(prefix) > maxPrefixBytes) {
+    prefix = Buffer.from(prefix).subarray(0, maxPrefixBytes).toString('utf8');
+    while (Buffer.byteLength(prefix) > maxPrefixBytes) prefix = prefix.slice(0, -1);
+  }
+  emitScopedLogLine(scope, level, `${prefix}${suffix}`);
+}
 function scopedLogger() {
   return Object.fromEntries(['log', 'info', 'warn', 'error', 'debug'].map(level => [level, (...values) => {
     const scope = scopes.getStore();
@@ -210,19 +239,28 @@ function scopedLogger() {
       const bgText = values.slice(0, 32).map(value => typeof value === 'string' ? value.slice(0, 240) : JSON.stringify(serialize(value, 240))).join(' ');
       recordBackgroundLog(bgText);
     }
-    if (pendingSends >= 48 || scope.logCount >= (config.maxLogs ?? 128) || scope.logBytes >= (config.maxLogBytes ?? 262144)) { scope.logsSuppressed++; return; }
     const text = values.slice(0, 32).map(value => typeof value === 'string' ? value.slice(0, 16384) : JSON.stringify(serialize(value, 4096))).join(' ');
-    const limit = Math.min(16384, Math.max(0, (config.maxLogBytes ?? 262144) - scope.logBytes));
-    let message = Buffer.from(text).subarray(0, limit).toString('utf8');
-    while (Buffer.byteLength(message) > limit) message = message.slice(0, -1);
-    if (Buffer.byteLength(text) > limit || values.length > 32) scope.logsTruncated++;
-    scope.logBytes += Buffer.byteLength(message); scope.logCount++;
-    if (scope === currentScope) recordLog(level, message);
-    send({ type: 'log', execution_id: scope.id, job_id: scope.jobId, level, message });
+    if (scope.lastLogLevel === level && scope.lastLogMessage === text) {
+      scope.consecutiveSameLog += 1;
+      if (scope.consecutiveSameLog > CONSECUTIVE_LOG_COALESCE_AFTER) {
+        scope.repeatedLogCount += 1;
+        if (scope.repeatedLogCount >= REPEATED_LOG_FLUSH_BATCH) {
+          flushRepeatedLog(scope);
+        }
+        return;
+      }
+    } else {
+      flushRepeatedLog(scope);
+      scope.lastLogLevel = level;
+      scope.lastLogMessage = text;
+      scope.consecutiveSameLog = 1;
+    }
+    emitScopedLogLine(scope, level, text, values.length > 32);
   }]));
 }
 function finishJob(scope, status = 'succeeded', error = null) {
   if (scope.closed) return;
+  flushRepeatedLog(scope);
   const summary = cleanup(scope);
   clearInterval(scope.monitor);
   scope.status = status;
@@ -1119,7 +1157,10 @@ function installBot(client) {
   }
   for (const event of ['chat', 'whisper', 'death', 'respawn', 'kicked', 'end', 'error']) {
     addBotListener(client, event, (...args) => {
-      const encoded = boundedValue(args, 32768);
+      const wireArgs = (event === 'chat' || event === 'whisper')
+        ? [String(args[0] ?? ''), String(args[1] ?? '')]
+        : args;
+      const encoded = boundedValue(wireArgs, 32768);
       send({ type: 'event', kind: event, payload: encoded.value, payload_truncated: encoded.truncated });
     });
   }
@@ -2322,6 +2363,7 @@ async function execute(message) {
 
 function completeScope(scope, result, error, timedOut, options = {}) {
   if (scope.completed) return;
+  flushRepeatedLog(scope);
   scope.completed = true;
   if (currentScope === scope) currentScope = null;
   const unfinishedActions = scope.actions.size;
@@ -2368,6 +2410,7 @@ function abortExecution(executionId) {
     return false;
   }
   const scope = currentScope;
+  flushRepeatedLog(scope);
   scope.aborted = true;
   currentScope = null;
   retainLeftover(scope);

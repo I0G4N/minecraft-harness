@@ -251,6 +251,129 @@ class ObserverRpcTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([ev["event_seq"] for ev in raw["events"]], list(range(1, 11)))
 
+    async def test_records_read_digest_compacts_legacy_bot_chat_ast_and_execution_failures(self):
+        src_hash = self.grant("player1", "console.log('boom');")
+        huge_ast = {
+            "json": {"translate": "<%s> %s", "with": [{"text": "player1"}, {"text": "x" * 2600}]},
+            "hoverEvent": {"action": "show_entity", "contents": {"id": "uuid"}},
+        }
+        self.recorder.add(
+            1,
+            "bot_chat",
+            {
+                "session_id": "sess-1",
+                "run_id": "run-1",
+                "world_epoch": 1,
+                "runtime_epoch": 1,
+                "mode": "minecraft",
+                "source": "bot_client",
+                "agent_id": "player1",
+                "kind": "bot_chat",
+                "execution_id": "exec-chat-1",
+                "received_at": "2026-12-22T07:00:00Z",
+                "payload": ["player1", "heading to fortress", "<%s> %s", huge_ast, None],
+            },
+            actor_id="player1",
+        )
+        self.recorder.add(
+            2,
+            "bot_death",
+            {
+                "session_id": "sess-1",
+                "run_id": "run-1",
+                "world_epoch": 1,
+                "runtime_epoch": 1,
+                "mode": "minecraft",
+                "source": "bot_client",
+                "agent_id": "player1",
+                "kind": "bot_death",
+                "cursor": 99,
+                "received_at": "2026-12-22T07:00:05Z",
+                "execution_id": "exec-fail-1",
+                "payload": [],
+            },
+            actor_id="player1",
+        )
+        long_logs = [{"level": "log", "message": f"step-{i:02d} " + ("m" * 300)} for i in range(40)]
+        self.recorder.add(
+            3,
+            "execution_failed",
+            {
+                "session_id": "sess-1",
+                "run_id": "run-1",
+                "world_epoch": 1,
+                "runtime_epoch": 1,
+                "mode": "minecraft",
+                "source": "runtime",
+                "agent_id": "player1",
+                "kind": "execution_failed",
+                "cursor": 100,
+                "received_at": "2026-12-22T07:00:10Z",
+                "execution_id": "exec-fail-1",
+                "payload": {
+                    "error": {"name": "Error", "message": "boom"},
+                    "reset_reason": None,
+                    "record": {
+                        "execution_id": "exec-fail-1",
+                        "status": "failed",
+                        "error": {"name": "Error", "message": "boom"},
+                        "source_ref": {"hash": src_hash, "sha256": src_hash},
+                        "logs": long_logs,
+                        "result": {"big": "r" * 2000},
+                        "before": {"position": {"x": 1, "y": 64, "z": 2}, "health": 20, "inventory": [{"name": "dirt", "count": 64}] * 20},
+                        "after": {"position": {"x": 3, "y": 64, "z": 4}, "health": 10, "inventory": [{"name": "dirt", "count": 60}] * 20},
+                    },
+                },
+            },
+            actor_id="player1",
+        )
+
+        digest = await self.hub.handle(
+            "observer", "observer", "observer.records_read",
+            {"after": 0, "limit": 10, "view": "digest"},
+        )
+        by_seq = {ev["event_seq"]: ev for ev in digest["events"]}
+        self.assertEqual(set(by_seq.keys()), {1, 2, 3})
+
+        chat_ev = by_seq[1]
+        self.assertEqual(chat_ev["payload"]["sender"], "player1")
+        self.assertEqual(chat_ev["payload"]["message"], "heading to fortress")
+        self.assertEqual(chat_ev["payload"]["payload"], ["player1", "heading to fortress"])
+        self.assertLess(len(json.dumps(chat_ev)), 500)
+
+        death_ev = by_seq[2]
+        self.assertNotIn("session_id", death_ev["payload"])
+        self.assertNotIn("world_epoch", death_ev["payload"])
+        self.assertEqual(death_ev["payload"]["cursor"], 99)
+
+        fail_ev = by_seq[3]
+        self.assertNotIn("session_id", fail_ev["payload"])
+        fail_rec = fail_ev["payload"]["payload"]["record"]
+        self.assertEqual(fail_rec["logs_omitted"], 32)
+        self.assertEqual(len(fail_rec["logs"]), 8)
+        self.assertTrue(all(len(entry["message"]) <= 240 for entry in fail_rec["logs"]))
+        self.assertNotIn("inventory", fail_rec["before"])
+        self.assertNotIn("inventory", fail_rec["after"])
+        self.assertEqual(fail_rec["before"]["health"], 20)
+        self.assertNotIn("result", fail_rec)
+        # Artifact grant from original uncompacted event must still succeed!
+        self.assertIn(("observer", src_hash), self.artifacts.grants)
+
+        # view="all" must return the original unmodified payloads.
+        raw = await self.hub.handle(
+            "observer", "observer", "observer.records_read",
+            {"after": 0, "limit": 10, "view": "all"},
+        )
+        raw_by_seq = {ev["event_seq"]: ev for ev in raw["events"]}
+        self.assertEqual(len(raw_by_seq[1]["payload"]["payload"]), 5)
+        self.assertIn("session_id", raw_by_seq[2]["payload"])
+        raw_fail_payload = raw_by_seq[3]["payload"]
+        if raw_fail_payload.get("bounded") and "original_ref" in raw_fail_payload:
+            orig_hash = raw_fail_payload["original_ref"]["hash"]
+            raw_fail_payload = json.loads(self.recorder.artifacts[orig_hash].decode("utf-8"))
+        self.assertEqual(len(raw_fail_payload["payload"]["record"]["logs"]), 40)
+        self.assertIn("inventory", raw_fail_payload["payload"]["record"]["before"])
+
     async def test_records_read_redacts_operator_only_records(self):
         digest = self.artifact("operator secret reference")
         self.artifacts.grant("supervisor", digest)

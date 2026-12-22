@@ -201,6 +201,103 @@ _PI_BUDGET_PRESSURE_THRESHOLD = 0.9
 _PI_BUDGET_DEFAULT_GLOBAL_BYTES = 100 * 1024 ** 3
 _PI_BUDGET_STATE_FILE = "pi-budget.sqlite3"
 _OBSERVER_EVENT_JSON_LIMIT = 8000
+_DIGEST_REDUNDANT_ENVELOPE_KEYS = frozenset({
+    "session_id", "run_id", "world_epoch", "runtime_epoch",
+    "mode", "source", "agent_id", "kind",
+})
+_DIGEST_COMPACT_BOT_KINDS = frozenset({
+    "bot_death", "bot_respawn", "bot_kicked", "bot_end", "bot_error",
+})
+_DIGEST_COMPACT_EXEC_KINDS = frozenset({
+    "execution_failed", "execution_timed_out",
+    "execution_interrupted", "execution_cancelled",
+})
+_DIGEST_RECORD_KEEP_KEYS = (
+    "execution_id", "status", "error", "reset_reason",
+    "started_at", "finished_at", "timeout_ms",
+    "source_ref", "logs_ref", "result_ref",
+    "logs_total_count", "logs_truncated_in_ledger",
+    "result_truncated_in_ledger",
+    "output_truncated", "evidence_incomplete", "cleanup",
+)
+_DIGEST_SNAPSHOT_KEEP_KEYS = ("position", "health", "food", "dimension", "mode")
+
+
+def _compact_digest_record(rec: dict[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for key in _DIGEST_RECORD_KEEP_KEYS:
+        if key in rec:
+            compact[key] = rec[key]
+    for snap_key in ("before", "after"):
+        snap = rec.get(snap_key)
+        if isinstance(snap, dict):
+            compact[snap_key] = {
+                k: snap[k] for k in _DIGEST_SNAPSHOT_KEEP_KEYS if k in snap
+            }
+    logs = rec.get("logs")
+    if isinstance(logs, list):
+        if len(logs) > 8:
+            tail = logs[-8:]
+            compact["logs_omitted"] = len(logs) - 8
+        else:
+            tail = logs
+        trimmed_logs = []
+        for entry in tail:
+            if isinstance(entry, dict):
+                msg = entry.get("message")
+                msg_str = (msg if isinstance(msg, str) else str(msg))[:240] if msg is not None else ""
+                trimmed_logs.append({"level": entry.get("level", "log"), "message": msg_str})
+            else:
+                trimmed_logs.append(str(entry)[:240])
+        compact["logs"] = trimmed_logs
+    return compact
+
+
+def _compact_digest_event(event: dict[str, Any]) -> dict[str, Any]:
+    kind = event.get("kind")
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return event
+    if kind in ("bot_chat", "bot_whisper"):
+        inner = payload.get("payload")
+        if isinstance(inner, list) and len(inner) >= 2:
+            sender = str(inner[0])
+            message = str(inner[1])
+            compact_payload: dict[str, Any] = {
+                "sender": sender,
+                "message": message,
+                "payload": [sender, message],
+            }
+            if payload.get("execution_id") is not None:
+                compact_payload["execution_id"] = payload["execution_id"]
+            if "received_at" in payload:
+                compact_payload["received_at"] = payload["received_at"]
+            return {**event, "payload": compact_payload}
+        return event
+    if kind in _DIGEST_COMPACT_BOT_KINDS:
+        compact_payload = {
+            k: v for k, v in payload.items() if k not in _DIGEST_REDUNDANT_ENVELOPE_KEYS
+        }
+        return {**event, "payload": compact_payload}
+    if kind in _DIGEST_COMPACT_EXEC_KINDS:
+        if isinstance(payload.get("payload"), dict) and (
+            "record" in payload["payload"] or "error" in payload["payload"]
+        ):
+            outer = {
+                k: v for k, v in payload.items() if k not in _DIGEST_REDUNDANT_ENVELOPE_KEYS
+            }
+            inner = dict(payload["payload"])
+            if isinstance(inner.get("record"), dict):
+                inner["record"] = _compact_digest_record(inner["record"])
+            outer["payload"] = inner
+            return {**event, "payload": outer}
+        compact_payload = {
+            k: v for k, v in payload.items() if k not in _DIGEST_REDUNDANT_ENVELOPE_KEYS
+        }
+        if isinstance(compact_payload.get("record"), dict):
+            compact_payload["record"] = _compact_digest_record(compact_payload["record"])
+        return {**event, "payload": compact_payload}
+    return event
 _OBSERVER_FINDING_STATUSES = frozenset({
     "verified", "player_claim", "insufficient_evidence", "contradicted"})
 _OBSERVER_IMPORTANT_KINDS = frozenset({
@@ -976,6 +1073,9 @@ class ServiceHub:
                 payload = {"operator_only": True, "redacted": True}
                 event["payload"] = payload
                 original = None
+            elif view == "digest":
+                event = _compact_digest_event(event)
+                payload = event.get("payload", {})
             encoded = json.dumps(event, ensure_ascii=False, default=str)
             if isinstance(payload, dict) and len(encoded) > _OBSERVER_EVENT_JSON_LIMIT:
                 reference = self.recorder.put_artifact(

@@ -642,6 +642,7 @@ class ExecutionGateway:
         key = "execution_finished:" + record["execution_id"]
         async with self.completion_lock:
             if not await self._record("get_state", key, False):
+                record = await self._record("compact_execution_record", record)
                 await self._record("state_event", key, True, "execution_finished", record,
                                    actor_id=agent_id, execution_id=record["execution_id"],
                                    world_epoch=record.get("world_epoch", self.world_epoch), runtime_epoch=record.get("runtime_epoch") or 0)
@@ -730,6 +731,8 @@ class ExecutionGateway:
             record = await self._request("GET", f"/v1/sessions/{agent_id}/programs/{execution_id}{query}", agent_id=agent_id)
             if record.get("execution_id") != execution_id:
                 raise RuntimeReliabilityError("runtime execution identity mismatch")
+            if record.get("status") in TERMINAL:
+                record = await self._record("compact_execution_record", record)
             if record.get("request_id"):
                 await self._record("update_submission", agent_id, record["request_id"], record)
             self._observe_runtime_epoch(agent_id, record.get('session_id'), record.get('runtime_epoch'))
@@ -750,6 +753,8 @@ class ExecutionGateway:
         session = self.sessions.get(agent_id)
         query = "?" + urlencode({"session_id": (cached or {}).get("session_id") or session["session_id"]}) if session else ""
         result = await self._request("POST", f"/v1/sessions/{agent_id}/programs/{execution_id}/cancel{query}", {}, agent_id)
+        if result.get("status") in TERMINAL:
+            result = await self._record("compact_execution_record", result)
         if result.get("request_id"):
             await self._record("update_submission", agent_id, result["request_id"], result)
         return result

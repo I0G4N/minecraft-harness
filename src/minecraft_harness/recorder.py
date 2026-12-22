@@ -43,6 +43,11 @@ def atomic_json(path, value):
             os.unlink(temporary)
 
 class Recorder:
+    DEFAULT_MAX_INLINE_LOGS_BYTES = 131072
+    DEFAULT_MAX_INLINE_RESULT_BYTES = 131072
+    DEFAULT_INLINE_LOGS_HEAD = 64
+    DEFAULT_INLINE_LOGS_TAIL = 64
+
     def __init__(self, run_dir, run_id=None, limits=None):
         self.run_dir = Path(run_dir).resolve()
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -314,6 +319,100 @@ class Recorder:
             row=self.db.execute('SELECT cursor FROM transport_cursors WHERE agent_id=? AND session_id=?',(agent_id,session_id)).fetchone()
             return row[0] if row else 0
 
+    def compact_execution_record(
+        self,
+        record,
+        *,
+        max_logs_bytes=None,
+        max_result_bytes=None,
+        head_logs=None,
+        tail_logs=None,
+    ):
+        if not isinstance(record, dict):
+            return record
+        max_logs = self.DEFAULT_MAX_INLINE_LOGS_BYTES if max_logs_bytes is None else int(max_logs_bytes)
+        max_result = self.DEFAULT_MAX_INLINE_RESULT_BYTES if max_result_bytes is None else int(max_result_bytes)
+        head = self.DEFAULT_INLINE_LOGS_HEAD if head_logs is None else int(head_logs)
+        tail = self.DEFAULT_INLINE_LOGS_TAIL if tail_logs is None else int(tail_logs)
+
+        def encode_bytes(value):
+            try:
+                return self._json(value).encode('utf-8')
+            except (TypeError, ValueError):
+                return json.dumps(value, ensure_ascii=False, default=str).encode('utf-8')
+
+        def truncate_entry(entry, max_chars):
+            if isinstance(entry, dict):
+                copied = dict(entry)
+                if 'message' in copied:
+                    msg = copied['message']
+                    copied['message'] = (msg if isinstance(msg, str) else str(msg))[:max_chars]
+                return copied
+            return str(entry)[:max_chars]
+
+        updated = None
+        orig_logs = record.get('logs')
+        if isinstance(orig_logs, list) and orig_logs and not record.get('logs_truncated_in_ledger'):
+            raw_logs = encode_bytes(orig_logs)
+            if len(raw_logs) > max_logs:
+                logs_ref = self.put_artifact(raw_logs)
+                short_hash = logs_ref['hash'][:12]
+                if len(orig_logs) > head + tail:
+                    omitted = len(orig_logs) - head - tail
+                    marker = {
+                        'level': 'info',
+                        'message': f'[ledger: {omitted} middle log entries offloaded to artifact {short_hash}]',
+                    }
+                    preview = list(orig_logs[:head]) + [marker] + (list(orig_logs[-tail:]) if tail > 0 else [])
+                else:
+                    preview = list(orig_logs)
+                if len(encode_bytes(preview)) > max_logs:
+                    for slice_n, max_chars in ((16, 1024), (4, 512)):
+                        if len(orig_logs) > slice_n * 2:
+                            omitted = len(orig_logs) - slice_n * 2
+                            marker = {
+                                'level': 'info',
+                                'message': f'[ledger: {omitted} middle log entries offloaded to artifact {short_hash}]',
+                            }
+                            preview = (
+                                [truncate_entry(e, max_chars) for e in orig_logs[:slice_n]]
+                                + [marker]
+                                + [truncate_entry(e, max_chars) for e in orig_logs[-slice_n:]]
+                            )
+                        else:
+                            marker = {
+                                'level': 'info',
+                                'message': f'[ledger: {len(orig_logs)} oversized log entries offloaded to artifact {short_hash}]',
+                            }
+                            preview = [truncate_entry(e, max_chars) for e in orig_logs] + [marker]
+                        if len(encode_bytes(preview)) <= max_logs:
+                            break
+                if len(encode_bytes(preview)) > max_logs:
+                    preview = [{
+                        'level': 'info',
+                        'message': f'[ledger: {len(orig_logs)} log entries offloaded to artifact {short_hash}]',
+                    }]
+                updated = dict(record) if updated is None else updated
+                updated['logs'] = preview
+                updated['logs_ref'] = logs_ref
+                updated['logs_total_count'] = len(orig_logs)
+                updated['logs_truncated_in_ledger'] = True
+
+        orig_result = record.get('result')
+        if orig_result is not None and not record.get('result_truncated_in_ledger'):
+            raw_result = encode_bytes(orig_result)
+            if len(raw_result) > max_result:
+                result_ref = self.put_artifact(raw_result)
+                prefix = raw_result[:4096].decode('utf-8', errors='ignore')
+                updated = dict(record) if updated is None else updated
+                updated['result'] = (
+                    f"{prefix}... [result offloaded: {len(raw_result)} bytes in artifact {result_ref['hash'][:12]}]"
+                )
+                updated['result_ref'] = result_ref
+                updated['result_truncated_in_ledger'] = True
+
+        return record if updated is None else updated
+
     def ingest_transport(self,agent_id,session_id,events):
         prepared=[]
         for event in events:
@@ -322,6 +421,12 @@ class Recorder:
             if isinstance(payload,dict) and isinstance(payload.get('source'),str):
                 event['payload']={**payload,'source_ref':self.put_artifact(payload['source'])}
                 event['payload'].pop('source')
+                payload=event['payload']
+            if isinstance(payload,dict) and isinstance(payload.get('record'),dict):
+                compacted=self.compact_execution_record(payload['record'])
+                if compacted is not payload['record']:
+                    event['payload']={**payload,'record':compacted}
+                    payload=event['payload']
             prepared.append(event)
         with self.lock,self.db:
             committed=self.transport_cursor(agent_id,session_id)

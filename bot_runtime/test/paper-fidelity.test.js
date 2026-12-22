@@ -879,3 +879,72 @@ test('maxSyncBlockMs permits loops that yield to the event loop', async t => {
   assert.equal(ok.status, 'succeeded', JSON.stringify(ok.error));
   assert.ok(ok.result.ticks >= 5, `expected yielding ticks, got ${ok.result.ticks}`);
 });
+
+test('consecutive duplicate program_log entries coalesce after 3 and flush on change or completion', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const res = await f.wait(base, (await f.submit(base, `
+    console.log('three');
+    console.log('three');
+    console.log('three');
+    console.log('distinct-1');
+    console.log('distinct-2');
+    for (let i = 0; i < 250; i++) console.log('spam');
+    console.log('after-spam');
+    for (let i = 0; i < 12; i++) console.log('tail');
+    return 'done';
+  `, { timeout_ms: 4000 })).execution_id);
+
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  const messages = (res.logs || []).map(entry => entry.message);
+  assert.deepEqual(messages, [
+    'three',
+    'three',
+    'three',
+    'distinct-1',
+    'distinct-2',
+    'spam',
+    'spam',
+    'spam',
+    'spam (repeated 247 more times)',
+    'after-spam',
+    'tail',
+    'tail',
+    'tail',
+    'tail (repeated 9 more times)',
+  ]);
+
+  const events = (await f.req('GET', `${base}/events?limit=1000`)).body.events;
+  const progLogs = events.filter(e => e.kind === 'program_log' && e.execution_id === res.execution_id).map(e => e.payload.message);
+  assert.deepEqual(progLogs, messages);
+});
+
+test('bot_chat and bot_whisper strip prismarine-chat AST args to [sender, message]', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const res = await f.wait(base, (await f.submit(base, `
+    const hugeAst = { json: { translate: '<%s> %s', extra: 'x'.repeat(3000) }, hoverEvent: { value: 'big' } };
+    bot.emit('chat', 'bob', 'hello team', '<%s> %s', hugeAst, null);
+    bot.emit('whisper', 'carol', 'psst secret', '<%s> %s', hugeAst, { extra: true });
+    return 'emitted';
+  `, { timeout_ms: 4000 })).execution_id);
+
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  const events = (await f.req('GET', `${base}/events?limit=1000`)).body.events;
+  const chatEvent = events.find(e => e.kind === 'bot_chat' && e.payload?.[0] === 'bob');
+  const whisperEvent = events.find(e => e.kind === 'bot_whisper' && e.payload?.[0] === 'carol');
+  assert.ok(chatEvent, 'expected bot_chat event');
+  assert.ok(whisperEvent, 'expected bot_whisper event');
+  assert.deepEqual(chatEvent.payload, ['bob', 'hello team']);
+  assert.deepEqual(whisperEvent.payload, ['carol', 'psst secret']);
+});

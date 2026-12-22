@@ -477,3 +477,37 @@ class GatewayLongrunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['chatExecCalls'], 1)
         self.assertEqual(data['chatSentCount'], 2)
         self.assertEqual(data['deathCount'], 1)
+
+    async def test_observe_finished_offloads_oversized_logs_and_result(self):
+        config = validate_config({})['runtime']
+        gateway = ExecutionGateway(config, self.recorder, ['alice'], self.path)
+        logs = [{'level': 'log', 'message': f'line-{i:04d} ' + ('a' * 80)} for i in range(3000)]
+        result = {'payload': 'b' * 200_000}
+        rec = {
+            'execution_id': '11111111-1111-4111-8111-111111111199',
+            'request_id': 'req-big-observe',
+            'status': 'succeeded',
+            'world_epoch': 0,
+            'runtime_epoch': 1,
+            'logs': logs,
+            'result': result,
+        }
+        try:
+            compacted = await gateway._observe_finished('alice', rec)
+        finally:
+            await gateway.client.aclose()
+
+        self.assertTrue(compacted['logs_truncated_in_ledger'])
+        self.assertTrue(compacted['result_truncated_in_ledger'])
+        self.assertEqual(compacted['logs_total_count'], 3000)
+        events = [e for e in self.recorder.all_events() if e['kind'] == 'execution_finished']
+        self.assertEqual(len(events), 1)
+        stored = events[0]['payload']
+        self.assertEqual(stored['logs_ref'], compacted['logs_ref'])
+        self.assertEqual(stored['result_ref'], compacted['result_ref'])
+        self.assertEqual(len(stored['logs']), 129)
+        self.assertIn('result offloaded', stored['result'])
+        logs_path = self.recorder.run_dir / stored['logs_ref']['path']
+        res_path = self.recorder.run_dir / stored['result_ref']['path']
+        self.assertEqual(json.loads(logs_path.read_text(encoding='utf-8')), logs)
+        self.assertEqual(json.loads(res_path.read_text(encoding='utf-8')), result)

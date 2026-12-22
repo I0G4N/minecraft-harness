@@ -93,3 +93,61 @@ class RecorderLongRunTests(unittest.TestCase):
                 self.recorder.state_event("budget", {"calls": 1}, "model_admitted", {"reservation_id": "r"})
         self.assertEqual(self.recorder.get_state("budget"), {"calls": 0})
         self.assertEqual(self.recorder.latest_event_seq(), 0)
+
+    def test_ingest_transport_offloads_oversized_execution_logs_and_result(self):
+        import json
+
+        logs = [{"level": "log", "message": f"entry-{i:04d} " + ("x" * 70)} for i in range(4000)]
+        result = {"blob": "y" * 250_000, "items": list(range(100))}
+        record = {
+            "execution_id": "exec-big-1",
+            "request_id": "req-big-1",
+            "status": "succeeded",
+            "logs": logs,
+            "result": result,
+        }
+        batch = [
+            self.event(1, "execution_succeeded", payload={"record": record}),
+        ]
+        # Must stay well below default max_event_bytes (4 MiB) and offload both logs & result.
+        self.assertEqual(self.recorder.ingest_transport("alice", "session-a", batch), 1)
+
+        # Caller's original dict must not be mutated.
+        self.assertEqual(len(record["logs"]), 4000)
+        self.assertEqual(record["result"], result)
+
+        events = list(self.recorder.all_events())
+        self.assertEqual(len(events), 1)
+        stored_rec = events[0]["payload"]["payload"]["record"]
+        self.assertTrue(stored_rec["logs_truncated_in_ledger"])
+        self.assertEqual(stored_rec["logs_total_count"], 4000)
+        self.assertEqual(len(stored_rec["logs"]), 129)  # 64 head + 1 marker + 64 tail
+        self.assertIn("3872 middle log entries offloaded", stored_rec["logs"][64]["message"])
+        self.assertTrue(stored_rec["result_truncated_in_ledger"])
+        self.assertIn("result offloaded", stored_rec["result"])
+
+        # Same compacted record persisted to executions and submissions tables.
+        exec_rec = self.recorder.execution("alice", "exec-big-1")
+        self.assertEqual(exec_rec["logs_ref"], stored_rec["logs_ref"])
+        self.assertEqual(exec_rec["result_ref"], stored_rec["result_ref"])
+        self.assertEqual(len(exec_rec["logs"]), 129)
+
+        # Referenced artifacts deserialize back to the exact original logs and result.
+        logs_artifact = self.root / stored_rec["logs_ref"]["path"]
+        result_artifact = self.root / stored_rec["result_ref"]["path"]
+        self.assertEqual(json.loads(logs_artifact.read_text(encoding="utf-8")), logs)
+        self.assertEqual(json.loads(result_artifact.read_text(encoding="utf-8")), result)
+
+        # Oversized individual log messages also stay strictly within max_logs_bytes.
+        huge_single_logs = [{"level": "log", "message": "z" * 20_000} for _ in range(10)]
+        compacted_huge = self.recorder.compact_execution_record(
+            {"execution_id": "exec-big-2", "status": "succeeded", "logs": huge_single_logs},
+            max_logs_bytes=16_384,
+        )
+        self.assertTrue(compacted_huge["logs_truncated_in_ledger"])
+        self.assertLessEqual(len(json.dumps(compacted_huge["logs"]).encode("utf-8")), 16_384)
+        huge_artifact = self.root / compacted_huge["logs_ref"]["path"]
+        self.assertEqual(json.loads(huge_artifact.read_text(encoding="utf-8")), huge_single_logs)
+
+        # Re-compacting an already-compacted record is a no-op.
+        self.assertIs(self.recorder.compact_execution_record(stored_rec), stored_rec)

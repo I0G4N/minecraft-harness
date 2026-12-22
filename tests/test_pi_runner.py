@@ -777,18 +777,18 @@ class PrctlGuardTests(unittest.TestCase):
                 "print('DUMPABLE', libc.prctl(3, 0, 0, 0, 0), flush=True)\n"
                 "time.sleep(5)\n"
             )
-            process = subprocess.Popen(
+            with subprocess.Popen(
                 [sys.executable, "-c", probe],
                 env={**os.environ, "LD_PRELOAD": str(guard)},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                line = process.stdout.readline().strip()
-                self.assertEqual(line, "DUMPABLE 0")
-                with self.assertRaises(PermissionError):
-                    Path(f"/proc/{process.pid}/environ").read_bytes()
-            finally:
-                process.kill()
-                process.wait(timeout=5)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    line = process.stdout.readline().strip()
+                    self.assertEqual(line, "DUMPABLE 0")
+                    with self.assertRaises(PermissionError):
+                        Path(f"/proc/{process.pid}/environ").read_bytes()
+                finally:
+                    process.kill()
+                    process.wait(timeout=5)
 
     def test_peer_cred_gate_is_fail_closed_and_matches_pid_uid(self):
         if not sys.platform.startswith("linux"):
