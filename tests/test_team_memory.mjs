@@ -553,3 +553,110 @@ test("scanTeamMemoryDir scans >80 files keeping PINNED.md & newest, and preserve
 		assert.ok(snap.includes("truncated at 6000 chars"));
 	});
 });
+
+test("buildTeamMemorySnapshot falls back to latest top-level shared note when PINNED.md is absent", () => {
+	withTempDir((root) => {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const oldNote = path.join(root, "world.md");
+		fs.writeFileSync(oldNote, "OLDER_WORLD_NOTE", "utf8");
+		fs.utimesSync(oldNote, nowSec - 120, nowSec - 120);
+
+		const newNote = path.join(root, "NOTES.md");
+		const longFallback = `FALLBACK_HEAD\n${"line content\n".repeat(700)}FALLBACK_TAIL`;
+		fs.writeFileSync(newNote, longFallback, "utf8");
+		fs.utimesSync(newNote, nowSec - 60, nowSec - 60);
+
+		// Newer code module and subdirectory note must NOT be selected as fallback.
+		const codeFile = path.join(root, "helper.js");
+		fs.writeFileSync(codeFile, "CODE_ONLY_DO_NOT_INLINE", "utf8");
+		fs.utimesSync(codeFile, nowSec - 10, nowSec - 10);
+		fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+		const subNote = path.join(root, "sub", "deep.md");
+		fs.writeFileSync(subNote, "SUBDIR_NOTE_DO_NOT_INLINE", "utf8");
+		fs.utimesSync(subNote, nowSec - 5, nowSec - 5);
+
+		const snap = buildTeamMemorySnapshot(root);
+		assert.ok(snap.includes("Latest shared note (~/memory/team/NOTES.md):"));
+		assert.ok(snap.includes("FALLBACK_HEAD"));
+		assert.ok(snap.includes("FALLBACK_TAIL"));
+		assert.ok(snap.includes("truncated at 6000 chars; read ~/memory/team/NOTES.md for full file"));
+		assert.ok(!snap.includes("OLDER_WORLD_NOTE"));
+		assert.ok(!snap.includes("CODE_ONLY_DO_NOT_INLINE"));
+		assert.ok(!snap.includes("SUBDIR_NOTE_DO_NOT_INLINE"));
+
+		const lowered = snap.toLowerCase();
+		for (const forbidden of [
+			"artifact", "evidence", "events_read", "history_read", "artifact_read",
+			"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
+			"mc_jobs", "mc_job_cancel", "ledger", "epoch", "harness", "supervisor",
+			"leftover", "runtime reset", "deterministic evaluator", "context_compacted",
+			"runtime_epoch", "world_epoch",
+			"minecraft", "ender", "dragon", "blaze", "fortress", "nether", "stronghold",
+			"diamond", "shield", "bed", "gold", "piglin", "enderman", "village", "chest",
+			"farm", "lava", "portal",
+		]) {
+			assert.ok(!lowered.includes(forbidden), `forbidden term in fallback snapshot: ${forbidden}`);
+		}
+
+		// When a .txt note is newer than NOTES.md, the newer .txt wins.
+		const txtNote = path.join(root, "status.txt");
+		fs.writeFileSync(txtNote, "NEWER_TXT_NOTE", "utf8");
+		fs.utimesSync(txtNote, nowSec, nowSec);
+		const snapTxt = buildTeamMemorySnapshot(root);
+		assert.ok(snapTxt.includes("Latest shared note (~/memory/team/status.txt):"));
+		assert.ok(snapTxt.includes("NEWER_TXT_NOTE"));
+		assert.ok(!snapTxt.includes("FALLBACK_HEAD"));
+	});
+});
+
+test("PINNED.md takes precedence over newer NOTES.md without duplicating NOTES.md content", () => {
+	withTempDir((root) => {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const pinnedPath = path.join(root, PINNED_FILENAME);
+		fs.writeFileSync(pinnedPath, "PINNED_WINS_CONTENT", "utf8");
+		fs.utimesSync(pinnedPath, nowSec - 120, nowSec - 120);
+
+		const notesPath = path.join(root, "NOTES.md");
+		fs.writeFileSync(notesPath, "NEWER_NOTES_CONTENT", "utf8");
+		fs.utimesSync(notesPath, nowSec, nowSec);
+
+		const snap = buildTeamMemorySnapshot(root);
+		assert.ok(snap.includes("Pinned shared memory (~/memory/team/PINNED.md):"));
+		assert.ok(snap.includes("PINNED_WINS_CONTENT"));
+		assert.ok(!snap.includes("Latest shared note"));
+		assert.ok(!snap.includes("NEWER_NOTES_CONTENT"));
+	});
+});
+
+test("registerTeamMemory freezes fallback note snapshot mid-epoch and refreshes on compaction", () => {
+	withTempDir((root) => {
+		const notesPath = path.join(root, "NOTES.md");
+		fs.writeFileSync(notesPath, "Fallback v1.", "utf8");
+		const pi = createFakePi();
+		assert.equal(registerTeamMemory(pi, { enabled: true, teamMemoryRoot: root }), true);
+
+		const initialMsg = {
+			role: "user",
+			timestamp: 1001,
+			content: [{ type: "text", text: "Begin." }],
+		};
+		const r1 = pi.emit("context", { type: "context", messages: [initialMsg] });
+		const snap1 = r1.messages[0].content[0].text;
+		assert.ok(snap1.includes("Latest shared note (~/memory/team/NOTES.md):"));
+		assert.ok(snap1.includes("Fallback v1."));
+
+		fs.writeFileSync(notesPath, "Fallback v2.", "utf8");
+		const r2 = pi.emit("context", { type: "context", messages: [initialMsg] });
+		assert.equal(r2.messages[0].content[0].text, snap1);
+
+		const compact1 = {
+			role: "compactionSummary",
+			fromId: "c-1",
+			timestamp: 2001,
+			summary: "## Goal\nContinue.",
+		};
+		const c1 = pi.emit("context", { type: "context", messages: [compact1] });
+		assert.ok(c1.messages[0].summary.includes("Fallback v2."));
+		assert.ok(!c1.messages[0].summary.includes("Fallback v1."));
+	});
+});

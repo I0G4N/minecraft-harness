@@ -36,6 +36,7 @@ const MAX_SNAPSHOT_EPOCHS = 8;
 const MAX_ACTIVE_CALLS = 64;
 const PINNED_READ_MARGIN_BYTES = 1024;
 const CODE_MODULE_RE = /\.(?:m?js|cjs|sh|py)$/i;
+const SHARED_NOTE_EXT_RE = /\.(?:md|txt)$/i;
 const STAGING_NEW_RE = /^.+\.new(?:\.[^.]+)?$/i;
 const BASH_MC_EXEC_RE = /\bmc\s+(?:exec|submit)\b/;
 const BASH_WRITE_RE =
@@ -177,11 +178,11 @@ export function scanTeamMemoryDir(rootDir) {
 	return result;
 }
 
-function readPinnedContent(rootDir) {
-	const pinnedPath = path.join(rootDir, PINNED_FILENAME);
+function readBoundedNoteContent(rootDir, relPath) {
+	const notePath = path.join(rootDir, relPath);
 	let lstat;
 	try {
-		lstat = fs.lstatSync(pinnedPath);
+		lstat = fs.lstatSync(notePath);
 	} catch (_err) {
 		return "";
 	}
@@ -194,7 +195,7 @@ function readPinnedContent(rootDir) {
 	let tailText = "";
 	let truncatedByBytes = false;
 	try {
-		fd = fs.openSync(pinnedPath, "r");
+		fd = fs.openSync(notePath, "r");
 		if (fileSize <= MAX_PINNED_READ_BYTES) {
 			const buffer = Buffer.alloc(fileSize);
 			const bytesRead = fileSize > 0 ? fs.readSync(fd, buffer, 0, fileSize, 0) : 0;
@@ -234,7 +235,7 @@ function readPinnedContent(rootDir) {
 	if (truncatedByBytes || headText.length + tailText.length > 0) {
 		return (
 			`${headText}\n\n` +
-			`[... middle omitted; truncated at ${MAX_PINNED_CHARS} chars; read ~/memory/team/${PINNED_FILENAME} for full file ...]\n\n` +
+			`[... middle omitted; truncated at ${MAX_PINNED_CHARS} chars; read ~/memory/team/${relPath} for full file ...]\n\n` +
 			`${tailText}`
 		);
 	}
@@ -283,11 +284,26 @@ export function buildTeamMemorySnapshot(rootDir, { nowMs = Date.now() } = {}) {
 	}
 
 	if (scanned.has(PINNED_FILENAME)) {
-		const pinned = readPinnedContent(rootDir);
+		const pinned = readBoundedNoteContent(rootDir, PINNED_FILENAME);
 		if (pinned) {
 			lines.push("");
 			lines.push(`Pinned shared memory (~/memory/team/${PINNED_FILENAME}):`);
 			lines.push(pinned);
+		}
+	} else {
+		const fallback = entries.find(
+			(item) =>
+				!item.relPath.includes("/") &&
+				SHARED_NOTE_EXT_RE.test(item.relPath) &&
+				!CODE_MODULE_RE.test(item.relPath),
+		);
+		if (fallback) {
+			const fallbackContent = readBoundedNoteContent(rootDir, fallback.relPath);
+			if (fallbackContent) {
+				lines.push("");
+				lines.push(`Latest shared note (~/memory/team/${fallback.relPath}):`);
+				lines.push(fallbackContent);
+			}
 		}
 	}
 	lines.push(TEAM_SNAPSHOT_END);

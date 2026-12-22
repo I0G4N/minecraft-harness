@@ -821,3 +821,61 @@ test('makeAgentFacingBot fixes Vec3 clone methods, constructor name, listener wr
   assert.equal(res.result.setPhysicsProp, false);
   assert.equal(res.result.liveFakePhysics, true);
 });
+
+test('maxSyncBlockMs aborts post-await synchronous event-loop spin without resetting globals', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    maxSyncBlockMs: 200,
+  });
+  const { base } = await f.createSession('alice');
+
+  const seed = await f.wait(base, (await f.submit(base, `
+    globalThis.keepAliveMarker = 'intact';
+    return 'seeded';
+  `, { timeout_ms: 4000 })).execution_id);
+  assert.equal(seed.status, 'succeeded', JSON.stringify(seed.error));
+
+  const startedAt = Date.now();
+  const spin = await f.wait(base, (await f.submit(base, `
+    await Promise.resolve();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 5000) {}
+    return 'unreachable';
+  `, { timeout_ms: 4000 })).execution_id);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(spin.status, 'failed');
+  assert.equal(spin.error?.name, 'EventLoopBlockedError', JSON.stringify(spin.error));
+  assert.ok(elapsedMs < 1500, `expected fast EventLoopBlockedError, took ${elapsedMs}ms`);
+
+  const after = await f.wait(base, (await f.submit(base, `
+    return { marker: globalThis.keepAliveMarker };
+  `, { timeout_ms: 4000 })).execution_id);
+  assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
+  assert.equal(after.result.marker, 'intact');
+  assert.equal(after.runtime_epoch, 1);
+});
+
+test('maxSyncBlockMs permits loops that yield to the event loop', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    maxSyncBlockMs: 200,
+  });
+  const { base } = await f.createSession('alice');
+
+  const ok = await f.wait(base, (await f.submit(base, `
+    const t0 = Date.now();
+    let ticks = 0;
+    while (Date.now() - t0 < 450) {
+      await new Promise(r => setTimeout(r, 20));
+      ticks += 1;
+    }
+    return { ticks };
+  `, { timeout_ms: 4000 })).execution_id);
+  assert.equal(ok.status, 'succeeded', JSON.stringify(ok.error));
+  assert.ok(ok.result.ticks >= 5, `expected yielding ticks, got ${ok.result.ticks}`);
+});

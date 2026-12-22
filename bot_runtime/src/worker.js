@@ -40,6 +40,13 @@ const activeStabilityGuards = Object.freeze({
   soft_reset_enabled: softResetEnabled,
   attack_guard_mode: attackGuardMode,
 });
+const rawMaxSyncBlockMs = config.maxSyncBlockMs !== undefined ? config.maxSyncBlockMs : process.env.MAX_SYNC_BLOCK_MS;
+const parsedMaxSyncBlockMs = rawMaxSyncBlockMs === undefined || rawMaxSyncBlockMs === null || rawMaxSyncBlockMs === ''
+  ? 10000
+  : Number(rawMaxSyncBlockMs);
+const maxSyncBlockMs = Number.isFinite(parsedMaxSyncBlockMs) && parsedMaxSyncBlockMs >= 0
+  ? Math.floor(parsedMaxSyncBlockMs)
+  : 10000;
 const effectiveResultLimit = Math.max(
   64,
   Math.min(Number(config.maxResultBytes ?? 262144) || 262144, MAX_SERIALIZED_RESULT_BYTES),
@@ -1042,6 +1049,7 @@ function installBot(client) {
   detachBotListeners();
   botGeneration += 1;
   bot = client;
+  try { client.setMaxListeners?.(128); } catch {}
   if (physicsGuardEnabled) {
     try {
       const stallConfig = Number(config.physicsStallMs);
@@ -2076,6 +2084,12 @@ if (config.paperSingleProgram !== true) {
     enumerable: false,
   });
 }
+let syncSpinStartMs = 0;
+let syncSpinResetQueued = false;
+function resetSyncSpinGuard() {
+  syncSpinStartMs = 0;
+  syncSpinResetQueued = false;
+}
 const mcWindowCheck = () => {
   if (!currentScope) return;
   const active = scopes.getStore();
@@ -2087,11 +2101,28 @@ const mcWindowCheck = () => {
     throw error;
   }
   if (active !== currentScope || active.aborted) return;
-  if (active.checkDeadline && performance.now() > active.checkDeadline) {
+  const now = performance.now();
+  if (active.checkDeadline && now > active.checkDeadline) {
     const error = new Error('Program exceeded its deadline inside a loop');
     error.name = 'TimeoutError';
     error.code = 'ERR_EXECUTION_DEADLINE';
     throw error;
+  }
+  if (maxSyncBlockMs > 0) {
+    if (!syncSpinResetQueued) {
+      syncSpinStartMs = now;
+      syncSpinResetQueued = true;
+      const imm = setImmediate(resetSyncSpinGuard);
+      imm.unref?.();
+    } else if (syncSpinStartMs > 0 && now - syncSpinStartMs > maxSyncBlockMs) {
+      resetSyncSpinGuard();
+      const error = new Error(
+        `Program blocked the event loop synchronously for over ${maxSyncBlockMs} ms without yielding; await a timer or async call inside loops`,
+      );
+      error.name = 'EventLoopBlockedError';
+      error.code = 'ERR_SYNC_EVENT_LOOP_BLOCK';
+      throw error;
+    }
   }
 };
 let pendingInvoke = null;
@@ -2200,6 +2231,7 @@ async function execute(message) {
     // still falls back to the supervisor's abort grace.
     const syncBudget = Math.max(10, Math.min(Number(message.timeout_ms) || 60000,
       (Number(message.timeout_ms) || 60000) - 100));
+    resetSyncSpinGuard();
     pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context);
     try {
       result = await scopes.run(scope, () => {
@@ -2271,6 +2303,7 @@ async function execute(message) {
         error = errorValue(caught);
       }
     } finally {
+      resetSyncSpinGuard();
       pendingInvoke = null;
     }
   } catch (caught) {

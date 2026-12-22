@@ -167,6 +167,9 @@ export const SAFE_WORKER_FIELDS = Object.freeze(['mode', 'username', 'version', 
 export const PHYSICS_STALL_MS_MIN = 3000;
 export const PHYSICS_STALL_MS_MAX = 60000;
 export const PHYSICS_STALL_MS_DEFAULT = 15000;
+export const MAX_SYNC_BLOCK_MS_MIN = 100;
+export const MAX_SYNC_BLOCK_MS_MAX = 60000;
+export const MAX_SYNC_BLOCK_MS_DEFAULT = 10000;
 
 // Pure allowlist copy + validation (no docker/process access) so the worker
 // receives a bounded physics-stall watchdog interval and cannot smuggle
@@ -175,6 +178,8 @@ export function copySafeWorkerConfig(worker, fixed = {}) {
   if (!worker || typeof worker !== 'object' || Array.isArray(worker)) throw new Error('Worker configuration must be an object');
   const physicsStallMs = worker.physicsStallMs === undefined ? PHYSICS_STALL_MS_DEFAULT : worker.physicsStallMs;
   if (!Number.isSafeInteger(physicsStallMs) || physicsStallMs < PHYSICS_STALL_MS_MIN || physicsStallMs > PHYSICS_STALL_MS_MAX) throw new Error(`physicsStallMs must be a safe integer between ${PHYSICS_STALL_MS_MIN} and ${PHYSICS_STALL_MS_MAX}`);
+  const maxSyncBlockMs = worker.maxSyncBlockMs === undefined ? MAX_SYNC_BLOCK_MS_DEFAULT : worker.maxSyncBlockMs;
+  if (!Number.isSafeInteger(maxSyncBlockMs) || (maxSyncBlockMs !== 0 && (maxSyncBlockMs < MAX_SYNC_BLOCK_MS_MIN || maxSyncBlockMs > MAX_SYNC_BLOCK_MS_MAX))) throw new Error(`maxSyncBlockMs must be 0 or a safe integer between ${MAX_SYNC_BLOCK_MS_MIN} and ${MAX_SYNC_BLOCK_MS_MAX}`);
   for (const boolKey of ['physicsGuard', 'pathfinderRejectionGuard', 'softResetEnabled']) {
     if (worker[boolKey] !== undefined && typeof worker[boolKey] !== 'boolean') {
       throw new Error(`${boolKey} must be a boolean`);
@@ -186,6 +191,7 @@ export function copySafeWorkerConfig(worker, fixed = {}) {
   }
   const safeWorker = Object.fromEntries(SAFE_WORKER_FIELDS.map(key => [key, worker[key]]));
   safeWorker.physicsStallMs = physicsStallMs;
+  safeWorker.maxSyncBlockMs = maxSyncBlockMs;
   safeWorker.physicsGuard = worker.physicsGuard ?? true;
   safeWorker.pathfinderRejectionGuard = worker.pathfinderRejectionGuard ?? true;
   safeWorker.softResetEnabled = worker.softResetEnabled ?? true;

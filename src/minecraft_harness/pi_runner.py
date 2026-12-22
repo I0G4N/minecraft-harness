@@ -659,8 +659,9 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             f"team-shared files live in ~/memory/team ({spec.team_memory_root}). "
             "Use read, write, edit, or bash; keep notes compact and prune outdated cautions "
             "when conditions change.",
-            "- Shared memory snapshot: if ~/memory/team/PINNED.md exists (up to ~6 KB), its "
-            "contents and the ~/memory/team/ file index are shown at start and after compaction.",
+            "- Shared memory snapshot: at start and after compaction, the ~/memory/team/ "
+            "file index and the contents of ~/memory/team/PINNED.md (or, if absent, the "
+            "latest top-level shared note, up to ~6 KB) are shown.",
         ])
     else:
         lines.extend([
@@ -908,6 +909,8 @@ def _pi_compaction_settings(
     output headroom above 4096 (capped at window // 3) guarantees compaction runs
     well before clamping; an optional ``compaction_trigger_tokens`` lowers the
     compaction threshold further without shrinking the model's context ceiling.
+    Capping keepRecentTokens at 12,000 prevents post-compaction bloat when
+    interleaved reasoning tokens accumulate across long single-turn loops.
     """
     window = max(1024, int(context_window))
     extra_output = max(0, int(max_output_tokens) - 4096)
@@ -918,7 +921,7 @@ def _pi_compaction_settings(
         reserve = max(base_reserve, window - effective_trigger)
     else:
         reserve = base_reserve
-    keep_recent = min(32000, max(512, min(window // 6, max(512, (window - reserve) // 3))))
+    keep_recent = min(12000, max(512, min(window // 8, max(512, (window - reserve) // 4))))
     settings: dict[str, Any] = {
         "compaction": {
             "enabled": True,

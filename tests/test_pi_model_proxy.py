@@ -1385,6 +1385,16 @@ class ServerToolsTests(unittest.TestCase):
         self.addCleanup(client.close)
         proxy = self.proxy(extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "high"})
 
+        def wait_model_responses(expected_count: int) -> list[dict[str, Any]]:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with self.rpc.lock:
+                    resps = [e for e in self.rpc.events if e.get("kind") == "model_response"]
+                if len(resps) >= expected_count:
+                    return resps
+                time.sleep(0.01)
+            self.fail(f"timed out waiting for {expected_count} model_response events")
+
         # 1. Normal request keeps reasoning_effort: high and captures reasoning_content in SSE artifact.
         self.upstream.script = [{
             "kind": "sse",
@@ -1399,7 +1409,7 @@ class ServerToolsTests(unittest.TestCase):
         sent_normal = self.upstream.requests[-1]["body"]
         self.assertEqual(sent_normal.get("thinking"), {"type": "enabled"})
         self.assertEqual(sent_normal.get("reasoning_effort"), "high")
-        model_resp = [e for e in self.rpc.events if e.get("kind") == "model_response"][-1]
+        model_resp = wait_model_responses(1)[-1]
         last_artifact = json.loads(self.rpc.artifacts[model_resp["payload"]["response_ref"]["hash"]])
         self.assertEqual(last_artifact.get("reasoning_content"), "step 1 ")
         self.assertEqual(last_artifact.get("content"), "done")
@@ -1415,6 +1425,7 @@ class ServerToolsTests(unittest.TestCase):
         sent_hdr = self.upstream.requests[-1]["body"]
         self.assertEqual(sent_hdr.get("thinking"), {"type": "disabled"})
         self.assertNotIn("reasoning_effort", sent_hdr)
+        wait_model_responses(2)
 
         # 3. Compaction request detected by system prompt disables thinking too.
         self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary2", usage=openai_usage(5, 2))}]
@@ -1430,8 +1441,10 @@ class ServerToolsTests(unittest.TestCase):
         sent_sys = self.upstream.requests[-1]["body"]
         self.assertEqual(sent_sys.get("thinking"), {"type": "disabled"})
         self.assertNotIn("reasoning_effort", sent_sys)
-        last_resp_event = [ev for ev in self.rpc.events if ev["kind"] == "model_response"][-1]
+        last_resp_event = wait_model_responses(3)[-1]
         self.assertEqual(last_resp_event["payload"]["purpose"], "compaction")
+        reserve_purposes = [call.get("purpose") for call in self.rpc.calls_for("budget.reserve")]
+        self.assertEqual(reserve_purposes, ["agent_decision", "context_compaction", "context_compaction"])
 
     def test_forwarder_sse_stream_omits_connection_close(self):
         from minecraft_harness.pi_model_proxy import _ForwarderHandler

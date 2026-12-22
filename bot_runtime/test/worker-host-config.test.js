@@ -7,6 +7,9 @@ import {
   containerEngineEnv,
   copySafeWorkerConfig,
   DEFAULT_WORKER_NPROC_LIMIT,
+  MAX_SYNC_BLOCK_MS_DEFAULT,
+  MAX_SYNC_BLOCK_MS_MAX,
+  MAX_SYNC_BLOCK_MS_MIN,
   normalizeSocketPath,
   PHYSICS_STALL_MS_DEFAULT,
   PHYSICS_STALL_MS_MAX,
@@ -33,7 +36,7 @@ const fixed = { host: '127.0.0.1', port: 25565 };
 
 test('safe worker config copies only declared fields and fixes the game target', () => {
   const safe = copySafeWorkerConfig(workerConfig(), fixed);
-  assert.deepEqual(Object.keys(safe).sort(), [...SAFE_WORKER_FIELDS, 'physicsStallMs', 'host', 'port'].sort());
+  assert.deepEqual(Object.keys(safe).sort(), [...SAFE_WORKER_FIELDS, 'physicsStallMs', 'maxSyncBlockMs', 'host', 'port'].sort());
   assert.equal(safe.host, '127.0.0.1');
   assert.equal(safe.port, 25565);
   assert.equal(safe.env, undefined);
@@ -58,6 +61,21 @@ test('physicsStallMs outside the supported range is rejected', () => {
     15000.5, '15000', true, null, NaN, Infinity]) {
     assert.throws(() => copySafeWorkerConfig(workerConfig({ physicsStallMs: value }), fixed),
       /physicsStallMs/, `physicsStallMs=${String(value)} must be rejected`);
+  }
+});
+
+test('maxSyncBlockMs defaults, accepts 0 or bounded ints, and rejects invalid values', () => {
+  assert.equal(
+    copySafeWorkerConfig(workerConfig({ maxSyncBlockMs: undefined }), fixed).maxSyncBlockMs,
+    MAX_SYNC_BLOCK_MS_DEFAULT,
+  );
+  assert.equal(MAX_SYNC_BLOCK_MS_DEFAULT, 10000);
+  for (const value of [0, MAX_SYNC_BLOCK_MS_MIN, 250, MAX_SYNC_BLOCK_MS_MAX]) {
+    assert.equal(copySafeWorkerConfig(workerConfig({ maxSyncBlockMs: value }), fixed).maxSyncBlockMs, value);
+  }
+  for (const value of [50, MAX_SYNC_BLOCK_MS_MIN - 1, 99999, MAX_SYNC_BLOCK_MS_MAX + 1, -1, 250.5, 'bad', '250', true, null, NaN, Infinity]) {
+    assert.throws(() => copySafeWorkerConfig(workerConfig({ maxSyncBlockMs: value }), fixed),
+      /maxSyncBlockMs/, `maxSyncBlockMs=${String(value)} must be rejected`);
   }
 });
 

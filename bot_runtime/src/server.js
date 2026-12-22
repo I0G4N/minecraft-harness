@@ -234,7 +234,7 @@ class Session {
     if (!this.reservedRuntimeEpoch) this.runtimeEpoch += 1;
     this.reservedRuntimeEpoch = false;
     const workerConfig = { mode: this.config.mode, username: this.username, host: this.config.mcHost,
-      port: this.config.mcPort, version: this.config.mcVersion, lifecycle: this.lifecycle, paperSingleProgram: this.config.paperSingleProgram, maxBackgroundJobs: this.maxBackgroundJobs, remainingRunMs: Math.max(0, Math.floor(this.runDeadline - performance.now())), runDeadlineAt: Date.now() + Math.max(0, this.runDeadline - performance.now()), maxLogs: this.config.maxLogs, maxLogBytes: this.config.maxLogBytes, maxResultBytes: this.config.maxResultBytes, leftoverPolicy: this.config.leftoverPolicy, chatDelivery: this.config.chatDelivery, maxLeftoverScopes: Number(process.env.MAX_LEFTOVER_SCOPES ?? 256), physicsStallMs: this.config.physicsStallMs, physicsGuard: this.config.physicsGuard, pathfinderRejectionGuard: this.config.pathfinderRejectionGuard, softResetEnabled: this.config.softResetEnabled, attackGuardMode: this.config.attackGuardMode };
+      port: this.config.mcPort, version: this.config.mcVersion, lifecycle: this.lifecycle, paperSingleProgram: this.config.paperSingleProgram, maxBackgroundJobs: this.maxBackgroundJobs, remainingRunMs: Math.max(0, Math.floor(this.runDeadline - performance.now())), runDeadlineAt: Date.now() + Math.max(0, this.runDeadline - performance.now()), maxLogs: this.config.maxLogs, maxLogBytes: this.config.maxLogBytes, maxResultBytes: this.config.maxResultBytes, leftoverPolicy: this.config.leftoverPolicy, chatDelivery: this.config.chatDelivery, maxLeftoverScopes: Number(process.env.MAX_LEFTOVER_SCOPES ?? 256), physicsStallMs: this.config.physicsStallMs, maxSyncBlockMs: this.config.maxSyncBlockMs, physicsGuard: this.config.physicsGuard, pathfinderRejectionGuard: this.config.pathfinderRejectionGuard, softResetEnabled: this.config.softResetEnabled, attackGuardMode: this.config.attackGuardMode };
     // Never pass gateway/model secrets to code execution children.
     const remote = this.config.workerEndpoints[this.agentId];
     let child;
@@ -823,6 +823,7 @@ export async function start(options = {}) {
     maxTimeoutMs: options.maxTimeoutMs ?? Number(process.env.MAX_TIMEOUT_MS ?? 180000),
     softResetTimeoutMs: options.softResetTimeoutMs ?? Number(process.env.SOFT_RESET_TIMEOUT_MS ?? 60000),
     physicsStallMs: options.physicsStallMs ?? Number(process.env.PHYSICS_STALL_MS ?? 15000),
+    maxSyncBlockMs: options.maxSyncBlockMs ?? Number(process.env.MAX_SYNC_BLOCK_MS ?? 10000),
     physicsGuard: parseBoolFlag(options.physicsGuard, process.env.PHYSICS_GUARD, true, 'physicsGuard'),
     pathfinderRejectionGuard: parseBoolFlag(options.pathfinderRejectionGuard, process.env.PATHFINDER_REJECTION_GUARD, true, 'pathfinderRejectionGuard'),
     softResetEnabled: parseBoolFlag(options.softResetEnabled, process.env.SOFT_RESET_ENABLED, true, 'softResetEnabled'),
@@ -862,6 +863,7 @@ export async function start(options = {}) {
   if (config.maxResponseBytes < config.maxResultBytes * 4 || config.maxEventBytes < 1024) throw new Error('Response/event byte limits are too small');
   if (!Number.isSafeInteger(config.softResetTimeoutMs) || config.softResetTimeoutMs < 5000 || config.softResetTimeoutMs > 120000) throw new Error('softResetTimeoutMs must be an integer between 5000 and 120000');
   if (!Number.isSafeInteger(config.physicsStallMs) || config.physicsStallMs < 3000 || config.physicsStallMs > 60000) throw new Error('physicsStallMs must be an integer between 3000 and 60000');
+  if (!Number.isSafeInteger(config.maxSyncBlockMs) || (config.maxSyncBlockMs !== 0 && (config.maxSyncBlockMs < 100 || config.maxSyncBlockMs > 60000))) throw new Error('maxSyncBlockMs must be 0 or an integer between 100 and 60000');
   const sessions = new Map();
   let closing = false;
   let closePromise;

@@ -1217,10 +1217,17 @@ class PiModelProxy:
         if not self._client_alive(handler):
             return
 
+        is_compaction = (
+            str(handler.headers.get("x-mc-request-purpose", "")).strip().lower() == "compaction"
+            or self._is_compaction_request(body)
+        )
+        budget_purpose = "context_compaction" if is_compaction else self.purpose
+        effective_purpose = "compaction" if is_compaction else self.purpose
+
         # 2. Reserve exactly one model attempt.
         try:
             reservation = self._call("budget.reserve",
-                                     {"purpose": self.purpose, "role": self.role})
+                                     {"purpose": budget_purpose, "role": self.role})
         except Exception as exc:
             if getattr(exc, "error_type", "") in {"BudgetExhausted"}:
                 self._note_denial()
@@ -1239,11 +1246,6 @@ class PiModelProxy:
 
         turn = self._next_turn()
         started = time.monotonic()
-        is_compaction = (
-            str(handler.headers.get("x-mc-request-purpose", "")).strip().lower() == "compaction"
-            or self._is_compaction_request(body)
-        )
-        effective_purpose = "compaction" if is_compaction else self.purpose
         usage: dict[str, Any] = dict(ZERO_USAGE)
         response_document: dict[str, Any] | None = None
         sent = False
