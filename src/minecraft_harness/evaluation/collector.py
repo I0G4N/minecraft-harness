@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 from contextlib import closing, contextmanager
+import gzip
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import tempfile
 import threading
 from typing import Any, Iterable
 import uuid
+import zlib
 
 from ..environment import read_level
 from ..entity_evidence import end_crystal_summary
@@ -28,6 +30,8 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 SERVER_LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] \[Server thread/(?:INFO|WARN|ERROR)\]: (?P<message>.*)$")
 LOG_CHUNK_BYTES = 1024 * 1024
 LOG_COLLECTION_BYTES = 8 * LOG_CHUNK_BYTES
+MAX_ROTATED_GZIP_BYTES = 128 * 1024 * 1024
+MAX_ROTATED_GZIP_CANDIDATES = 16
 
 
 def canonical_json(value: Any) -> bytes:
@@ -274,9 +278,10 @@ class ServerEvidenceCollector:
                 raise ValueError("Server log must be a regular file")
             return stream
 
-        def drain(stream, value, epoch, final=False):
+        def drain(stream, value, epoch, final=False, *, source_mtime: float | None = None):
             nonlocal result, consumed
             metadata = os.fstat(stream.fileno())
+            effective_mtime = metadata.st_mtime if source_mtime is None else source_mtime
             def observe():
                 current=os.fstat(stream.fileno())
                 value.update(observed_size=current.st_size,pending_bytes=max(0,current.st_size-value['offset']),
@@ -304,7 +309,7 @@ class ServerEvidenceCollector:
                     if boundary<0: break
                 if boundary>=0: raw=raw[:boundary+1]
                 normalized = normalize_segment(raw,cursor=value,path=key,generation=value['generation'],
-                    offset=value['offset'],world_epoch=epoch,mtime=metadata.st_mtime,source_timezone=source_timezone)
+                    offset=value['offset'],world_epoch=epoch,mtime=effective_mtime,source_timezone=source_timezone)
                 document = {"schema_version":3,"kind":"server_log_segment","path":key,
                     "device":value['device'],"inode":value['inode'],"generation":value['generation'],
                     "offset_start":value['offset'],"offset_end":value['offset']+len(raw),
@@ -348,6 +353,61 @@ class ServerEvidenceCollector:
                                     return result
                             recovered=True
                             break
+                    if (
+                        not recovered
+                        and cursor['offset'] > 0
+                        and isinstance(cursor.get('anchor'), str)
+                        and len(cursor['anchor']) == 64
+                    ):
+                        gzip_candidates = []
+                        for candidate in path.parent.iterdir():
+                            if not candidate.name.endswith('.log.gz') or candidate.is_symlink():
+                                continue
+                            try:
+                                cand_stat = candidate.lstat()
+                            except FileNotFoundError:
+                                continue
+                            if stat.S_ISREG(cand_stat.st_mode):
+                                gzip_candidates.append((cand_stat.st_mtime, candidate))
+                        gzip_candidates.sort(key=lambda item: item[0], reverse=True)
+                        for cand_mtime, candidate in gzip_candidates[:MAX_ROTATED_GZIP_CANDIDATES]:
+                            try:
+                                with open_regular(candidate) as gz_raw, \
+                                        gzip.GzipFile(fileobj=gz_raw, mode="rb") as gz_stream, \
+                                        tempfile.TemporaryFile() as tmp:
+                                    total_bytes = 0
+                                    oversized = False
+                                    while True:
+                                        chunk = gz_stream.read(65536)
+                                        if not chunk:
+                                            break
+                                        total_bytes += len(chunk)
+                                        if total_bytes > MAX_ROTATED_GZIP_BYTES:
+                                            oversized = True
+                                            break
+                                        tmp.write(chunk)
+                                    if oversized:
+                                        continue
+                                    if total_bytes < cursor['offset']:
+                                        continue
+                                    tmp.seek(max(0, cursor['offset'] - 256))
+                                    anchor = hashlib.sha256(
+                                        tmp.read(min(256, cursor['offset']))
+                                    ).hexdigest()
+                                    if anchor != cursor['anchor']:
+                                        continue
+                                    if not drain(
+                                        tmp,
+                                        cursor,
+                                        cursor.get('world_epoch', world_epoch),
+                                        final=True,
+                                        source_mtime=cand_mtime,
+                                    ):
+                                        return result
+                                    recovered = True
+                                    break
+                            except (OSError, EOFError, zlib.error):
+                                continue
                 if not recovered:
                     gap={'schema_version':1,'kind':'server_log_gap','path':key,'generation':cursor['generation'],
                          'offset_after_last_evidence':cursor['offset'],'received_at':datetime.now(timezone.utc).isoformat(),

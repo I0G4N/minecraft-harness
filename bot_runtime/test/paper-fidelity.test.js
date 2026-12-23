@@ -948,3 +948,121 @@ test('bot_chat and bot_whisper strip prismarine-chat AST args to [sender, messag
   assert.deepEqual(chatEvent.payload, ['bob', 'hello team']);
   assert.deepEqual(whisperEvent.payload, ['carol', 'psst secret']);
 });
+
+test('mid-execution chat and Vanilla [game] system/game_info messages drain at execution end without duplicating player chat', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    chatDelivery: 'program_output',
+  });
+  const { base: aliceBase } = await f.createSession('alice');
+  const { base: bobBase } = await f.createSession('bob');
+
+  const aliceExec = await f.submit(aliceBase, `
+    bot.emit('messagestr', 'player2 was slain by Zombie', 'system');
+    bot.emit('messagestr', '2/4 players sleeping', 'game_info');
+    bot.emit('messagestr', 'chat-pos-ignored', 'chat');
+    bot.emit('messagestr', '<bob> dup-from-system', 'system');
+    await bot.fake.wait(180);
+    return 'done';
+  `, { timeout_ms: 4000 });
+
+  await delay(30);
+  const bobSend = await f.wait(bobBase, (await f.submit(bobBase, `
+    bot.chat('mid-exec-msg');
+    return 'sent';
+  `)).execution_id);
+  assert.equal(bobSend.status, 'succeeded', JSON.stringify(bobSend.error));
+
+  const aliceDone = await f.wait(aliceBase, aliceExec.execution_id);
+  assert.equal(aliceDone.status, 'succeeded', JSON.stringify(aliceDone.error));
+  const messages = (aliceDone.logs || []).map(l => l.message);
+  assert.ok(messages.includes('[game] player2 was slain by Zombie'), JSON.stringify(messages));
+  assert.ok(messages.includes('[game] 2/4 players sleeping'), JSON.stringify(messages));
+  assert.ok(messages.includes('[chat] bob: mid-exec-msg'), JSON.stringify(messages));
+  assert.equal(messages.some(m => m.includes('chat-pos-ignored')), false, JSON.stringify(messages));
+  assert.equal(messages.some(m => m.includes('dup-from-system')), false, JSON.stringify(messages));
+
+  const aliceNext = await f.wait(aliceBase, (await f.submit(aliceBase, `return 'clean';`)).execution_id);
+  const nextMsgs = (aliceNext.logs || []).map(l => l.message);
+  assert.equal(nextMsgs.some(m => m.startsWith('[chat]') || m.startsWith('[game]')), false, JSON.stringify(nextMsgs));
+});
+
+test('abortExecution timeout stops timed-out scope movement controls, preserves globals/bg timers, and notifies next exec', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const seed = await f.wait(base, (await f.submit(base, `
+    globalThis.bgAlive = 0;
+    globalThis.bgHandle = setInterval(() => { globalThis.bgAlive += 1; }, 20);
+    return 'seeded';
+  `)).execution_id);
+  assert.equal(seed.status, 'succeeded', JSON.stringify(seed.error));
+
+  const timedOut = await f.wait(base, (await f.submit(base, `
+    globalThis.afterTimeout = 'kept';
+    bot.setControlState('forward', true);
+    setTimeout(() => {}, 5000);
+    await bot.fake.wait(5000);
+    return 'unreachable';
+  `, { timeout_ms: 200 })).execution_id);
+  assert.equal(timedOut.status, 'timed_out');
+
+  const after = await f.wait(base, (await f.submit(base, `
+    const alive = globalThis.bgAlive;
+    clearInterval(globalThis.bgHandle);
+    return { marker: globalThis.afterTimeout, forward: bot.controlState.forward, alive };
+  `)).execution_id);
+  assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
+  assert.equal(after.runtime_epoch, 1);
+  assert.equal(after.result.marker, 'kept');
+  assert.equal(after.result.forward, false);
+  assert.ok(after.result.alive >= 1, JSON.stringify(after.result));
+  const notices = (after.logs || []).map(l => l.message).filter(m => m.startsWith('[runtime]'));
+  assert.ok(
+    notices.some(m => /Previous execution timed out with \d+ pending action\(s\) and \d+ timer\(s\) still active; its movement controls were stopped/.test(m)),
+    JSON.stringify(after.logs),
+  );
+});
+
+test('softReset with zero leftover timers still emits [runtime] reconnect notice', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const boom = await f.wait(base, (await f.submit(base, `
+    globalThis.guardFlag = 'still-here';
+    Promise.reject(new Error('synthetic_soft_reset_clean'));
+    await bot.fake.wait(300);
+    return 'survived';
+  `, { timeout_ms: 4000 })).execution_id);
+  assert.ok(boom.status === 'failed' || boom.status === 'succeeded', JSON.stringify(boom));
+
+  let ready = false;
+  for (let i = 0; i < 40; i += 1) {
+    const events = (await f.req('GET', `${base}/events?limit=1000`)).body.events;
+    if (events.some(e => e.kind === 'runtime_soft_reset_ready')) {
+      ready = true;
+      break;
+    }
+    await delay(100);
+  }
+  assert.equal(ready, true, 'expected runtime_soft_reset_ready');
+
+  const after = await f.wait(base, (await f.submit(base, `return globalThis.guardFlag;`)).execution_id);
+  assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
+  assert.equal(after.result, 'still-here');
+  const notices = (after.logs || []).map(l => l.message).filter(m => m.startsWith('[runtime]'));
+  assert.ok(
+    notices.some(m => /\[runtime\] Bot reconnected \(.*\); prior connection listeners were cleared while globalThis values persisted\./.test(m)),
+    JSON.stringify(after.logs),
+  );
+});

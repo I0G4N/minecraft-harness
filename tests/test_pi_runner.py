@@ -595,7 +595,9 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             encoding="utf-8",
         )
         workspace = self.root / "workspace"
-        workspace.mkdir(parents=True, exist_ok=True)
+        priv_dir = workspace / "memory" / "private"
+        priv_dir.mkdir(parents=True, exist_ok=True)
+        (priv_dir / "notes.md").write_text("# Private\nmy private note\n", encoding="utf-8")
         peer_target = team_dir / "helper.js"
         (workspace / "peer_sim.py").write_text(
             f"from pathlib import Path\nPath({str(peer_target)!r}).write_text('export const ok = true;\\n', encoding='utf-8')\nprint('peer_wrote')\n",
@@ -623,13 +625,15 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         first_user_2 = next(m for m in requests[1]["messages"] if m.get("role") == "user")
         self.assertIn("<shared-memory-snapshot>", json.dumps(first_user_1))
         self.assertIn("Always verify state before continuing.", json.dumps(first_user_1))
+        self.assertIn("<private-memory-index>", json.dumps(first_user_1))
+        self.assertIn("notes.md", json.dumps(first_user_1))
         # KV-cache safety: first user message stays byte-for-byte identical after external write.
         self.assertEqual(first_user_1, first_user_2)
-        # Pure green-zone passive shared memory: no mid-turn teammate sync poke by default.
+        # External change hints enabled by default for shared team memory.
         tool_msgs = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
         self.assertTrue(tool_msgs, requests[1]["messages"])
-        self.assertNotIn("shared memory updated by teammate", json.dumps(tool_msgs[-1]))
-        self.assertNotIn("read ~/memory/team/ to sync", json.dumps(tool_msgs[-1]))
+        self.assertIn("shared memory updated by teammate", json.dumps(tool_msgs[-1]))
+        self.assertIn("helper.js", json.dumps(tool_msgs[-1]))
         # Collaboration-neutral appendix check.
         sys_prompt = json.dumps(requests[0]["messages"][0])
         for removed in (
@@ -639,6 +643,20 @@ class PiRunnerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             "clean up active controls/goals in `finally`",
         ):
             self.assertNotIn(removed, sys_prompt)
+
+    def test_team_memory_hints_false_disables_hints_in_spec_and_bootstrap(self):
+        from types import SimpleNamespace
+        from minecraft_harness.pi_runner import _validate_spec
+        spec_path = self.make_spec(extra={"shared_memory": True, "team_memory_hints": False})
+        document = json.loads(spec_path.read_text(encoding="utf-8"))
+        env = SimpleNamespace(
+            agent_id="player1", role="player", run_id="pi-test-run", spec_path=spec_path,
+        )
+        spec = _validate_spec(document, env)
+        self.assertFalse(spec.team_memory_hints)
+        self.assertFalse(
+            bool(spec.shared_memory and spec.team_memory_root is not None and spec.team_memory_hints)
+        )
 
     async def test_real_pi_shared_memory_false_disables_team_memory_hooks(self):
         team_dir = self.root / "memory" / "team"
@@ -993,7 +1011,30 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertIn("bundled automatically on submit", lowered)
         self.assertIn("`process` is unavailable", lowered)
         self.assertIn("`globalThis`/`global`", prompt)
+        self.assertIn("default timeout is 180s", lowered)
+        self.assertIn("never rolls back the world save", lowered)
+        self.assertIn("mc submit --file <path> [--timeout-ms N]", prompt)
+        self.assertIn("mc status --execution-id <id>", prompt)
+        self.assertIn("mc cancel --execution-id <id>", prompt)
+        self.assertNotIn("mc jobs", lowered)
         self.assertIn("web search tools (web_search, web_fetch):", lowered)
+
+        spec_custom_to = SimpleNamespace(
+            workspace_root=Path("/workspace"),
+            reference_root=Path("/reference"),
+            team_memory_root=Path("/memory/team"),
+            shared_memory=True,
+            memory_tools_enabled=False,
+            web_enabled=False,
+            agent_config={
+                "profile": "paper_aligned",
+                "leftover_policy": "allow",
+                "program_timeout_ms": 90000,
+                "goal": "Defeat the Ender Dragon.",
+                "peers": ["player2"],
+            },
+        )
+        self.assertIn("default timeout is 90s", _system_prompt(spec_custom_to).lower())
         self.assertNotIn("additional tools:", lowered)
         for term in HARNESS_TERMS:
             with self.subTest(term=term):

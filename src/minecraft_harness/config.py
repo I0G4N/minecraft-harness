@@ -24,7 +24,7 @@ DEFAULTS = {
               # keep a request bound that can actually carry the configured
               # context instead of failing on the first long compaction.
               "max_request_bytes": 4_000_000, "max_response_bytes": 2_000_000},
-    "collaboration": {"game_chat": True, "shared_memory": True, "chat_delivery": "events"},
+    "collaboration": {"game_chat": True, "shared_memory": True, "shared_memory_hints": True, "chat_delivery": "events"},
     "runtime": {"mode": "fake", "url": None, "urls": {}, "viewer_ports": {}, "token_env": "MC_RUNTIME_TOKEN",
                 "program_timeout_default_s": 60, "program_timeout_max_s": 180,
                 "minecraft_version": "1.20.4", "host": "127.0.0.1", "port": 25565,
@@ -447,7 +447,7 @@ def validate_config(raw: dict) -> dict:
                 raise ValueError("paper_aligned requires verified fresh world evidence")
             if result["observer"]["mode"] != "llm" or not result["workspace"]["provision"]:
                 raise ValueError("paper_aligned requires LLM Observer and isolated coding workspaces")
-    for key in ("game_chat", "shared_memory"):
+    for key in ("game_chat", "shared_memory", "shared_memory_hints"):
         if type(result["collaboration"][key]) is not bool:
             raise ValueError(f"collaboration.{key} must be boolean")
     maximum_cost = result["budgets"].get("max_cost_usd")

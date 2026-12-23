@@ -127,6 +127,7 @@ export default function minecraftToolsExtension(pi) {
 	registerTeamMemory(pi, {
 		enabled: Boolean(bootstrap && bootstrap.shared_memory === true && bootstrap.team_memory_root),
 		teamMemoryRoot: bootstrap ? bootstrap.team_memory_root : null,
+		privateMemoryRoot: bootstrap ? bootstrap.private_memory_root : null,
 		externalChangeHints: Boolean(bootstrap && bootstrap.team_memory_hints === true),
 	});
 	const memoryEnabled = Boolean(bootstrap && bootstrap.memory_tools_enabled === true);

@@ -238,3 +238,102 @@ export function installDeathMovementSuppression(bot, options = {}) {
     stats: () => ({ ...stats, byPacket: { ...stats.byPacket } }),
   };
 }
+
+/**
+ * Pure protocol-level chat burst pacer preventing Vanilla 1.20.4
+ * `disconnect.spam` kicks (chatSpamTickCount: +20 ticks/msg, -1 tick/50ms,
+ * disconnect > 200 ticks). Never modifies, filters, shortens, or rewrites
+ * chat text; only delays excess burst messages in strict FIFO order.
+ */
+export function installChatAntiKickGuard(bot, options = {}) {
+  const mode = normalizeAttackGuardMode(options?.mode, 'anti_kick');
+  if (mode === 'off' || !bot || typeof bot.chat !== 'function') {
+    return {
+      uninstall: () => {},
+      stats: () => ({ installed: false, sent: 0, delayed: 0, queued: 0, droppedOverflow: 0 }),
+    };
+  }
+  const original = bot.chat;
+  const costPerMsg = options.costPerMsg ?? 20;
+  const tickMs = options.tickMs ?? 50;
+  const maxCounter = options.maxCounter ?? 160;
+  const maxQueue = options.maxQueue ?? 32;
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const setTimer = options.setTimer ?? setTimeout;
+  const clearTimer = options.clearTimer ?? clearTimeout;
+  const onDelayed = typeof options.onDelayed === 'function' ? options.onDelayed : null;
+
+  let counter = 0;
+  let lastTickAt = now();
+  let timer = null;
+  let uninstalled = false;
+  const queue = [];
+  const stats = { installed: true, sent: 0, delayed: 0, droppedOverflow: 0 };
+
+  function decay() {
+    const current = now();
+    const elapsedMs = Math.max(0, current - lastTickAt);
+    counter = Math.max(0, counter - elapsedMs / tickMs);
+    lastTickAt = current;
+  }
+
+  function schedule() {
+    if (uninstalled || timer !== null || queue.length === 0) return;
+    decay();
+    const delayMs = Math.max(tickMs, Math.ceil((counter + costPerMsg - maxCounter) * tickMs));
+    timer = setTimer(flush, delayMs);
+  }
+
+  function flush() {
+    timer = null;
+    if (uninstalled) return;
+    try {
+      decay();
+      while (!uninstalled && queue.length > 0 && counter + costPerMsg <= maxCounter) {
+        const item = queue.shift();
+        counter += costPerMsg;
+        stats.sent += 1;
+        original.apply(item.thisArg, item.args);
+        decay();
+      }
+    } finally {
+      if (!uninstalled && queue.length > 0) schedule();
+    }
+  }
+
+  const guardedChat = function guardedChat(...args) {
+    if (uninstalled) return original.apply(this, args);
+    decay();
+    if (queue.length === 0 && counter + costPerMsg <= maxCounter) {
+      counter += costPerMsg;
+      stats.sent += 1;
+      return original.apply(this, args);
+    }
+    queue.push({ thisArg: this, args });
+    if (queue.length > maxQueue) {
+      queue.shift();
+      stats.droppedOverflow += 1;
+    }
+    stats.delayed += 1;
+    const delayMs = Math.max(tickMs, Math.ceil((counter + costPerMsg - maxCounter) * tickMs));
+    if (onDelayed) {
+      try { onDelayed({ total: stats.delayed, delayMs, queued: queue.length }); } catch { /* diagnostics */ }
+    }
+    schedule();
+    return undefined;
+  };
+
+  bot.chat = guardedChat;
+  return {
+    uninstall() {
+      uninstalled = true;
+      if (timer !== null) {
+        try { clearTimer(timer); } catch { /* ignore */ }
+        timer = null;
+      }
+      queue.length = 0;
+      if (bot.chat === guardedChat) bot.chat = original;
+    },
+    stats: () => ({ ...stats, queued: queue.length }),
+  };
+}

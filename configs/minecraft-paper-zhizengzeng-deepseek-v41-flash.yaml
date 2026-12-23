@@ -42,14 +42,15 @@ model:
   extra_body:
     thinking:
       type: enabled
-    # Calibrated across s6 (max), s8 (medium), s9 (low), and s12 (medium):
-    # raising to high with 180s default exec timeout and compaction bottleneck
-    # audits to improve multi-step planning and reduce short-loop thrashing.
-    reasoning_effort: high
+    # Calibrated from s15 (high produced 11.33M reasoning tokens, 14-22s mean /
+    # 30-47s p95 API latency, and 55.1% AFK deaths in r3); lowering to medium
+    # reduces real-time AFK exposure while retaining 180s exec timeout and 170K trigger.
+    reasoning_effort: medium
   timeout_s: 300
 collaboration:
   game_chat: true
   shared_memory: true
+  shared_memory_hints: true
   chat_delivery: program_output
 runtime:
   mode: minecraft

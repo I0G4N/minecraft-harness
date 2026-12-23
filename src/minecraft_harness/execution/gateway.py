@@ -140,6 +140,7 @@ class ExecutionGateway:
             "execCalls": 0,
             "shortExecCalls": 0,
             "execErrors": 0,
+            "execTimeouts": 0,
             "totalDurationMs": 0,
             "recentDurationsMs": [],
             "chatExecCalls": 0,
@@ -157,6 +158,7 @@ class ExecutionGateway:
                 state["execCalls"] = _nonneg_int(raw.get("execCalls"), 0)
                 state["shortExecCalls"] = _nonneg_int(raw.get("shortExecCalls"), 0)
                 state["execErrors"] = _nonneg_int(raw.get("execErrors"), 0)
+                state["execTimeouts"] = _nonneg_int(raw.get("execTimeouts"), 0)
                 state["totalDurationMs"] = _nonneg_int(raw.get("totalDurationMs"), 0)
                 state["chatExecCalls"] = _nonneg_int(raw.get("chatExecCalls"), 0)
                 state["chatSentCount"] = _nonneg_int(raw.get("chatSentCount"), 0)
@@ -205,6 +207,8 @@ class ExecutionGateway:
         state["execCalls"] += 1
         if record.get("status") != "succeeded":
             state["execErrors"] += 1
+        if record.get("status") == "timed_out":
+            state["execTimeouts"] += 1
         dur_ms = _parse_exec_duration_ms(record)
         if dur_ms is not None:
             state["totalDurationMs"] += dur_ms

@@ -230,6 +230,50 @@ class RenderProgramTextTests(unittest.TestCase):
         self.assertIn("Status: running", text)
         self.assertIn("exec-12345", text)
         self.assertIn("Wait expired", text)
+        self.assertIn("mc status --execution-id exec-12345", text)
+        self.assertIn("mc cancel --execution-id exec-12345", text)
+        self.assertIn("omit `--wait-ms` on `mc exec`", text)
+
+    def test_status_renders_compact_text_by_default_and_json_with_flag(self):
+        exec_id = "12345678-1234-5678-1234-567812345678"
+        payload = {
+            "status": "succeeded",
+            "execution_id": exec_id,
+            "logs": [{"level": "log", "message": "hello from status"}],
+            "result": "ok",
+            "before": {"huge": "x" * 2000},
+            "after": {"huge": "y" * 2000},
+        }
+
+        async def handle(request):
+            return httpx.Response(200, json=payload)
+
+        original_client = httpx.AsyncClient
+
+        def client_factory(**kwargs):
+            return original_client(**kwargs, transport=httpx.MockTransport(handle))
+
+        stdout_text = io.StringIO()
+        stdout_json = io.StringIO()
+        base_args = [
+            "--url", "http://runtime.test",
+            "--agent", "alice",
+            "--token-env", "TEST_PLAYER_TOKEN",
+            "status", "--execution-id", exec_id,
+        ]
+        with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": "tok"}, clear=False), \
+             patch("minecraft_harness.program_cli.httpx.AsyncClient", client_factory):
+            with patch("sys.stdout", stdout_text):
+                rc_text = main(base_args)
+            with patch("sys.stdout", stdout_json):
+                rc_json = main([*base_args, "--json"])
+
+        self.assertEqual(rc_text, 0)
+        self.assertEqual(stdout_text.getvalue().strip(), "hello from status\nReturned: ok")
+        self.assertNotIn("huge", stdout_text.getvalue())
+
+        self.assertEqual(rc_json, 0)
+        self.assertEqual(json.loads(stdout_json.getvalue()), payload)
 
     def test_cli_error_formatting_surfaces_readable_messages_and_redacts_secret(self):
         req = httpx.Request("POST", "http://runtime.test/v1/sessions/alice/programs")

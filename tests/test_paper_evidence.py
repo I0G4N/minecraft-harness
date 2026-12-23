@@ -249,6 +249,51 @@ class LogEvidenceTests(unittest.TestCase):
         self.collector.collect_log(self.log)
         self.assertEqual(self.documents('server_log_gap')[0]['reason'],'rotated_inode_tail_truncated_or_rewritten')
 
+    def test_gzip_rotated_log_recovers_unread_tail_without_gap(self):
+        import gzip
+        first = '[23:59:58] [Server thread/INFO]: <alice> first\n'
+        tail = '[23:59:59] [Server thread/INFO]: alice fell from a high place\n'
+        self.log.write_text(first)
+        self.collector.collect_log(self.log, world_epoch=0)
+        archived = self.root / '2026-12-22-1.log.gz'
+        archived.write_bytes(gzip.compress((first + tail).encode()))
+        # Create replacement before unlinking so POSIX allocates a distinct inode.
+        replacement = self.root / 'latest.log.new'
+        replacement.write_text('[00:00:01] [Server thread/INFO]: <bob> after midnight\n')
+        replacement.replace(self.log)
+        self.collector.collect_log(self.log, world_epoch=1)
+        documents = self.documents()
+        self.assertEqual([item['events'][0]['kind'] for item in documents], ['chat', 'death', 'chat'])
+        self.assertEqual([item['events'][0]['world_epoch'] for item in documents], [0, 0, 1])
+        self.assertEqual(self.documents('server_log_gap'), [])
+
+    def test_gzip_rotated_log_at_exact_eof_emits_no_gap(self):
+        import gzip
+        first = '[23:59:59] [Server thread/INFO]: <alice> exact eof\n'
+        self.log.write_text(first)
+        self.collector.collect_log(self.log, world_epoch=0)
+        (self.root / '2026-12-22-2.log.gz').write_bytes(gzip.compress(first.encode()))
+        replacement = self.root / 'latest.log.new'
+        replacement.write_text('[00:00:01] [Server thread/INFO]: <bob> next day\n')
+        replacement.replace(self.log)
+        self.collector.collect_log(self.log, world_epoch=1)
+        documents = self.documents()
+        self.assertEqual([item['events'][0]['kind'] for item in documents], ['chat', 'chat'])
+        self.assertEqual(self.documents('server_log_gap'), [])
+
+    def test_gzip_rotated_log_anchor_mismatch_or_corrupt_still_emits_gap(self):
+        import gzip
+        self.log.write_text('[23:59:58] [Server thread/INFO]: <alice> original\n')
+        self.collector.collect_log(self.log, world_epoch=0)
+        (self.root / '2026-12-22-bad.log.gz').write_bytes(gzip.compress(b'[23:59:58] [Server thread/INFO]: <alice> tampered line\n'))
+        (self.root / '2026-12-22-corrupt.log.gz').write_bytes(b'not a valid gzip stream')
+        replacement = self.root / 'latest.log.new'
+        replacement.write_text('[00:00:01] [Server thread/INFO]: <bob> next\n')
+        replacement.replace(self.log)
+        self.collector.collect_log(self.log, world_epoch=1)
+        self.assertEqual(len(self.documents('server_log_gap')), 1)
+        self.assertEqual(self.documents('server_log_gap')[0]['reason'], 'rotated_inode_tail_unavailable')
+
     def test_invalid_source_clock_and_bounded_parse_are_truthfully_incomplete(self):
         raw=b'[99:99:99] [Server thread/INFO]: alice died\n[12:00:00] [Server thread/INFO]: bob died\n'
         result=normalize_segment(raw,cursor={},path='x',generation='g',offset=0,world_epoch=0,mtime=self.mtime)

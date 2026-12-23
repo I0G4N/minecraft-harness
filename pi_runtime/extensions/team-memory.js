@@ -23,6 +23,8 @@ export const PINNED_FILENAME = "PINNED.md";
 export const MAX_PINNED_CHARS = 6000;
 export const MAX_INDEX_FILES = 24;
 export const MAX_CODE_INDEX_FILES = 12;
+export const MAX_PRIVATE_INDEX_FILES = 12;
+export const FRAGMENTED_NO_PINNED_THRESHOLD = 16;
 export const MAX_CHANGED_HINT_FILES = 5;
 export const MAX_SCAN_ENTRIES = 1024;
 export const PINNED_HEAD_CHARS = 2400;
@@ -31,6 +33,8 @@ const MAX_PINNED_READ_BYTES = 262144;
 const PINNED_EDGE_READ_BYTES = 131072;
 export const TEAM_SNAPSHOT_START = "<shared-memory-snapshot>";
 export const TEAM_SNAPSHOT_END = "</shared-memory-snapshot>";
+export const PRIVATE_SNAPSHOT_START = "<private-memory-index>";
+export const PRIVATE_SNAPSHOT_END = "</private-memory-index>";
 
 const MAX_SNAPSHOT_EPOCHS = 8;
 const MAX_ACTIVE_CALLS = 64;
@@ -305,8 +309,53 @@ export function buildTeamMemorySnapshot(rootDir, { nowMs = Date.now() } = {}) {
 				lines.push(fallbackContent);
 			}
 		}
+		if (entries.length > FRAGMENTED_NO_PINNED_THRESHOLD) {
+			lines.push("");
+			lines.push(
+				`Note: ~/memory/team/${PINNED_FILENAME} is absent while ${entries.length} shared files exist, ` +
+				"so only the latest file is auto-shown; keep durable team notes in " +
+				`~/memory/team/${PINNED_FILENAME} (or update a few stable files in place) ` +
+				"so key context does not age out of this snapshot.",
+			);
+		}
 	}
 	lines.push(TEAM_SNAPSHOT_END);
+	return lines.join("\n");
+}
+
+/**
+ * Build a compact directory index of `~/memory/private/` (up to
+ * `MAX_PRIVATE_INDEX_FILES` entries ordered by mtime descending). Returns `""`
+ * when no files are present.
+ */
+export function buildPrivateMemoryIndex(privateRootDir, { nowMs = Date.now() } = {}) {
+	const currentNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+	const scanned = scanTeamMemoryDir(privateRootDir);
+	if (scanned.size === 0) {
+		return "";
+	}
+	const entries = [...scanned.entries()]
+		.map(([relPath, meta]) => ({ relPath, ...meta }))
+		.sort((a, b) => {
+			if (a.mtimeMs !== b.mtimeMs) {
+				return b.mtimeMs - a.mtimeMs;
+			}
+			return a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0;
+		});
+	const lines = [
+		PRIVATE_SNAPSHOT_START,
+		`Private memory files under ~/memory/private/ (${entries.length} file(s)):`,
+	];
+	for (const item of entries.slice(0, MAX_PRIVATE_INDEX_FILES)) {
+		lines.push(
+			`- ~/memory/private/${item.relPath} (${formatBytes(item.size)}, updated ${formatAge(currentNowMs - item.mtimeMs)})`,
+		);
+	}
+	const omitted = entries.length - MAX_PRIVATE_INDEX_FILES;
+	if (omitted > 0) {
+		lines.push(`(+${omitted} more)`);
+	}
+	lines.push(PRIVATE_SNAPSHOT_END);
 	return lines.join("\n");
 }
 
@@ -625,12 +674,16 @@ function appendTextBlock(content, addition, markerToAvoid = "") {
 	return [{ type: "text", text: addition }];
 }
 
+function hasSnapshotMarker(text) {
+	return text.includes(TEAM_SNAPSHOT_START) || text.includes(PRIVATE_SNAPSHOT_START);
+}
+
 function appendSnapshotToUserContent(content, snapshot) {
 	if (!snapshot) {
 		return null;
 	}
 	if (typeof content === "string") {
-		if (content.includes(TEAM_SNAPSHOT_START)) {
+		if (hasSnapshotMarker(content)) {
 			return null;
 		}
 		return content ? `${content}\n\n${snapshot}` : snapshot;
@@ -643,7 +696,7 @@ function appendSnapshotToUserContent(content, snapshot) {
 					typeof part === "object" &&
 					part.type === "text" &&
 					typeof part.text === "string" &&
-					part.text.includes(TEAM_SNAPSHOT_START),
+					hasSnapshotMarker(part.text),
 			)
 		) {
 			return null;
@@ -692,25 +745,56 @@ function extractCallMeta(toolName, input, teamMemoryRoot, cwd) {
 }
 
 /**
- * Register shared-memory snapshot injection and external-change hints on `pi`.
- * Returns `false` without registering any hooks when shared memory is disabled.
+ * Register shared-memory snapshot injection, private-memory index injection,
+ * and optional external-change hints on `pi`.
+ * Returns `false` without registering any hooks when neither memory root is active.
  */
-export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null, externalChangeHints = false, now = Date.now } = {}) {
-	if (!enabled || typeof teamMemoryRoot !== "string" || !teamMemoryRoot.trim()) {
+export function registerTeamMemory(
+	pi,
+	{
+		enabled = false,
+		teamMemoryRoot = null,
+		privateMemoryRoot = null,
+		externalChangeHints = false,
+		now = Date.now,
+	} = {},
+) {
+	const hasShared = Boolean(
+		enabled && typeof teamMemoryRoot === "string" && teamMemoryRoot.trim(),
+	);
+	const hasPrivate = Boolean(
+		typeof privateMemoryRoot === "string" && privateMemoryRoot.trim(),
+	);
+	if (!hasShared && !hasPrivate) {
 		return false;
 	}
-	const hintsEnabled = Boolean(externalChangeHints);
-	const rootDir = teamMemoryRoot.trim();
-	let knownFiles = scanTeamMemoryDir(rootDir);
+	const hintsEnabled = Boolean(hasShared && externalChangeHints);
+	const rootDir = hasShared ? teamMemoryRoot.trim() : null;
+	const privDir = hasPrivate ? privateMemoryRoot.trim() : null;
+	let knownFiles = hasShared ? scanTeamMemoryDir(rootDir) : new Map();
 	const snapshotByEpoch = new Map();
 	const pendingExternal = new Map();
 	const activeToolCalls = new Map();
 
 	const getFrozenEpochSnapshot = (epochKey, { clearOnEmpty = false } = {}) => {
 		if (!snapshotByEpoch.has(epochKey)) {
-			const block = buildTeamMemorySnapshot(rootDir, { nowMs: safeNowMs(now) });
+			const nowMs = safeNowMs(now);
+			const parts = [];
+			if (hasShared) {
+				const teamBlock = buildTeamMemorySnapshot(rootDir, { nowMs });
+				if (teamBlock) {
+					parts.push(teamBlock);
+				}
+			}
+			if (hasPrivate) {
+				const privBlock = buildPrivateMemoryIndex(privDir, { nowMs });
+				if (privBlock) {
+					parts.push(privBlock);
+				}
+			}
+			const block = parts.join("\n\n");
 			setBoundedCache(snapshotByEpoch, epochKey, block, MAX_SNAPSHOT_EPOCHS);
-			if (block || clearOnEmpty) {
+			if (hasShared && (block || clearOnEmpty)) {
 				knownFiles = scanTeamMemoryDir(rootDir);
 				pendingExternal.clear();
 			}
@@ -728,7 +812,7 @@ export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null,
 	};
 
 	pi.on("session_start", () => {
-		knownFiles = scanTeamMemoryDir(rootDir);
+		knownFiles = hasShared ? scanTeamMemoryDir(rootDir) : new Map();
 		snapshotByEpoch.clear();
 		pendingExternal.clear();
 		activeToolCalls.clear();
@@ -746,7 +830,7 @@ export function registerTeamMemory(pi, { enabled = false, teamMemoryRoot = null,
 		if (first.role === "compactionSummary" && typeof first.summary === "string") {
 			const epochKey = `compact:${String(first.fromId || first.timestamp || "0")}`;
 			const block = getFrozenEpochSnapshot(epochKey, { clearOnEmpty: true });
-			if (!block || first.summary.includes(TEAM_SNAPSHOT_START)) {
+			if (!block || hasSnapshotMarker(first.summary)) {
 				return undefined;
 			}
 			return {

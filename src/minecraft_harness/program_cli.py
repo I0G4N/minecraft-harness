@@ -451,7 +451,11 @@ def render_program_text(result):
     if result.get("wait_expired"):
         execution_id = result.get("execution_id")
         if execution_id:
-            lines.append(f"Wait expired; execution is still in progress (execution_id: {execution_id})")
+            lines.append(
+                f"Wait expired; execution is still in progress (execution_id: {execution_id}; "
+                f"check with `mc status --execution-id {execution_id}` or stop with "
+                f"`mc cancel --execution-id {execution_id}`; omit `--wait-ms` on `mc exec` to wait until completion)"
+            )
         else:
             lines.append("Wait expired; execution is still in progress")
     elif result.get("reason") and not error and result.get("execution_id"):
@@ -478,10 +482,11 @@ def main(argv=None):
     for name in ("status", "cancel"):
         p = commands.add_parser(name)
         p.add_argument("--execution-id", required=True)
+        p.add_argument("--json", action="store_true", help="print the raw JSON result")
     args = parser.parse_args(argv)
     try:
         result = asyncio.run(invoke(args))
-        if args.command == "exec" and not getattr(args, "json", False):
+        if args.command in {"exec", "status"} and not getattr(args, "json", False):
             print(render_program_text(result))
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))

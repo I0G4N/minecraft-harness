@@ -295,6 +295,7 @@ class PiSpec:
     agent_config: dict[str, Any]
     pi_model: dict[str, Any]
     shared_memory: bool = True
+    team_memory_hints: bool = True
     web_enabled: bool = False
     memory_tools_enabled: bool = False
     pi_compaction_trigger_tokens: int | None = None
@@ -417,6 +418,13 @@ def _validate_spec(document: Any, environment: PiEnvironment) -> PiSpec:
         team_memory_root = _absolute_path(team, "Runner spec team_memory_root")
     else:
         team_memory_root = workspace_root / "memory" / "team"
+    team_hints_raw = document.get("team_memory_hints")
+    if team_hints_raw is None:
+        team_memory_hints = bool(shared_memory)
+    else:
+        if type(team_hints_raw) is not bool:
+            raise PiRunnerError("Runner spec team_memory_hints must be boolean")
+        team_memory_hints = team_hints_raw
     web_enabled_raw = document.get("web_enabled")
     if web_enabled_raw is None:
         web_cfg = agent_config.get("web")
@@ -482,7 +490,8 @@ def _validate_spec(document: Any, environment: PiEnvironment) -> PiSpec:
         pi_session_rotation_limit=pi_session_rotation_limit,
         pi_artifact_max_bytes=pi_artifact_max_bytes,
         heartbeat_s=heartbeat_s, agent_config=agent_config, pi_model=pi_model,
-        shared_memory=shared_memory, web_enabled=web_enabled,
+        shared_memory=shared_memory, team_memory_hints=team_memory_hints,
+        web_enabled=web_enabled,
         memory_tools_enabled=memory_tools_enabled,
         pi_compaction_trigger_tokens=compaction_trigger,
     )
@@ -660,8 +669,9 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "Use read, write, edit, or bash; keep notes compact and prune outdated cautions "
             "when conditions change.",
             "- Shared memory snapshot: at start and after compaction, the ~/memory/team/ "
-            "file index and the contents of ~/memory/team/PINNED.md (or, if absent, the "
-            "latest top-level shared note, up to ~6 KB) are shown.",
+            "file index, ~/memory/team/PINNED.md (or, if absent, the latest top-level "
+            "shared note, up to ~6 KB), and the ~/memory/private/ file index (when non-empty) "
+            "are shown.",
         ])
     else:
         lines.extend([
@@ -671,6 +681,8 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
             "Use read, write, edit, or bash; keep notes compact, update state in place rather "
             "than appending unbounded logs, and keep notes phase-scoped by pruning outdated "
             "cautions when conditions change.",
+            "- Private memory snapshot: at start and after compaction, the ~/memory/private/ "
+            "file index (when non-empty) is shown.",
         ])
 
     local_modules_hint = (
@@ -678,9 +690,22 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
         if shared
         else "local read-only JS/JSON modules under `./`, `../`, or `/workspace/` "
     )
+    raw_timeout_ms = spec.agent_config.get("program_timeout_ms") if isinstance(spec.agent_config, dict) else None
+    if (
+        not isinstance(raw_timeout_ms, bool)
+        and isinstance(raw_timeout_ms, (int, float))
+        and raw_timeout_ms >= 1000
+    ):
+        default_timeout_s = int(round(raw_timeout_ms / 1000))
+    else:
+        default_timeout_s = 180
     lines.append(
         "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
-        "runs that single file as `(async function(bot, require, console, globalThis) { ... })`—"
+        f"default timeout is {default_timeout_s}s; hitting `--timeout-ms` stops only that "
+        "program and never rolls back the world save. For non-blocking runs or inspecting/"
+        "stopping an in-progress run, use `mc submit --file <path> [--timeout-ms N]`, "
+        "`mc status --execution-id <id>`, or `mc cancel --execution-id <id>`. "
+        "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
         "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
         "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
         f"{local_modules_hint}"
@@ -1810,6 +1835,10 @@ def prepare_runner(environment: PiEnvironment, spec: PiSpec) -> PreparedPiRunner
                 str(spec.team_memory_root)
                 if (spec.shared_memory and spec.team_memory_root is not None)
                 else None
+            ),
+            "private_memory_root": str(spec.workspace_root / "memory" / "private"),
+            "team_memory_hints": bool(
+                spec.shared_memory and spec.team_memory_root is not None and spec.team_memory_hints
             ),
             "state_root": str(spec.state_root),
         }

@@ -14,9 +14,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const MAX_PREVIOUS_SUMMARY_CHARS = 10000;
-export const HEAD_KEEP_CHARS = 2500;
-export const TAIL_KEEP_CHARS = 7000;
+export const MAX_PREVIOUS_SUMMARY_CHARS = 14000;
+export const HEAD_KEEP_CHARS = 5000;
+export const TAIL_KEEP_CHARS = 8500;
+export const REASONING_PRUNE_STRIDE = 20;
+export const KEEP_RECENT_REASONING_TURNS = 4;
 export const MAX_READ_FILES = 16;
 export const MAX_MODIFIED_FILES = 24;
 export const HYGIENE_MARKER = "<!-- compaction-hygiene:start -->";
@@ -33,6 +35,7 @@ const SHORT_EXEC_MS = 5000;
 const BASH_MC_EXEC_RE = /\bmc\s+(?:exec|submit)\b/;
 const BASH_BOT_CHAT_RE = /\bbot\.chat\s*\(/;
 const EXEC_FAILURE_TEXT_RE = /(?:^|\n)(?:Status:\s*(?:failed|timed_out)|Error:\s)/;
+const EXEC_TIMEOUT_TEXT_RE = /(?:^|\n)Status:\s*timed_out\b/;
 const MEMORY_PATH_RE = /(?:^|\/)memory\//;
 const READ_FILES_BLOCK_RE = /<read-files>[\s\S]*?<\/read-files>/gi;
 const MODIFIED_FILES_BLOCK_RE = /<modified-files>[\s\S]*?<\/modified-files>/gi;
@@ -45,11 +48,14 @@ const LEGACY_HYGIENE_LINE_RE =
 const OMITTED_BANNER = "\n\n[... earlier superseded summary history omitted to prevent bloat ...]\n\n";
 const HYGIENE_INSTRUCTION =
 	`${HYGIENE_MARKER}\n` +
-	"Keep the updated summary concise (under ~8,000 characters): drop superseded steps, " +
+	"Keep the updated summary concise (under ~10,000 characters): drop superseded steps, " +
 	"resolved errors, and obsolete temporary coordinates/rules. Preserve these sections: " +
 	"(1) Overall Goal & Phase, (2) Permanent Lessons & Constraints (separate verified " +
 	"invariants from temporary workarounds or re-evaluable negative assumptions—re-check " +
-	"early 'unavailable' conclusions when conditions change), (3) Reusable Helpers & Shared " +
+	"early 'unavailable' conclusions when conditions change; drop any stale self-imposed " +
+	"limit that contradicts documented tool or runtime behavior; preserve durable verified " +
+	"facts, persistent locations/coordinates, and reusable module interfaces across " +
+	"compactions rather than letting short-term tactical churn overwrite them), (3) Reusable Helpers & Shared " +
 	"Files (paths under ~/memory/team/ and ~/memory/private/; promote proven helpers into " +
 	"reusable files), (4) Current Blockers / Repeated Failures (audit elapsed time, exec " +
 	"duration, and chat overhead vs. progress; retire workarounds or stale assumptions that " +
@@ -106,15 +112,17 @@ export function formatRunTelemetryBlock(telemetry, nowMs = Date.now()) {
 	const execCalls = nonNegInt(data.execCalls, 0);
 	const shortExecCalls = nonNegInt(data.shortExecCalls, 0);
 	const execErrors = nonNegInt(data.execErrors, 0);
+	const execTimeouts = nonNegInt(data.execTimeouts, 0);
 	const totalDurationMs = nonNegInt(data.totalDurationMs, 0);
 	const recentDurations = sanitizeDurations(data.recentDurationsMs);
 	const chatExecCalls = nonNegInt(data.chatExecCalls, 0);
 	const chatSentCount = nonNegInt(data.chatSentCount, 0);
 	const deathCount = nonNegInt(data.deathCount, 0);
+	const timeoutPart = execTimeouts > 0 ? `; timeouts: ${execTimeouts}` : "";
 	const execSummary =
 		execCalls === 0
 			? "execs 0"
-			: `execs ${execCalls} (short <5s: ${shortExecCalls}, ${Math.round((100 * shortExecCalls) / execCalls)}%; errors: ${execErrors})`;
+			: `execs ${execCalls} (short <5s: ${shortExecCalls}, ${Math.round((100 * shortExecCalls) / execCalls)}%; errors: ${execErrors}${timeoutPart})`;
 	const parts = [`elapsed ${elapsedMin}m`, `compaction #${compactionNum}`, execSummary];
 	if (execCalls > 0 && (recentDurations.length > 0 || totalDurationMs > 0)) {
 		const avgMs =
@@ -161,6 +169,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 		execCalls: 0,
 		shortExecCalls: 0,
 		execErrors: 0,
+		execTimeouts: 0,
 		totalDurationMs: 0,
 		recentDurationsMs: [],
 		chatExecCalls: 0,
@@ -183,6 +192,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					execCalls: nonNegInt(parsed.execCalls, 0),
 					shortExecCalls: nonNegInt(parsed.shortExecCalls, 0),
 					execErrors: nonNegInt(parsed.execErrors, 0),
+					execTimeouts: nonNegInt(parsed.execTimeouts, 0),
 					totalDurationMs: nonNegInt(parsed.totalDurationMs, 0),
 					recentDurationsMs: sanitizeDurations(parsed.recentDurationsMs),
 					chatExecCalls: nonNegInt(parsed.chatExecCalls, 0),
@@ -226,6 +236,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					execCalls: nonNegInt(parsed.execCalls, 0),
 					shortExecCalls: nonNegInt(parsed.shortExecCalls, 0),
 					execErrors: nonNegInt(parsed.execErrors, 0),
+					execTimeouts: nonNegInt(parsed.execTimeouts, 0),
 					totalDurationMs: nonNegInt(parsed.totalDurationMs, 0),
 					recentDurationsMs: sanitizeDurations(parsed.recentDurationsMs),
 					chatExecCalls: nonNegInt(parsed.chatExecCalls, 0),
@@ -255,6 +266,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 					merged.execCalls = ext.execCalls;
 					merged.shortExecCalls = ext.shortExecCalls;
 					merged.execErrors = ext.execErrors;
+					merged.execTimeouts = ext.execTimeouts;
 					merged.totalDurationMs = ext.totalDurationMs;
 					merged.recentDurationsMs = [...ext.recentDurationsMs];
 					merged.chatExecCalls = ext.chatExecCalls;
@@ -264,7 +276,7 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 			}
 			return merged;
 		},
-		recordExec(durationMs, isError, { hasChat = false } = {}) {
+		recordExec(durationMs, isError, { hasChat = false, isTimeout = false } = {}) {
 			state.execCalls += 1;
 			if (Number.isFinite(durationMs) && durationMs >= 0) {
 				const rounded = Math.round(durationMs);
@@ -280,6 +292,9 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 			if (isError) {
 				state.execErrors += 1;
 			}
+			if (isTimeout) {
+				state.execTimeouts += 1;
+			}
 			if (hasChat) {
 				state.chatExecCalls += 1;
 			}
@@ -293,9 +308,9 @@ function createTelemetryTracker({ stateRoot = null, now = Date.now } = {}) {
 	};
 }
 
-function resultTextContainsExecFailure(content) {
+function resultTextContainsRegex(content, regex) {
 	if (typeof content === "string") {
-		return EXEC_FAILURE_TEXT_RE.test(content);
+		return regex.test(content);
 	}
 	if (Array.isArray(content)) {
 		for (const part of content) {
@@ -304,13 +319,21 @@ function resultTextContainsExecFailure(content) {
 				typeof part === "object" &&
 				part.type === "text" &&
 				typeof part.text === "string" &&
-				EXEC_FAILURE_TEXT_RE.test(part.text)
+				regex.test(part.text)
 			) {
 				return true;
 			}
 		}
 	}
 	return false;
+}
+
+function resultTextContainsExecFailure(content) {
+	return resultTextContainsRegex(content, EXEC_FAILURE_TEXT_RE);
+}
+
+function resultTextContainsExecTimeout(content) {
+	return resultTextContainsRegex(content, EXEC_TIMEOUT_TEXT_RE);
 }
 
 function touchRecent(list, path) {
@@ -540,8 +563,30 @@ function buildTaggedCompactionFetch(baseFetch) {
 	};
 }
 
-function buildNonReasoningModel(model) {
-	const copy = { ...model, reasoning: false };
+export function buildCompactionModel(model, { compactionReasoningEffort = "low" } = {}) {
+	const effort =
+		typeof compactionReasoningEffort === "string"
+			? compactionReasoningEffort.trim().toLowerCase()
+			: "low";
+	const copy = { ...model };
+	const useThinking =
+		Boolean(model && model.reasoning === true) &&
+		effort !== "" &&
+		effort !== "off" &&
+		effort !== "none" &&
+		effort !== "disabled";
+	if (useThinking) {
+		copy.reasoning = true;
+		const sp =
+			copy.samplingParams && typeof copy.samplingParams === "object"
+				? { ...copy.samplingParams }
+				: {};
+		sp.thinking = { type: "enabled" };
+		sp.reasoning_effort = effort;
+		copy.samplingParams = sp;
+		return copy;
+	}
+	copy.reasoning = false;
 	if (copy.samplingParams && typeof copy.samplingParams === "object") {
 		const sp = { ...copy.samplingParams };
 		delete sp.reasoning_effort;
@@ -551,6 +596,103 @@ function buildNonReasoningModel(model) {
 		copy.samplingParams = sp;
 	}
 	return copy;
+}
+
+function stripThinkingBlocks(msg) {
+	if (!msg || typeof msg !== "object" || msg.role !== "assistant" || !Array.isArray(msg.content)) {
+		return null;
+	}
+	const hasThinking = msg.content.some(
+		(block) => block && typeof block === "object" && block.type === "thinking",
+	);
+	if (!hasThinking) {
+		return null;
+	}
+	const kept = msg.content.filter(
+		(block) => !(block && typeof block === "object" && block.type === "thinking"),
+	);
+	const hasMeaningfulContent = kept.some(
+		(block) =>
+			block &&
+			typeof block === "object" &&
+			(block.type === "toolCall" ||
+				(block.type === "text" && typeof block.text === "string" && block.text.trim().length > 0)),
+	);
+	if (!hasMeaningfulContent) {
+		return null;
+	}
+	return { ...msg, content: kept };
+}
+
+/**
+ * Strip stale `thinking` blocks from older assistant messages in a
+ * KV-cache-friendly, block-aligned fashion:
+ *   1. Immediately after compaction, assistant messages carried over from
+ *      before the compaction summary (`timestamp <= first.timestamp`) lose
+ *      their stale thinking blocks at zero prefix-cache penalty.
+ *   2. Within the active epoch, thinking is pruned only in fixed multiples of
+ *      `stride` once more than `keepRecent` epoch assistant messages exist,
+ *      keeping the prompt prefix stable between block boundaries.
+ * Never mutates the input array or message objects.
+ */
+export function pruneStaleThinkingMessages(
+	messages,
+	{ stride = REASONING_PRUNE_STRIDE, keepRecent = KEEP_RECENT_REASONING_TURNS } = {},
+) {
+	if (!Array.isArray(messages) || messages.length <= 1) {
+		return { messages, prunedCount: 0 };
+	}
+	const first = messages[0];
+	const isCompactionEpoch = Boolean(first && typeof first === "object" && first.role === "compactionSummary");
+	const compactTs = isCompactionEpoch ? Number(first.timestamp) : Number.NaN;
+	const indicesToPrune = new Set();
+	const epochAssistantIndices = [];
+
+	for (let i = 1; i < messages.length; i += 1) {
+		const msg = messages[i];
+		if (!msg || typeof msg !== "object" || msg.role !== "assistant") {
+			continue;
+		}
+		const msgTs = Number(msg.timestamp);
+		if (
+			isCompactionEpoch &&
+			Number.isFinite(compactTs) &&
+			Number.isFinite(msgTs) &&
+			msgTs <= compactTs
+		) {
+			indicesToPrune.add(i);
+		} else {
+			epochAssistantIndices.push(i);
+		}
+	}
+
+	const safeKeep = Math.max(0, Number(keepRecent) || 0);
+	const safeStride = Math.max(0, Math.floor(Number(stride) || 0));
+	const eligible = Math.max(0, epochAssistantIndices.length - safeKeep);
+	const blockPruneCount = safeStride > 0 ? Math.floor(eligible / safeStride) * safeStride : 0;
+	for (let j = 0; j < blockPruneCount; j += 1) {
+		indicesToPrune.add(epochAssistantIndices[j]);
+	}
+
+	if (indicesToPrune.size === 0) {
+		return { messages, prunedCount: 0 };
+	}
+
+	let nextMessages = null;
+	let prunedCount = 0;
+	for (const idx of indicesToPrune) {
+		const stripped = stripThinkingBlocks(messages[idx]);
+		if (stripped) {
+			if (nextMessages === null) {
+				nextMessages = [...messages];
+			}
+			nextMessages[idx] = stripped;
+			prunedCount += 1;
+		}
+	}
+	return nextMessages === null
+		? { messages, prunedCount: 0 }
+		: { messages: nextMessages, prunedCount };
 }
 
 function extractResponseText(content) {
@@ -599,14 +741,14 @@ export function buildStructuredCompactionPrompt(conversationText, previousSummar
 		sections.push(telemetryBlock);
 	}
 	sections.push(
-		"Produce a concise, updated checkpoint summary (under ~8,000 characters). " +
+		"Produce a concise, updated checkpoint summary (under ~10,000 characters). " +
 		"Drop superseded steps, resolved errors, and obsolete temporary values/locations. " +
 		"Preserve exact paths, helper names, identifiers, and error messages. " +
 		"Use this EXACT 5-section format:\n\n" +
 		"## (1) Overall Goal & Phase\n" +
 		"[Active objective and current phase]\n\n" +
 		"## (2) Permanent Lessons & Constraints\n" +
-		"- [Separate verified invariants from temporary workarounds or re-evaluable negative assumptions—re-check early 'unavailable' conclusions when conditions change]\n\n" +
+		"- [Separate verified invariants from temporary workarounds or re-evaluable negative assumptions—re-check early 'unavailable' conclusions when conditions change; preserve durable verified facts, persistent locations/coordinates, and reusable module interfaces across compactions rather than letting short-term tactical churn overwrite them]\n\n" +
 		"## (3) Reusable Helpers & Shared Files\n" +
 		"- [Reusable helper paths under ~/memory/team/ and ~/memory/private/; promote proven helpers into reusable files]\n\n" +
 		"## (4) Current Blockers / Repeated Failures\n" +
@@ -624,6 +766,7 @@ export async function runStructuredCompaction({
 	fetchFn = null,
 	signal = undefined,
 	telemetryBlock = "",
+	compactionReasoningEffort = "low",
 	streamSimple = null,
 	normalizeContextFn = null,
 	convertToLlmFn = null,
@@ -663,7 +806,7 @@ export async function runStructuredCompaction({
 	const llmMessages = convertFn(allMessages);
 	const conversationText = serializeFn(llmMessages);
 	const userPrompt = buildStructuredCompactionPrompt(conversationText, boundedPrev, telemetryBlock);
-	const summaryModel = buildNonReasoningModel(model);
+	const summaryModel = buildCompactionModel(model, { compactionReasoningEffort });
 	const taggedFetch = buildTaggedCompactionFetch(fetchFn);
 	const options = {
 		apiKey,
@@ -764,11 +907,12 @@ export function registerCompactionHygiene(
 			? wallSeconds * 1000
 			: Math.max(0, safeNowMs(now) - startedAt);
 		const exitCode = event.structuredContent?.exit_code;
+		const isTimeout = resultTextContainsExecTimeout(event.content);
 		const isError =
 			event.isError === true ||
 			(typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0) ||
 			resultTextContainsExecFailure(event.content);
-		tracker.recordExec(durationMs, isError, { hasChat });
+		tracker.recordExec(durationMs, isError, { hasChat, isTimeout });
 		return undefined;
 	});
 
@@ -832,24 +976,32 @@ export function registerCompactionHygiene(
 		if (!event || !Array.isArray(event.messages) || event.messages.length === 0) {
 			return undefined;
 		}
-		const first = event.messages[0];
-		if (!first || typeof first !== "object" || first.role !== "compactionSummary" || typeof first.summary !== "string") {
-			return undefined;
-		}
-		if (first.summary.includes(TELEMETRY_MARKER)) {
-			return undefined;
-		}
-		const epochKey = `compact:${String(first.fromId || first.timestamp || "0")}`;
-		let block = telemetryByEpoch.get(epochKey);
-		if (!block) {
-			block = formatRunTelemetryBlock(tracker.snapshot(), safeNowMs(now));
-			setBoundedMap(telemetryByEpoch, epochKey, block, MAX_TELEMETRY_EPOCHS);
-		}
-		return {
-			messages: [
+		let workingMessages = event.messages;
+		let modified = false;
+		const first = workingMessages[0];
+		if (
+			first &&
+			typeof first === "object" &&
+			first.role === "compactionSummary" &&
+			typeof first.summary === "string" &&
+			!first.summary.includes(TELEMETRY_MARKER)
+		) {
+			const epochKey = `compact:${String(first.fromId || first.timestamp || "0")}`;
+			let block = telemetryByEpoch.get(epochKey);
+			if (!block) {
+				block = formatRunTelemetryBlock(tracker.snapshot(), safeNowMs(now));
+				setBoundedMap(telemetryByEpoch, epochKey, block, MAX_TELEMETRY_EPOCHS);
+			}
+			workingMessages = [
 				{ ...first, summary: `${first.summary}\n\n${block}` },
-				...event.messages.slice(1),
-			],
-		};
+				...workingMessages.slice(1),
+			];
+			modified = true;
+		}
+		const { messages: prunedMessages, prunedCount } = pruneStaleThinkingMessages(workingMessages);
+		if (modified || prunedCount > 0) {
+			return { messages: prunedMessages };
+		}
+		return undefined;
 	});
 }

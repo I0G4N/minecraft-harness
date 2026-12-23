@@ -2539,6 +2539,12 @@ class RunnerManager:
             return True
         return bool(collab.get("shared_memory", True))
 
+    def _shared_memory_hints_enabled(self) -> bool:
+        collab = self.config.get("collaboration", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(collab, dict):
+            return True
+        return bool(collab.get("shared_memory_hints", True))
+
     def _web_enabled(self) -> bool:
         web = self.config.get("web", {}) if isinstance(self.config, dict) else {}
         if not isinstance(web, dict):
@@ -2682,6 +2688,7 @@ class RunnerManager:
                 ("/memory/team" if container else str(self._pi_host_team_memory()))
                 if shared_memory else None
             ),
+            "team_memory_hints": bool(shared_memory and self._shared_memory_hints_enabled()),
             "web_enabled": web_enabled,
             "memory_tools_enabled": bool(supplied_memory_tools),
             "broker_socket": public_cli_environment.get("MC_RUNTIME_SOCKET"),

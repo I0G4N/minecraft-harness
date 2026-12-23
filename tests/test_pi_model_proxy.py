@@ -1414,7 +1414,7 @@ class ServerToolsTests(unittest.TestCase):
         self.assertEqual(last_artifact.get("reasoning_content"), "step 1 ")
         self.assertEqual(last_artifact.get("content"), "done")
 
-        # 2. Compaction request via header disables thinking and strips reasoning_effort.
+        # 2. Compaction request via header uses low-effort thinking when enabled.
         self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary", usage=openai_usage(5, 2))}]
         resp_hdr = client.post(
             proxy.base_url + "/chat/completions",
@@ -1423,11 +1423,11 @@ class ServerToolsTests(unittest.TestCase):
         )
         self.assertEqual(resp_hdr.status_code, 200)
         sent_hdr = self.upstream.requests[-1]["body"]
-        self.assertEqual(sent_hdr.get("thinking"), {"type": "disabled"})
-        self.assertNotIn("reasoning_effort", sent_hdr)
+        self.assertEqual(sent_hdr.get("thinking"), {"type": "enabled"})
+        self.assertEqual(sent_hdr.get("reasoning_effort"), "low")
         wait_model_responses(2)
 
-        # 3. Compaction request detected by system prompt disables thinking too.
+        # 3. Compaction request detected by system prompt also uses low-effort thinking.
         self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary2", usage=openai_usage(5, 2))}]
         sys_req = {
             **request_body(stream=True),
@@ -1439,12 +1439,28 @@ class ServerToolsTests(unittest.TestCase):
         resp_sys = client.post(proxy.base_url + "/chat/completions", json=sys_req)
         self.assertEqual(resp_sys.status_code, 200)
         sent_sys = self.upstream.requests[-1]["body"]
-        self.assertEqual(sent_sys.get("thinking"), {"type": "disabled"})
-        self.assertNotIn("reasoning_effort", sent_sys)
+        self.assertEqual(sent_sys.get("thinking"), {"type": "enabled"})
+        self.assertEqual(sent_sys.get("reasoning_effort"), "low")
         last_resp_event = wait_model_responses(3)[-1]
         self.assertEqual(last_resp_event["payload"]["purpose"], "compaction")
         reserve_purposes = [call.get("purpose") for call in self.rpc.calls_for("budget.reserve")]
         self.assertEqual(reserve_purposes, ["agent_decision", "context_compaction", "context_compaction"])
+
+        # 4. Explicit compaction_reasoning_effort='off' disables thinking and strips reasoning_effort.
+        off_proxy = self.proxy(
+            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+            compaction_reasoning_effort="off",
+        )
+        self.upstream.script = [{"kind": "sse", "chunks": sse_chunks("summary3", usage=openai_usage(5, 2))}]
+        resp_off = client.post(
+            off_proxy.base_url + "/chat/completions",
+            headers={"x-mc-request-purpose": "compaction"},
+            json={**request_body(stream=True), "reasoning_effort": "high"},
+        )
+        self.assertEqual(resp_off.status_code, 200)
+        sent_off = self.upstream.requests[-1]["body"]
+        self.assertEqual(sent_off.get("thinking"), {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", sent_off)
 
     def test_forwarder_sse_stream_omits_connection_close(self):
         from minecraft_harness.pi_model_proxy import _ForwarderHandler

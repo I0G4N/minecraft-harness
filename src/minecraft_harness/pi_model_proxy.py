@@ -1163,19 +1163,38 @@ class PiModelProxy:
         upstream_body = dict(body)
         extra_body = self.model.get("extra_body")
         if is_compaction:
-            upstream_body.pop("reasoning_effort", None)
+            raw_effort = self.model.get("compaction_reasoning_effort")
+            compaction_effort = (
+                raw_effort.strip().lower()
+                if isinstance(raw_effort, str)
+                else "low"
+            )
+            extra_thinking_enabled = (
+                isinstance(extra_body, dict)
+                and isinstance(extra_body.get("thinking"), dict)
+                and extra_body["thinking"].get("type") == "enabled"
+            ) or (
+                isinstance(upstream_body.get("thinking"), dict)
+                and upstream_body["thinking"].get("type") == "enabled"
+            )
+            use_low_thinking = (
+                extra_thinking_enabled
+                and compaction_effort not in {"off", "none", "disabled", ""}
+            )
             if isinstance(extra_body, dict):
                 for key, value in extra_body.items():
                     if not isinstance(key, str) or key in _PROTECTED_UPSTREAM_KEYS:
                         continue
-                    if key == "reasoning_effort":
-                        continue
-                    if key == "thinking":
-                        upstream_body["thinking"] = {"type": "disabled"}
+                    if key in {"reasoning_effort", "thinking"}:
                         continue
                     upstream_body[key] = copy.deepcopy(value)
-            elif "thinking" in upstream_body:
-                upstream_body["thinking"] = {"type": "disabled"}
+            if use_low_thinking:
+                upstream_body["thinking"] = {"type": "enabled"}
+                upstream_body["reasoning_effort"] = compaction_effort
+            else:
+                upstream_body.pop("reasoning_effort", None)
+                if (isinstance(extra_body, dict) and "thinking" in extra_body) or "thinking" in upstream_body:
+                    upstream_body["thinking"] = {"type": "disabled"}
             upstream_body["model"] = self.model_id
             return upstream_body
         if isinstance(extra_body, dict):

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { isPathfinderRejection } from './pathfinder-rejection.js';
 import { quiesceNativeActions } from './native-action-guard.js';
 import { installPhysicsGuard, installVelocityPacketNormalizer, clientState as physicsClientState, stateIsFinite as physicsStateIsFinite, nonfiniteFields as physicsNonfiniteFields, rateLimitDecision } from './physics-guard.js';
-import { installAttackGuard, installDeathMovementSuppression, normalizeAttackGuardMode } from './client-movement-guard.js';
+import { installAttackGuard, installChatAntiKickGuard, installDeathMovementSuppression, normalizeAttackGuardMode } from './client-movement-guard.js';
 import { installFindBlocksFix } from './find-blocks-guard.js';
 
 const nativeRequire = createRequire(import.meta.url);
@@ -103,6 +103,55 @@ const MAX_CHAT_DELIVERY_BYTES = Math.max(
   ),
 );
 let pendingChatDropped = 0;
+function enqueuePendingChat(entry) {
+  const receivedAt = new Date().toISOString();
+  const last = pendingChat.length > 0 ? pendingChat[pendingChat.length - 1] : null;
+  if (
+    last &&
+    Boolean(last.system) === Boolean(entry.system) &&
+    last.username === entry.username &&
+    last.message === entry.message
+  ) {
+    last.count = (last.count || 1) + 1;
+    last.received_at = receivedAt;
+    return;
+  }
+  pendingChat.push({ ...entry, count: 1, received_at: receivedAt });
+  while (pendingChat.length > 100) {
+    const removed = pendingChat.shift();
+    pendingChatDropped += removed?.count || 1;
+  }
+}
+function drainPendingChat(logLine) {
+  if (config.chatDelivery !== 'program_output' || (!pendingChat.length && !pendingChatDropped)) return;
+  const drained = pendingChat.splice(0);
+  let omitted = pendingChatDropped;
+  pendingChatDropped = 0;
+  const kept = [];
+  let usedBytes = 0;
+  for (let i = drained.length - 1; i >= 0; i -= 1) {
+    const item = drained[i];
+    const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
+    const line = item.system
+      ? '[game] ' + item.message + suffix
+      : '[chat] ' + item.username + ': ' + item.message + suffix;
+    const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+    const fitsCount = kept.length < MAX_CHAT_DELIVERY_MESSAGES;
+    const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_CHAT_DELIVERY_BYTES);
+    if (fitsCount && fitsBytes) {
+      kept.push(line);
+      usedBytes += lineBytes;
+    } else {
+      omitted += item.count || 1;
+    }
+  }
+  if (omitted > 0) {
+    logLine('[chat] (... ' + omitted + ' earlier teammate message(s) omitted)');
+  }
+  for (let i = kept.length - 1; i >= 0; i -= 1) {
+    logLine(kept[i]);
+  }
+}
 const scopes = new AsyncLocalStorage();
 let pendingSends = 0;
 const send = (message) => {
@@ -127,6 +176,7 @@ let physicsGuard = null;
 let findBlocksGuardDispose = null;
 let attackGuardDispose = null;
 let deathMovementGuard = null;
+let chatGuard = null;
 let botListenerDisposers = [];
 let movementSuppressedLogs = 0;
 let intentionalBotQuit = false;
@@ -1069,6 +1119,7 @@ function detachBotListeners() {
   if (findBlocksGuardDispose) { try { findBlocksGuardDispose(); } catch {} findBlocksGuardDispose = null; }
   if (attackGuardDispose) { try { attackGuardDispose(); } catch {} attackGuardDispose = null; }
   if (deathMovementGuard) { try { deathMovementGuard.uninstall(); } catch {} deathMovementGuard = null; }
+  if (chatGuard) { try { chatGuard.uninstall(); } catch {} chatGuard = null; }
   if (viewer?.detach) { try { viewer.detach(); } catch {} }
 }
 
@@ -1178,18 +1229,14 @@ function installBot(client) {
       const sender = String(username ?? '').slice(0, 64);
       const text = String(message ?? '').slice(0, 4096);
       if (selfName && sender === selfName) return;
-      const receivedAt = new Date().toISOString();
-      const last = pendingChat.length > 0 ? pendingChat[pendingChat.length - 1] : null;
-      if (last && last.username === sender && last.message === text) {
-        last.count = (last.count || 1) + 1;
-        last.received_at = receivedAt;
-        return;
-      }
-      pendingChat.push({ username: sender, message: text, count: 1, received_at: receivedAt });
-      while (pendingChat.length > 100) {
-        const removed = pendingChat.shift();
-        pendingChatDropped += removed?.count || 1;
-      }
+      enqueuePendingChat({ system: false, username: sender, message: text });
+    });
+    addBotListener(client, 'messagestr', (message, messagePosition) => {
+      if (messagePosition !== 'system' && messagePosition !== 'game_info') return;
+      const text = String(message ?? '').replace(/\s+/g, ' ').trim().slice(0, 512);
+      if (!text) return;
+      if (/^<[A-Za-z0-9_]{1,16}>\s/.test(text)) return;
+      enqueuePendingChat({ system: true, username: '', message: text });
     });
   }
   try { instrumentEmitter(client); } catch {}
@@ -1212,6 +1259,19 @@ function installBot(client) {
     attackGuardDispose = installAttackGuard(client, { mode: attackGuardMode });
   } catch (error) {
     stderrEvidence('ATTACK_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 300) });
+  }
+  if (config.mode === 'minecraft') {
+    try {
+      chatGuard = installChatAntiKickGuard(client, {
+        mode: attackGuardMode,
+        onDelayed: ({ total, delayMs, queued }) => {
+          if (total !== 1 && total % 10 !== 0) return;
+          stderrEvidence('CHAT_ANTI_KICK_PACED', { count: total, delay_ms: delayMs, queued, execution_id: currentScope?.id ?? null });
+        },
+      });
+    } catch (error) {
+      stderrEvidence('CHAT_GUARD_FAILED', { error: String(error?.message ?? error).slice(0, 300) });
+    }
   }
   if (viewer) { try { viewer.attach(client); } catch (error) { stderrEvidence('VIEWER_ATTACH_FAILED', { error: String(error?.message ?? error).slice(0, 300) }); } }
   return client;
@@ -1372,8 +1432,12 @@ async function performSoftReset(reason, detail) {
     pendingRuntimeNotices.push(
       `[runtime] Bot reconnected (${String(reason ?? 'reset')}); ${clearedTimers} background timer(s) and ${clearedListeners} listener(s) were cleared while globalThis values persisted.`
     );
-    while (pendingRuntimeNotices.length > 4) pendingRuntimeNotices.shift();
+  } else {
+    pendingRuntimeNotices.push(
+      `[runtime] Bot reconnected (${String(reason ?? 'reset')}); prior connection listeners were cleared while globalThis values persisted.`
+    );
   }
+  while (pendingRuntimeNotices.length > 4) pendingRuntimeNotices.shift();
   for (const job of jobs.values()) {
     if (job.closed) continue;
     try {
@@ -2276,33 +2340,7 @@ async function execute(message) {
     pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context);
     try {
       result = await scopes.run(scope, () => {
-        if (config.chatDelivery === 'program_output' && (pendingChat.length || pendingChatDropped)) {
-          const drained = pendingChat.splice(0);
-          let omitted = pendingChatDropped;
-          pendingChatDropped = 0;
-          const kept = [];
-          let usedBytes = 0;
-          for (let i = drained.length - 1; i >= 0; i -= 1) {
-            const item = drained[i];
-            const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
-            const line = '[chat] ' + item.username + ': ' + item.message + suffix;
-            const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-            const fitsCount = kept.length < MAX_CHAT_DELIVERY_MESSAGES;
-            const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_CHAT_DELIVERY_BYTES);
-            if (fitsCount && fitsBytes) {
-              kept.push(line);
-              usedBytes += lineBytes;
-            } else {
-              omitted += item.count || 1;
-            }
-          }
-          if (omitted > 0) {
-            logger.log('[chat] (... ' + omitted + ' earlier teammate message(s) omitted)');
-          }
-          for (let i = kept.length - 1; i >= 0; i -= 1) {
-            logger.log(kept[i]);
-          }
-        }
+        drainPendingChat(line => logger.log(line));
         if (pendingRuntimeNotices.length) {
           for (const notice of pendingRuntimeNotices.splice(0)) {
             logger.log(notice);
@@ -2364,6 +2402,7 @@ async function execute(message) {
 function completeScope(scope, result, error, timedOut, options = {}) {
   if (scope.completed) return;
   flushRepeatedLog(scope);
+  drainPendingChat(line => emitScopedLogLine(scope, 'log', line));
   scope.completed = true;
   if (currentScope === scope) currentScope = null;
   const unfinishedActions = scope.actions.size;
@@ -2411,6 +2450,24 @@ function abortExecution(executionId) {
   }
   const scope = currentScope;
   flushRepeatedLog(scope);
+  if (config.paperSingleProgram === true && leftoverPolicy) {
+    scopes.run(undefined, () => {
+      for (const [name, owner] of controlOwners) if (owner === scope) {
+        try { bot?.setControlState?.(name, false); } catch {}
+        controlOwners.delete(name);
+      }
+      if (goalOwner === scope) {
+        try { bot?.pathfinder?.setGoal?.(null); } catch {}
+        goalOwner = null;
+      }
+    });
+    if (scope.actions.size > 0 || scope.timers.size > 0) {
+      pendingRuntimeNotices.push(
+        `[runtime] Previous execution timed out with ${scope.actions.size} pending action(s) and ${scope.timers.size} timer(s) still active; its movement controls were stopped, while unguarded async callbacks may continue.`
+      );
+      while (pendingRuntimeNotices.length > 4) pendingRuntimeNotices.shift();
+    }
+  }
   scope.aborted = true;
   currentScope = null;
   retainLeftover(scope);

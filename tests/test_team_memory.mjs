@@ -5,12 +5,17 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+	FRAGMENTED_NO_PINNED_THRESHOLD,
 	MAX_CODE_INDEX_FILES,
 	MAX_INDEX_FILES,
 	MAX_PINNED_CHARS,
+	MAX_PRIVATE_INDEX_FILES,
 	PINNED_FILENAME,
+	PRIVATE_SNAPSHOT_END,
+	PRIVATE_SNAPSHOT_START,
 	TEAM_SNAPSHOT_END,
 	TEAM_SNAPSHOT_START,
+	buildPrivateMemoryIndex,
 	buildTeamMemorySnapshot,
 	diffSnapshots,
 	extractSelfTeamWritePathsFromBash,
@@ -658,5 +663,105 @@ test("registerTeamMemory freezes fallback note snapshot mid-epoch and refreshes 
 		const c1 = pi.emit("context", { type: "context", messages: [compact1] });
 		assert.ok(c1.messages[0].summary.includes("Fallback v2."));
 		assert.ok(!c1.messages[0].summary.includes("Fallback v1."));
+	});
+});
+
+test("buildTeamMemorySnapshot warns only when PINNED.md is absent and file count exceeds threshold", () => {
+	withTempDir((root) => {
+		for (let i = 0; i < FRAGMENTED_NO_PINNED_THRESHOLD; i += 1) {
+			fs.writeFileSync(path.join(root, `day_${String(i).padStart(2, "0")}.md`), `note ${i}`, "utf8");
+		}
+		const atThreshold = buildTeamMemorySnapshot(root);
+		assert.ok(!atThreshold.includes("is absent while"));
+
+		fs.writeFileSync(path.join(root, "day_extra.md"), "extra note", "utf8");
+		const overThreshold = buildTeamMemorySnapshot(root);
+		assert.ok(overThreshold.includes(`~/memory/team/${PINNED_FILENAME} is absent while ${FRAGMENTED_NO_PINNED_THRESHOLD + 1} shared files exist`));
+		const lowered = overThreshold.toLowerCase();
+		for (const forbidden of [
+			"artifact", "evidence", "events_read", "history_read", "artifact_read",
+			"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
+			"mc_jobs", "mc_job_cancel", "ledger", "epoch", "harness", "supervisor",
+			"leftover", "runtime reset", "deterministic evaluator", "context_compacted",
+			"runtime_epoch", "world_epoch",
+			"minecraft", "ender", "dragon", "blaze", "fortress", "nether", "stronghold",
+			"diamond", "shield", "bed", "gold", "piglin", "enderman", "village", "chest",
+			"farm", "lava", "portal",
+		]) {
+			assert.ok(!lowered.includes(forbidden), `forbidden term in fragmented note: ${forbidden}`);
+		}
+
+		fs.writeFileSync(path.join(root, PINNED_FILENAME), "Pinned summary.", "utf8");
+		const withPinned = buildTeamMemorySnapshot(root);
+		assert.ok(!withPinned.includes("is absent while"));
+	});
+});
+
+test("buildPrivateMemoryIndex caps at MAX_PRIVATE_INDEX_FILES and registerTeamMemory freezes combined and private-only snapshots", () => {
+	withTempDir((outer) => {
+		const teamDir = path.join(outer, "team");
+		const privDir = path.join(outer, "private");
+		fs.mkdirSync(teamDir, { recursive: true });
+		fs.mkdirSync(privDir, { recursive: true });
+
+		// Empty dir returns empty string.
+		assert.equal(buildPrivateMemoryIndex(privDir), "");
+
+		const nowSec = Math.floor(Date.now() / 1000);
+		for (let i = 0; i < MAX_PRIVATE_INDEX_FILES + 3; i += 1) {
+			const fp = path.join(privDir, `note_${String(i).padStart(2, "0")}.md`);
+			fs.writeFileSync(fp, `priv ${i}`, "utf8");
+			fs.utimesSync(fp, nowSec - (20 - i) * 60, nowSec - (20 - i) * 60);
+		}
+		const idx = buildPrivateMemoryIndex(privDir, { nowMs: nowSec * 1000 });
+		assert.ok(idx.startsWith(PRIVATE_SNAPSHOT_START));
+		assert.ok(idx.endsWith(PRIVATE_SNAPSHOT_END));
+		assert.ok(idx.includes(`(${MAX_PRIVATE_INDEX_FILES + 3} file(s))`));
+		assert.ok(idx.includes(`note_${String(MAX_PRIVATE_INDEX_FILES + 2).padStart(2, "0")}.md`));
+		assert.ok(idx.includes("(+3 more)"));
+		assert.ok(!idx.includes("note_00.md"));
+		const lowered = idx.toLowerCase();
+		for (const forbidden of [
+			"artifact", "evidence", "events_read", "history_read", "artifact_read",
+			"mc_execute", "mc_submit", "mc_wait", "mc_status", "mc_cancel", "mc_pending",
+			"mc_jobs", "mc_job_cancel", "ledger", "epoch", "harness", "supervisor",
+			"leftover", "runtime reset", "deterministic evaluator", "context_compacted",
+			"runtime_epoch", "world_epoch",
+			"minecraft", "ender", "dragon", "blaze", "fortress", "nether", "stronghold",
+			"diamond", "shield", "bed", "gold", "piglin", "enderman", "village", "chest",
+			"farm", "lava", "portal",
+		]) {
+			assert.ok(!lowered.includes(forbidden), `forbidden term in private index: ${forbidden}`);
+		}
+
+		// Combined shared + private snapshot freezes per epoch.
+		fs.writeFileSync(path.join(teamDir, PINNED_FILENAME), "Shared pinned.", "utf8");
+		const pi = createFakePi();
+		assert.equal(
+			registerTeamMemory(pi, { enabled: true, teamMemoryRoot: teamDir, privateMemoryRoot: privDir }),
+			true,
+		);
+		const msg0 = { role: "user", timestamp: 100, content: [{ type: "text", text: "Start" }] };
+		const r1 = pi.emit("context", { messages: [msg0] });
+		const t1 = r1.messages[0].content[0].text;
+		assert.ok(t1.includes(TEAM_SNAPSHOT_START));
+		assert.ok(t1.includes(PRIVATE_SNAPSHOT_START));
+		fs.writeFileSync(path.join(privDir, "later.md"), "new", "utf8");
+		const r2 = pi.emit("context", { messages: [msg0] });
+		assert.equal(r2.messages[0].content[0].text, t1);
+
+		const compact1 = { role: "compactionSummary", fromId: "c-priv-1", timestamp: 200, summary: "Sum." };
+		const c1 = pi.emit("context", { messages: [compact1] });
+		assert.ok(c1.messages[0].summary.includes("later.md"));
+
+		// Private-only mode works when shared memory is disabled.
+		const piPriv = createFakePi();
+		assert.equal(
+			registerTeamMemory(piPriv, { enabled: false, teamMemoryRoot: null, privateMemoryRoot: privDir }),
+			true,
+		);
+		const rp = piPriv.emit("context", { messages: [msg0] });
+		assert.ok(rp.messages[0].content[0].text.includes(PRIVATE_SNAPSHOT_START));
+		assert.ok(!rp.messages[0].content[0].text.includes(TEAM_SNAPSHOT_START));
 	});
 });

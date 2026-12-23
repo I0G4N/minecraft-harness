@@ -6,6 +6,7 @@ import {
   isTrackedEntity,
   assertAttackable,
   installAttackGuard,
+  installChatAntiKickGuard,
   installDeathMovementSuppression,
   normalizeAttackGuardMode,
 } from '../src/client-movement-guard.js';
@@ -244,4 +245,94 @@ test('ender dragon multipart sub-IDs (id+1..id+8) resolve and attack cleanly', (
   } finally {
     dispose();
   }
+});
+
+test('installChatAntiKickGuard paces bursts verbatim in FIFO order without exceeding disconnect.spam threshold', () => {
+  let nowMs = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const sent = [];
+  const delayedEvents = [];
+  const bot = {
+    chat(msg) {
+      sent.push({ at: nowMs, msg });
+    },
+  };
+  const original = bot.chat;
+
+  const setTimer = (fn, delay) => {
+    const id = nextId++;
+    timers.set(id, { fn, at: nowMs + delay });
+    return id;
+  };
+  const clearTimer = (id) => {
+    timers.delete(id);
+  };
+
+  // Normal (<8) messages send synchronously without delay.
+  const guard = installChatAntiKickGuard(bot, {
+    now: () => nowMs,
+    setTimer,
+    clearTimer,
+    onDelayed: (ev) => delayedEvents.push(ev),
+  });
+  for (let i = 1; i <= 7; i += 1) {
+    bot.chat(`normal-${i}`);
+  }
+  assert.equal(sent.length, 7);
+  assert.equal(guard.stats().delayed, 0);
+  assert.equal(timers.size, 0);
+
+  // Reset to t=20s so counter decays to 0, then burst 12 messages at once.
+  nowMs = 20_000;
+  sent.length = 0;
+  const expected = [];
+  for (let i = 1; i <= 12; i += 1) {
+    const msg = `burst-${i}: exact text stays untouched!`;
+    expected.push(msg);
+    bot.chat(msg);
+  }
+  assert.equal(sent.length, 8, 'first 8 messages fit within 160 ticks synchronously');
+  assert.equal(guard.stats().delayed, 4);
+  assert.equal(guard.stats().queued, 4);
+  assert.equal(delayedEvents.length, 4);
+
+  // Drain deterministic timers while checking simulated Vanilla counter stays <= 160 (< 200 kick).
+  let simCounter = 0;
+  let lastAt = nowMs;
+  for (const item of sent) {
+    simCounter = Math.max(0, simCounter - (item.at - lastAt) / 50) + 20;
+    lastAt = item.at;
+    assert.ok(simCounter <= 160, `counter exceeded safe cap: ${simCounter}`);
+  }
+  while (timers.size > 0) {
+    const [id, entry] = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    timers.delete(id);
+    nowMs = entry.at;
+    const prevLen = sent.length;
+    entry.fn();
+    for (let i = prevLen; i < sent.length; i += 1) {
+      simCounter = Math.max(0, simCounter - (sent[i].at - lastAt) / 50) + 20;
+      lastAt = sent[i].at;
+      assert.ok(simCounter <= 160, `counter exceeded safe cap: ${simCounter}`);
+    }
+  }
+  assert.deepEqual(sent.map((item) => item.msg), expected);
+  assert.equal(guard.stats().droppedOverflow, 0);
+  assert.equal(guard.stats().queued, 0);
+
+  // uninstall restores original and cancels pending timers.
+  for (let i = 1; i <= 10; i += 1) {
+    bot.chat(`cleanup-${i}`);
+  }
+  assert.ok(timers.size > 0);
+  guard.uninstall();
+  assert.equal(timers.size, 0);
+  assert.equal(bot.chat, original);
+
+  // mode: 'off' leaves bot.chat completely untouched.
+  const offGuard = installChatAntiKickGuard(bot, { mode: 'off' });
+  assert.equal(bot.chat, original);
+  assert.equal(offGuard.stats().installed, false);
+  offGuard.uninstall();
 });
