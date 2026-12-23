@@ -782,3 +782,93 @@ class DashboardLanReadOnlyTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_live_report_terminal_fast_path_and_fallback(self):
+        import minecraft_harness.observer.report as report_module
+
+        server = create_dashboard(
+            self.root, 0,
+            lambda path: {'status': 'stopped', 'supervisor_active': False, 'label': path.name},
+            lambda path, cmd: 'queued',
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1) Finalized report newer than events.sqlite3 -> fast path without build_report()
+            reports_dir = self.one / 'reports'
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            report_path = reports_dir / 'report.json'
+            terminal_doc = {'run_id': 'one', 'run_status': 'stopped', 'sentinel': 'fast'}
+            report_path.write_text(json.dumps(terminal_doc), encoding='utf-8')
+            db_mtime = (self.one / 'events.sqlite3').stat().st_mtime_ns
+            future_ns = db_mtime + 5_000_000_000
+            os.utime(report_path, ns=(future_ns, future_ns))
+
+            with patch.object(report_module, 'build_report', side_effect=AssertionError('should not call build_report')) as mock_build:
+                code, _, body = self._request('127.0.0.1', server.server_port, '/api/live-report?run=one')
+                self.assertEqual(code, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload['available'])
+                self.assertEqual(payload['report']['sentinel'], 'fast')
+                mock_build.assert_not_called()
+
+            # 2) Non-terminal report ('running') on run 'two' -> falls back to build_report()
+            two = make_run(self.root, 'two', '2026-10-22T00:00:00+00:00')
+            reports_two = two / 'reports'
+            reports_two.mkdir(parents=True, exist_ok=True)
+            rp_two = reports_two / 'report.json'
+            rp_two.write_text(json.dumps({'run_id': 'two', 'run_status': 'running', 'sentinel': 'stale'}), encoding='utf-8')
+            db2_mtime = (two / 'events.sqlite3').stat().st_mtime_ns
+            os.utime(rp_two, ns=(db2_mtime + 5_000_000_000, db2_mtime + 5_000_000_000))
+
+            with patch.object(report_module, 'build_report', return_value={'run_id': 'two', 'run_status': 'running', 'sentinel': 'built'}) as mock_build:
+                code, _, body = self._request('127.0.0.1', server.server_port, '/api/live-report?run=two')
+                self.assertEqual(code, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload['available'])
+                self.assertEqual(payload['report']['sentinel'], 'built')
+                mock_build.assert_called_once()
+
+            # 3) Terminal report OLDER than events.sqlite3-wal -> falls back to build_report()
+            three = make_run(self.root, 'three', '2026-10-23T00:00:00+00:00')
+            reports_three = three / 'reports'
+            reports_three.mkdir(parents=True, exist_ok=True)
+            rp_three = reports_three / 'report.json'
+            rp_three.write_text(json.dumps({'run_id': 'three', 'run_status': 'stopped', 'sentinel': 'old'}), encoding='utf-8')
+            db3_mtime = (three / 'events.sqlite3').stat().st_mtime_ns
+            os.utime(rp_three, ns=(db3_mtime, db3_mtime))
+            wal_three = three / 'events.sqlite3-wal'
+            wal_three.write_bytes(b'wal')
+            os.utime(wal_three, ns=(db3_mtime + 10_000_000_000, db3_mtime + 10_000_000_000))
+
+            with patch.object(report_module, 'build_report', return_value={'run_id': 'three', 'run_status': 'stopped', 'sentinel': 'rebuilt'}) as mock_build:
+                code, _, body = self._request('127.0.0.1', server.server_port, '/api/live-report?run=three')
+                self.assertEqual(code, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload['available'])
+                self.assertEqual(payload['report']['sentinel'], 'rebuilt')
+                mock_build.assert_called_once()
+
+            # 4) Terminal report 1s older than events.sqlite3 + empty 0-byte future WAL, matching event_count -> fast path
+            four = make_run(self.root, 'four', '2026-10-24T00:00:00+00:00')
+            reports_four = four / 'reports'
+            reports_four.mkdir(parents=True, exist_ok=True)
+            rp_four = reports_four / 'report.json'
+            rp_four.write_text(json.dumps({'run_id': 'four', 'run_status': 'stopped', 'event_count': 1, 'sentinel': 'race_ok'}), encoding='utf-8')
+            db4_mtime = (four / 'events.sqlite3').stat().st_mtime_ns
+            os.utime(rp_four, ns=(db4_mtime - 1_000_000_000, db4_mtime - 1_000_000_000))
+            wal_four = four / 'events.sqlite3-wal'
+            wal_four.write_bytes(b'')
+            os.utime(wal_four, ns=(db4_mtime + 10_000_000_000, db4_mtime + 10_000_000_000))
+
+            with patch.object(report_module, 'build_report', side_effect=AssertionError('should not call build_report')) as mock_build:
+                code, _, body = self._request('127.0.0.1', server.server_port, '/api/live-report?run=four')
+                self.assertEqual(code, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload['available'])
+                self.assertEqual(payload['report']['sentinel'], 'race_ok')
+                mock_build.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)

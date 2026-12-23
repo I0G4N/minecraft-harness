@@ -32,10 +32,23 @@ _JS_NETWORK_PATTERNS=(
 )
 
 
+_NODE_NET_NAMES = ('http', 'net', 'tls', 'dgram', 'dns')
+_NODE_NET_DOTS = ('http.', 'https.', 'http2.', 'net.', 'tls.', 'dgram.', 'dns.')
+
+
 def _scan_js_network(source_text):
     categories=[]
     sample=None
+    has_node_name=any(name in source_text for name in _NODE_NET_NAMES)
+    has_module_kw=has_node_name and ('require' in source_text or 'from' in source_text)
+    has_net_dot=any(tok in source_text for tok in _NODE_NET_DOTS)
     for name,pattern in _JS_NETWORK_PATTERNS:
+        if name=='fetch' and 'fetch' not in source_text: continue
+        if name=='websocket' and 'WebSocket' not in source_text: continue
+        if name=='xmlhttprequest' and 'XMLHttpRequest' not in source_text: continue
+        if name=='node_network_module' and not has_module_kw: continue
+        if name=='node_network_call' and not has_net_dot: continue
+        if name=='url' and '://' not in source_text: continue
         match=pattern.search(source_text)
         if match:
             category=match.group(1).lower() if name in ('node_network_module','node_network_call') and match.lastindex else name
@@ -98,15 +111,19 @@ class Analysis:
         self.config=config
         self.evaluation=evaluation
         self.db=sqlite3.connect('')
+        self.db.execute('PRAGMA synchronous=OFF')
+        self.db.execute('PRAGMA journal_mode=OFF')
         self.db.execute('PRAGMA temp_store=FILE')
+        self.db.execute('PRAGMA cache_size=-32000')
+        self._seen_code_hashes=set()
         self.db.executescript('''
           CREATE TABLE executions(agent TEXT,id TEXT,start REAL,end REAL,status TEXT,hash TEXT,seq INTEGER,created REAL,PRIMARY KEY(agent,id));
           CREATE TABLE jobs(agent TEXT,id TEXT,start REAL,end REAL,status TEXT,seq INTEGER,created REAL,PRIMARY KEY(agent,id));
           CREATE TABLE memory_events(agent TEXT,tool TEXT,time REAL,seq INTEGER PRIMARY KEY);
           CREATE TABLE requests(agent TEXT,request TEXT,execution TEXT,PRIMARY KEY(agent,request));
           CREATE TABLE code(hash TEXT PRIMARY KEY,lines INTEGER,complete INTEGER);
-          CREATE TABLE lines(program TEXT,line TEXT,PRIMARY KEY(program,line));
-          CREATE TABLE all_lines(program TEXT,line TEXT,PRIMARY KEY(program,line));
+          CREATE TABLE lines(program TEXT,line TEXT);
+          CREATE TABLE all_lines(program TEXT,line TEXT);
           CREATE TABLE code_network_audit(hash TEXT PRIMARY KEY,matched INTEGER,categories TEXT,sample TEXT);
           CREATE TABLE usages(id TEXT PRIMARY KEY,agent TEXT,role TEXT,purpose TEXT,time REAL,seq INTEGER,usage TEXT,latency REAL,priority INTEGER,legacy INTEGER);
           CREATE TABLE facts(kind TEXT,agent TEXT,time REAL,seq INTEGER,detail TEXT,PRIMARY KEY(kind,agent,seq,detail));
@@ -150,6 +167,8 @@ class Analysis:
 
     def _code(self,digest):
         if not isinstance(digest,str) or not re.fullmatch('[a-f0-9]{64}',digest): return
+        if digest in self._seen_code_hashes: return
+        self._seen_code_hashes.add(digest)
         if self.db.execute('SELECT 1 FROM code WHERE hash=?',(digest,)).fetchone(): return
         self.db.execute('INSERT INTO code VALUES (?,NULL,0)',(digest,))
         try:
@@ -160,13 +179,22 @@ class Analysis:
                 self.incomplete['oversized_code_artifact']+=1; return
             source_text=raw.decode('utf-8')
             lines=source_text.splitlines()
-            meaningful=[line.strip() for line in lines if len(line.strip())>=12]
-            non_empty=[line.strip() for line in lines if line.strip()]
+            meaningful=[]
+            non_empty=[]
+            for line in lines:
+                stripped=line.strip()
+                if stripped:
+                    non_empty.append(stripped)
+                    if len(stripped)>=12:
+                        meaningful.append(stripped)
             complete=len(meaningful)<=4096
             all_lines_complete=len(non_empty)<=65536
+            m_uniq=set(meaningful[:4096])
+            ne_uniq=set(non_empty[:65536])
+            hashed={s:hashlib.sha256(s.encode()).hexdigest() for s in (ne_uniq|m_uniq)}
             self.db.execute('UPDATE code SET lines=?,complete=? WHERE hash=?',(len(lines),int(complete and all_lines_complete),digest))
-            self.db.executemany('INSERT OR IGNORE INTO lines VALUES (?,?)',((digest,hashlib.sha256(line.encode()).hexdigest()) for line in meaningful[:4096]))
-            self.db.executemany('INSERT OR IGNORE INTO all_lines VALUES (?,?)',((digest,hashlib.sha256(line.encode()).hexdigest()) for line in non_empty[:65536]))
+            self.db.executemany('INSERT INTO lines VALUES (?,?)',((digest,hashed[s]) for s in m_uniq))
+            self.db.executemany('INSERT INTO all_lines VALUES (?,?)',((digest,hashed[s]) for s in ne_uniq))
             categories,sample=_scan_js_network(source_text)
             self.db.execute('INSERT OR REPLACE INTO code_network_audit VALUES (?,?,?,?)',(digest,int(bool(categories)),json.dumps(categories),sample))
             if not complete: self.incomplete['code_line_hashes_capped']+=1
@@ -641,6 +669,6 @@ class Analysis:
                 'labels':['warning','rescue','shared_storage','lesson','coordinates'],'method':'deterministic lexical rules, not semantic interpretation'},
             'memory_policy':'counts actual memory/history tool results; cannot infer that read content was used or useful',
             'death_classification':{'version':'death-message-rules-v1','policy':'lexical category of authoritative English Vanilla death message; raw bytes retained, no inferred causal chain'},
-            'reuse':self._reuse(None),
+            'reuse':full_window['reuse'],
             'stage_timeline':stages,'stage_timeline_omitted':max(0,stage_count-len(stages)),
             'stage_policy':'only explicit registered server evidence; absent milestones remain unknown'}

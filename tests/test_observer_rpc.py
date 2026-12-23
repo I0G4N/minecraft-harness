@@ -251,6 +251,39 @@ class ObserverRpcTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([ev["event_seq"] for ev in raw["events"]], list(range(1, 11)))
 
+    async def test_records_read_grants_control_plane_artifact_sha256_and_blocks_player_spoof(self):
+        log_hash = self.artifact("server log segment payload")
+        snap_hash = self.artifact("server world snapshot payload")
+        secret_hash = self.artifact("other agent secret payload")
+        self.artifacts.grant("player2", secret_hash)
+
+        self.recorder.add(
+            1, "server_log_segment",
+            {"evidence_id": "e-log", "artifact_sha256": log_hash, "baseline": False},
+            actor_id="server_collector",
+        )
+        self.recorder.add(
+            2, "server_world_snapshot",
+            {"evidence_id": "e-snap", "artifact_sha256": snap_hash, "baseline": False},
+            actor_id="server_collector",
+        )
+        self.recorder.add(
+            3, "bot_chat",
+            {"payload": ["player1", "spoof"], "artifact_sha256": secret_hash},
+            actor_id="player1",
+        )
+
+        await self.hub.handle(
+            "observer", "observer", "observer.records_read",
+            {"after": 0, "limit": 10, "view": "digest"},
+        )
+        log_ev = await self.hub.handle("observer", "observer", "observer.evidence_read", {"hash": log_hash})
+        snap_ev = await self.hub.handle("observer", "observer", "observer.evidence_read", {"hash": snap_hash})
+        self.assertIn("server log segment payload", log_ev["content"])
+        self.assertIn("server world snapshot payload", snap_ev["content"])
+        with self.assertRaises(PermissionError):
+            await self.hub.handle("observer", "observer", "observer.evidence_read", {"hash": secret_hash})
+
     async def test_records_read_digest_compacts_legacy_bot_chat_ast_and_execution_failures(self):
         src_hash = self.grant("player1", "console.log('boom');")
         huge_ast = {

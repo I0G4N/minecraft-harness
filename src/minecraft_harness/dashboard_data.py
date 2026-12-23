@@ -6,6 +6,7 @@ cached briefly and carry their ledger high-water mark. No Recorder is opened.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict, Counter
 from contextlib import contextmanager
 from copy import deepcopy
@@ -476,7 +477,8 @@ def overview(run_dir, *, display_prices=None):
         report = {}
         try: report = _json(_small_file(run_dir, 'reports/report.json', 1024 * 1024).decode(), {})
         except (ValueError, OSError): pass
-        report_window = report.get('paper_metrics', {}).get('full_session', {}) if isinstance(report, dict) else {}
+        if not isinstance(report, dict): report = {}
+        report_window = report.get('paper_metrics', {}).get('full_session', {}) if isinstance(report.get('paper_metrics'), dict) else {}
         evaluation = state.get('evaluation') or final_evaluation
         runtime_mode = config.get('runtime', {}).get('mode', manifest.get('runtime_mode'))
         model_kind = manifest.get('model_kind', config.get('model', {}).get('kind'))
@@ -624,6 +626,7 @@ def _programs_page(run_dir, cursor=None, limit=50, actor=None, status=None, q=No
         items = []
         for row in rows[:limit]:
             record = _json(row['value_json'], {})
+            if not isinstance(record, dict): record = {}
             item = _record_item(record, row['agent_id'], row['rowid'])
             item['summary'] = _source_summary(run_dir, item.get('source_ref'))
             item['error_preview'] = _error_preview(item.get('error'))
@@ -662,6 +665,7 @@ def program_detail(run_dir, execution_id, actor=None):
         if len(rows) != 1: raise ValueError('Program unavailable or actor is required')
         row = rows[0]
         record = _json(row['value_json'], {}) if len(row['value_json']) <= 4 * 1024 * 1024 else {}
+        if not isinstance(record, dict): record = {}
         item = _record_item(record, row['agent_id'], row['rowid'])
         refs = [item['source_ref']] if item.get('source_ref') else []
         events, used, capped = [], 0, False
@@ -849,6 +853,7 @@ def chat_page(run_dir, cursor=None, limit=50, actor=None, q=None, label=None):
                     raw = _small_file(run_dir, 'artifacts/' + digest, min(budget, 8 * 1024 * 1024), verify_hash=digest)
                     budget -= len(raw); segments += 1
                     document = _json(raw, {})
+                    if not isinstance(document, dict): document = {}
                     if not document.get('complete'): gaps['incomplete_log_segment'] += 1
                     for index, message in enumerate(document.get('events', [])):
                         if not isinstance(message, dict) or message.get('kind') != 'chat': continue
@@ -963,6 +968,7 @@ def _memory_actors(run_dir: Path) -> list[str]:
     if manifest_path.is_file() and not manifest_path.is_symlink():
         try:
             mf = _json(_small_file(root, 'manifest.json', 4 * 1024 * 1024).decode('utf-8'), {})
+            if not isinstance(mf, dict): mf = {}
             ids = ((mf.get('config') or {}).get('agents') or {}).get('ids') or []
             for aid in ids:
                 if isinstance(aid, str) and _ACTOR_RE.fullmatch(aid) and aid not in actors:
@@ -1231,7 +1237,8 @@ def llm_health(run_dir, *, display_prices=None):
         tot_in = tot_cached = tot_noncached = tot_out = 0
         known_cost = 0.0
         by_actor = {}
-        actor_prompt_seq = {}
+        actor_prompt_seqs = {}
+        actor_prompt_pts = {}
 
         for row in mu_rows:
             actor = row['actor_id'] or 'unknown'
@@ -1249,7 +1256,14 @@ def llm_health(run_dir, *, display_prices=None):
                 ct = u.get('completion_tokens') or u.get('output_tokens') or 0
             ca = nu.get('cached_input_tokens')
             if ca is None:
-                ca = (u.get('prompt_tokens_details') or {}).get('cached_tokens', 0) or u.get('cached_tokens', 0) or 0
+                ptd = u.get('prompt_tokens_details') if isinstance(u.get('prompt_tokens_details'), dict) else {}
+                ca = ptd.get('cached_tokens')
+                if ca is None:
+                    ca = u.get('prompt_cache_hit_tokens')
+                if ca is None:
+                    ca = u.get('cache_read_input_tokens')
+                if ca is None:
+                    ca = u.get('cached_tokens', 0)
             rt = nu.get('reasoning_tokens')
             if rt is None:
                 rt = (u.get('completion_tokens_details') or {}).get('reasoning_tokens', 0) or u.get('reasoning_tokens', 0) or 0
@@ -1287,12 +1301,13 @@ def llm_health(run_dir, *, display_prices=None):
                     'prompt_tokens': pt, 'cached_tokens': ca, 'output_tokens': ct, 'reasoning_tokens': rt,
                     'latency_ms': round(lat_ms, 1) if lat_ms is not None else None,
                 })
-                actor_prompt_seq.setdefault(actor, []).append((row['event_seq'], pt))
+                actor_prompt_seqs.setdefault(actor, []).append(row['event_seq'])
+                actor_prompt_pts.setdefault(actor, []).append(pt)
 
             ab = by_actor.setdefault(actor, {
                 'actor_id': actor, 'role': p.get('role') or ('observer' if actor == 'observer' else 'player'),
                 'calls': 0, 'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'reasoning_tokens': 0,
-                'cost_usd': 0.0, 'compactions': 0,
+                'cost_usd': 0.0, 'compactions': 0, 'null_compactions': 0,
             })
             ab['calls'] += 1
             ab['input_tokens'] += pt
@@ -1310,6 +1325,8 @@ def llm_health(run_dir, *, display_prices=None):
 
         # Compaction nodes with before/after prompt_tokens & artifact info
         compactions = []
+        null_compactions = 0
+        ref_cache: dict[str, tuple[int | None, int | None, bool]] = {}
         for row in comp_rows:
             actor = row['actor_id'] or 'unknown'
             p = _json(row['payload_json'], {})
@@ -1318,28 +1335,50 @@ def llm_health(run_dir, *, display_prices=None):
             ref = p.get('result_ref') if isinstance(p.get('result_ref'), dict) else {}
             before_pt = None
             summary_chars = None
+            is_null = False
             ref_path = ref.get('path')
             if not isinstance(ref_path, str):
                 dig = ref.get('sha256') or ref.get('hash')
                 if isinstance(dig, str) and re.fullmatch('[a-f0-9]{64}', dig):
                     ref_path = 'artifacts/' + dig
             if isinstance(ref_path, str):
-                try:
-                    raw_c = _small_file(root, ref_path, 512 * 1024)
-                    cdoc = _json(raw_c.decode('utf-8', errors='replace'), {})
-                    cres = cdoc.get('result') if isinstance(cdoc.get('result'), dict) else cdoc
-                    before_pt = cres.get('tokensBefore')
-                    summary_chars = len(cres.get('summary') or '')
-                except (ValueError, OSError):
-                    pass
-            # Find adjacent prompt_tokens for actor
+                cached_ref = ref_cache.get(ref_path)
+                if cached_ref is None:
+                    cached_ref = (None, None, False)
+                    try:
+                        raw_c = _small_file(root, ref_path, 512 * 1024)
+                        cdoc = _json(raw_c.decode('utf-8', errors='replace'), {})
+                        if not isinstance(cdoc, dict):
+                            cached_ref = (None, None, True)
+                        elif 'result' in cdoc and cdoc.get('result') is None and 'tokensBefore' not in cdoc and 'summary' not in cdoc:
+                            cached_ref = (None, None, True)
+                        else:
+                            cres = cdoc.get('result') if isinstance(cdoc.get('result'), dict) else cdoc
+                            tb = cres.get('tokensBefore')
+                            raw_sum = cres.get('summary')
+                            sc = len(raw_sum) if isinstance(raw_sum, str) else (len(str(raw_sum)) if raw_sum is not None else 0)
+                            cached_ref = (tb, sc, False)
+                    except (ValueError, OSError):
+                        pass
+                    ref_cache[ref_path] = cached_ref
+                before_pt, summary_chars, is_null = cached_ref
+            if is_null:
+                null_compactions += 1
+                if actor in by_actor:
+                    by_actor[actor]['null_compactions'] += 1
+                continue
+            # Find adjacent prompt_tokens for actor in O(log M)
             after_pt = None
-            for seq_u, pt_u in actor_prompt_seq.get(actor, []):
-                if seq_u < row['event_seq'] and before_pt is None:
-                    before_pt = pt_u
-                if seq_u > row['event_seq']:
-                    after_pt = pt_u
-                    break
+            seqs = actor_prompt_seqs.get(actor)
+            pts = actor_prompt_pts.get(actor)
+            if seqs:
+                if before_pt is None:
+                    idx = bisect_left(seqs, row['event_seq'])
+                    if idx > 0:
+                        before_pt = pts[idx - 1]
+                idx_after = bisect_right(seqs, row['event_seq'])
+                if idx_after < len(pts):
+                    after_pt = pts[idx_after]
             ems = row['monotonic_elapsed_ms']
             elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
             compactions.append({
@@ -1425,6 +1464,7 @@ def llm_health(run_dir, *, display_prices=None):
                 'loop_1tok_calls': loop_1tok,
                 'model_error_calls': err_counts.get('model_error', 0),
                 'runtime_error_calls': err_counts.get('runtime_error', 0),
+                'null_compaction_events': null_compactions,
             },
             'known_cost_usd': round(known_cost, 4),
             'burn_rate_usd_per_hour': burn_rate,
@@ -1518,6 +1558,7 @@ def live_hud(run_dir):
                 ctx_tokens = None
                 if mu:
                     mp = _json(mu['payload_json'], {})
+                    if not isinstance(mp, dict): mp = {}
                     nu = mp.get('normalized_usage') or mp.get('usage') or {}
                     ctx_tokens = nu.get('input_tokens') or nu.get('prompt_tokens')
                 # Latest chat by actor
@@ -1527,6 +1568,7 @@ def live_hud(run_dir):
                 latest_chat = None
                 for crow in ch:
                     cp = _json(crow['payload_json'], {})
+                    if not isinstance(cp, dict): continue
                     pl = cp.get('payload')
                     if isinstance(pl, list) and len(pl) >= 2 and str(pl[0]) == actor:
                         latest_chat = str(pl[1])[:120]
@@ -1540,6 +1582,7 @@ def live_hud(run_dir):
                     ).fetchone()
                     if srow:
                         srec = _json(srow['value_json'], {})
+                        if not isinstance(srec, dict): srec = {}
                         running_script = _source_summary(root, srec.get('source_ref') or ({'sha256': srec.get('source_hash')} if srec.get('source_hash') else None))
 
                 if not row:
@@ -1549,6 +1592,7 @@ def live_hud(run_dir):
                     }
                     continue
                 p = _json(row['payload_json'], {})
+                if not isinstance(p, dict): p = {}
                 bf = p.get('before') if isinstance(p.get('before'), dict) else {}
                 af = p.get('after') if isinstance(p.get('after'), dict) else {}
                 inv = af.get('inventory') if isinstance(af.get('inventory'), list) else []

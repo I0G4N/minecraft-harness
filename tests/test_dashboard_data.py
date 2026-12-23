@@ -393,6 +393,35 @@ class DashboardDataTests(unittest.TestCase):
         self.assertGreater(lh['cache_stats']['hit_rate'], 0.8)
         self.assertEqual(len(lh['reasoning_stats']['histogram']), 5)
 
+    def test_llm_health_handles_null_compaction_artifacts_and_cache_hit_fallbacks(self):
+        import hashlib
+        art_dir = self.path / 'artifacts'
+        art_dir.mkdir(parents=True, exist_ok=True)
+        null_bytes = b'null'
+        null_sha = hashlib.sha256(null_bytes).hexdigest()
+        (art_dir / null_sha).write_bytes(null_bytes)
+        ok_bytes = json.dumps({'result': {'tokensBefore': 120000, 'summary': 'ok summary'}}).encode('utf-8')
+        ok_sha = hashlib.sha256(ok_bytes).hexdigest()
+        (art_dir / ok_sha).write_bytes(ok_bytes)
+
+        self.append('model_usage', {
+            'role': 'player', 'purpose': 'agent_decision',
+            'usage': {'prompt_tokens': 10000, 'prompt_cache_hit_tokens': 8500, 'completion_tokens': 200},
+        }, 'player1')
+        for _ in range(50):
+            self.append('context_compacted', {'reason': 'threshold', 'result_ref': {'path': f'artifacts/{null_sha}', 'sha256': null_sha}}, 'player1')
+        self.append('context_compacted', {'reason': 'threshold', 'result_ref': {'path': f'artifacts/{ok_sha}', 'sha256': ok_sha}}, 'player1')
+
+        lh = data.llm_health(self.path)
+        self.assertEqual(len(lh['compactions']), 1)
+        self.assertEqual(lh['compactions'][0]['before_prompt_tokens'], 120000)
+        self.assertEqual(lh['compactions'][0]['summary_chars'], 10)
+        self.assertEqual(lh['sentinels']['null_compaction_events'], 50)
+        p1 = next(row for row in lh['by_actor'] if row['actor_id'] == 'player1')
+        self.assertEqual(p1['compactions'], 1)
+        self.assertEqual(p1['null_compactions'], 50)
+        self.assertEqual(lh['cache_stats']['total_cached_tokens'], 8500)
+
     def test_live_hud_presets_program_issues_and_chat_labels(self):
         self.append('resource_sample', {'python_rss_bytes': 123456}, 'supervisor')
         ef = self.append('execution_finished', {

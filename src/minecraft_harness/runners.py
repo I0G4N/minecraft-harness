@@ -1120,9 +1120,10 @@ class ServiceHub:
 
         def walk(item):
             if isinstance(item, dict):
-                digest = item.get("hash", item.get("sha256"))
-                if isinstance(digest, str) and _ARTIFACT_DIGEST_PATTERN.fullmatch(digest):
-                    digests.add(digest)
+                for key in ("hash", "sha256", "artifact_sha256", "raw_sha256"):
+                    digest = item.get(key)
+                    if isinstance(digest, str) and _ARTIFACT_DIGEST_PATTERN.fullmatch(digest):
+                        digests.add(digest)
                 for child in item.values():
                     walk(child)
             elif isinstance(item, list):

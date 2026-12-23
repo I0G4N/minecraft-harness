@@ -38,7 +38,70 @@ _WORLD_DIM_MAX = 256
 _WORLD_COORD_LIMIT = 30_000_000
 _WORLD_CACHE_DEFAULT_TTL_S = 15.0
 _GZIP_MIN_BYTES = 1024
-_LIVE_REPORT_CACHE_TTL_S = 15.0
+_LIVE_REPORT_CACHE_TTL_S = 30.0
+_LIVE_REPORT_TERMINAL_STATUSES = frozenset({
+    'stopped', 'finished', 'completed', 'succeeded', 'failed',
+    'budget_exhausted', 'infra_failed', 'model_failed', 'stalled',
+})
+
+
+def _ledger_signature(run_path: Path) -> tuple[int, int, int, int]:
+    db_path = run_path / 'events.sqlite3'
+    wal_path = run_path / 'events.sqlite3-wal'
+    try:
+        db_st = db_path.stat()
+        db_mtime_ns, db_size = db_st.st_mtime_ns, db_st.st_size
+    except OSError:
+        db_mtime_ns, db_size = 0, 0
+    try:
+        wal_st = wal_path.stat()
+        wal_size = wal_st.st_size
+        wal_mtime_ns = wal_st.st_mtime_ns if wal_size > 0 else 0
+    except OSError:
+        wal_mtime_ns, wal_size = 0, 0
+    return (db_mtime_ns, db_size, wal_mtime_ns, wal_size)
+
+
+def _try_load_terminal_report(run_path: Path, ledger_sig: tuple[int, int, int, int]) -> dict | None:
+    report_path = run_path / 'reports' / 'report.json'
+    if report_path.parent.is_symlink() or report_path.is_symlink():
+        return None
+    try:
+        descriptor = os.open(report_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 ** 2:
+                return None
+            raw = stream.read(16 * 1024 ** 2 + 1)
+            if len(raw) > 16 * 1024 ** 2:
+                return None
+        doc = json.loads(raw.decode('utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not (isinstance(doc, dict) and doc.get('run_status') in _LIVE_REPORT_TERMINAL_STATUSES):
+        return None
+    effective_ledger_mtime = max(ledger_sig[0], ledger_sig[2] if ledger_sig[3] > 0 else 0)
+    if st.st_mtime_ns >= effective_ledger_mtime:
+        return doc
+    if ledger_sig[3] == 0 and type(doc.get('event_count')) is int and doc['event_count'] > 0:
+        db_path = run_path / 'events.sqlite3'
+        if not db_path.is_symlink() and db_path.is_file():
+            connection = None
+            try:
+                connection = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+                connection.execute('PRAGMA query_only=ON')
+                ledger_count = connection.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+                if ledger_count == doc['event_count']:
+                    return doc
+            except (OSError, sqlite3.Error):
+                return None
+            finally:
+                if connection is not None:
+                    connection.close()
+    return None
 _STATIC_IMMUTABLE_CACHE = 'private, max-age=604800, immutable'
 _STATIC_REVALIDATE_CACHE = 'private, no-cache'
 _FAVICON_SVG = (
@@ -626,7 +689,8 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
     viewer_large_cache_lock = threading.Lock()
     viewer_large_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
     live_report_lock = threading.Lock()
-    live_report_cache: dict[str, tuple[float, dict]] = {}
+    live_report_cache: dict[str, tuple[float, tuple[int, int, int, int], dict]] = {}
+    live_report_inflight: dict[str, threading.Event] = {}
 
     def load_static_entry(cache_key: str, raw_loader, *, compress: bool) -> tuple[bytes, bytes | None, str]:
         if cache_key in {'dashboard.css', 'dashboard.js', 'favicon.svg', 'viewer.html', 'viewer.css', 'viewer-client.js', 'pv:patched_index.js', 'pv:patched_worker.js'}:
@@ -1175,25 +1239,56 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                 if parsed.path == '/api/live-report':
                     run_path = catalog.resolve(value('run'))
                     cache_key = str(run_path.resolve())
+                    ledger_sig = _ledger_signature(run_path)
                     now = time.monotonic()
                     with live_report_lock:
                         cached_live = live_report_cache.get(cache_key)
-                    if cached_live is not None and (now - cached_live[0]) < _LIVE_REPORT_CACHE_TTL_S:
-                        self.send_json(cached_live[1], compress=True)
+                    if cached_live is not None and (cached_live[1] == ledger_sig or (now - cached_live[0]) < _LIVE_REPORT_CACHE_TTL_S):
+                        self.send_json(cached_live[2], compress=True)
                         return
-                    from .observer.report import build_report
-                    try:
-                        report = build_report(run_path)
-                    except (OSError, ValueError, sqlite3.Error) as error:
-                        self.send_json({'available': False, 'error': str(error)[:500]}, 200)
+                    terminal_report = _try_load_terminal_report(run_path, ledger_sig)
+                    if terminal_report is not None:
+                        payload = {'available': True, 'report': terminal_report}
+                        with live_report_lock:
+                            if len(live_report_cache) > 16:
+                                live_report_cache.clear()
+                            live_report_cache[cache_key] = (time.monotonic(), ledger_sig, payload)
+                        self.send_json(payload, compress=True)
                         return
-                    payload = {'available': True, 'report': report}
                     with live_report_lock:
-                        if len(live_report_cache) > 16:
-                            live_report_cache.clear()
-                        live_report_cache[cache_key] = (time.monotonic(), payload)
-                    self.send_json(payload, compress=True)
-                    return
+                        inflight = live_report_inflight.get(cache_key)
+                        if inflight is None:
+                            inflight = live_report_inflight[cache_key] = threading.Event()
+                            leader = True
+                        else:
+                            leader = False
+                    if not leader:
+                        inflight.wait(30)
+                        with live_report_lock:
+                            cached_live = live_report_cache.get(cache_key)
+                        if cached_live is not None:
+                            self.send_json(cached_live[2], compress=True)
+                            return
+                        self.send_json({'available': False, 'error': 'live report computation timed out'}, 200)
+                        return
+                    try:
+                        from .observer.report import build_report
+                        try:
+                            report = build_report(run_path)
+                        except (OSError, ValueError, sqlite3.Error) as error:
+                            self.send_json({'available': False, 'error': str(error)[:500]}, 200)
+                            return
+                        payload = {'available': True, 'report': report}
+                        with live_report_lock:
+                            if len(live_report_cache) > 16:
+                                live_report_cache.clear()
+                            live_report_cache[cache_key] = (time.monotonic(), ledger_sig, payload)
+                        self.send_json(payload, compress=True)
+                        return
+                    finally:
+                        with live_report_lock:
+                            live_report_inflight.pop(cache_key, None)
+                            inflight.set()
                 path = catalog.resolve(value('run'))
                 if parsed.path == '/api/status':
                     self.send_json({**status_reader(path), 'selected_run_id': path.name})

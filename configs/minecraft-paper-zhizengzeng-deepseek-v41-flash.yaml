@@ -105,7 +105,7 @@ server:
   managed_container: minecraft-paper-server
   log_path: ../infra/server-data/logs/latest.log
   save_interval_s: 300
-  log_interval_s: 1
+  log_interval_s: 5
   require_fresh_world: true
 workspace:
   provision: true
