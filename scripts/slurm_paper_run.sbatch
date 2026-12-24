@@ -3,8 +3,8 @@
 #SBATCH --partition=cpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=24
-#SBATCH --mem=48G
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=12G
 #SBATCH --time=24:00:00
 #SBATCH --signal=B:TERM@120
 #SBATCH --output=/ssd_data1/users/%u/logs/%x-%j.out
@@ -14,7 +14,7 @@
 #
 # Cluster policy compliance (USER_GUIDE.md §3, §4.2, §4.4, §4.5, §5.2):
 #   - Uses --partition=cpu with NO --gres=gpu and NO explicit --qos so Slurm
-#     job_submit.lua auto-routes (24 vCPU / 48 GiB / 24h) to cpu_normal.
+#     job_submit.lua auto-routes (4 vCPU / 12 GiB / 24h) to cpu_normal.
 #   - Sends B:TERM@120 (120s grace window before the 24h wall limit or prod
 #     preemption) and forwards SIGTERM to the Supervisor/run-paper.sh child for
 #     clean world save, checkpointing, world backup, and Podman stack teardown.
