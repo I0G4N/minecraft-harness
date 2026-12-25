@@ -57,7 +57,7 @@ ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 # bound the wait and abort the attempt instead.
 ADMISSION_WAIT_TIMEOUT_S = 30.0
 _HTTP_POOL_LIMITS = httpx.Limits(
-    max_connections=16, max_keepalive_connections=4, keepalive_expiry=25.0
+    max_connections=16, max_keepalive_connections=8, keepalive_expiry=25.0
 )
 _HANDLER_IDLE_TIMEOUT_S = 30.0
 # Random per-run credential Pi must present on every loopback model request.

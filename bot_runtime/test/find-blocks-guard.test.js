@@ -80,3 +80,30 @@ test('installFindBlocksFix skips uniform air sections on chunkColumnLoad and fin
   assert.equal(bot.findBlocks, originalFindBlocks);
   assert.equal(bot.listenerCount('chunkColumnLoad'), 0);
 });
+
+test('normalizeWorldSingleValuePalettes supports prismarine-world WorldSync (getColumns() / async.columns with world.columns undefined)', () => {
+  const col1 = new Chunk1204();
+  const col2 = new Chunk1204();
+  assert.equal(col1.sections[0].palette, undefined);
+  assert.equal(col2.sections[0].palette, undefined);
+
+  const worldSync = {
+    columns: undefined,
+    getColumns: () => [{ chunkX: 0, chunkZ: 0, column: col1 }],
+    async: { columns: { '0,0': col1 } },
+  };
+  const bot = new EventEmitter();
+  bot.world = worldSync;
+  bot.findBlocks = () => [];
+  const dispose = installFindBlocksFix(bot);
+  assert.deepEqual(col1.sections[0].palette, [0]);
+  dispose();
+
+  const asyncOnlyWorld = { columns: undefined, async: { columns: { '1,1': col2 } } };
+  const bot2 = new EventEmitter();
+  bot2.world = asyncOnlyWorld;
+  bot2.findBlocks = () => [];
+  const dispose2 = installFindBlocksFix(bot2);
+  assert.deepEqual(col2.sections[0].palette, [0]);
+  dispose2();
+});

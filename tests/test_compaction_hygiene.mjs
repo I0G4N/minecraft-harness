@@ -792,11 +792,9 @@ test("pruneStaleThinkingMessages strips pre-compaction and block-aligned thinkin
 	assert.equal(hasThinking(resPre.messages[4]), true);
 	assert.equal(JSON.stringify(msgsPre), snapPre, "input messages must never be mutated");
 
-	// 2. Block-aligned pruning (stride=20, keepRecent=4):
-	//    - 23 epoch assistant msgs -> 0 pruned
-	//    - 24..43 epoch assistant msgs -> first 20 pruned identically (KV-cache stable!)
-	//    - 44 epoch assistant msgs -> first 40 pruned
-	assert.equal(REASONING_PRUNE_STRIDE, 20);
+	// 2. Default stride=0 preserves mid-epoch KV cache (no retroactive pruning),
+	//    while explicit stride=20 still supports block-aligned pruning if opted in.
+	assert.equal(REASONING_PRUNE_STRIDE, 0);
 	assert.equal(KEEP_RECENT_REASONING_TURNS, 4);
 	const buildEpoch = (count) => {
 		const arr = [compactMsg];
@@ -806,16 +804,18 @@ test("pruneStaleThinkingMessages strips pre-compaction and block-aligned thinkin
 		}
 		return arr;
 	};
-	const r23 = pruneStaleThinkingMessages(buildEpoch(23));
+	assert.equal(pruneStaleThinkingMessages(buildEpoch(44)).prunedCount, 0);
+
+	const r23 = pruneStaleThinkingMessages(buildEpoch(23), { stride: 20, keepRecent: 4 });
 	assert.equal(r23.prunedCount, 0);
 
-	const r24 = pruneStaleThinkingMessages(buildEpoch(24));
+	const r24 = pruneStaleThinkingMessages(buildEpoch(24), { stride: 20, keepRecent: 4 });
 	assert.equal(r24.prunedCount, 20);
-	const r43 = pruneStaleThinkingMessages(buildEpoch(43));
+	const r43 = pruneStaleThinkingMessages(buildEpoch(43), { stride: 20, keepRecent: 4 });
 	assert.equal(r43.prunedCount, 20);
 	assert.deepEqual(r43.messages.slice(0, 41), r24.messages.slice(0, 41));
 
-	const r44 = pruneStaleThinkingMessages(buildEpoch(44));
+	const r44 = pruneStaleThinkingMessages(buildEpoch(44), { stride: 20, keepRecent: 4 });
 	assert.equal(r44.prunedCount, 40);
 
 	// 3. Context hook prunes even when telemetry marker is already present.
@@ -844,4 +844,44 @@ test("pruneStaleThinkingMessages strips pre-compaction and block-aligned thinkin
 	const out = pi.emit("context", { messages: [markedCompact, makeAsst(900, 1), makeTool(901, 1)] });
 	assert.ok(out && Array.isArray(out.messages));
 	assert.equal(hasThinking(out.messages[1]), false);
+});
+
+test("runStructuredCompaction preserves middle sections (2) and (3) when bounding >14K previousSummary", async () => {
+	const { runStructuredCompaction } = await import("../pi_runtime/extensions/compaction-hygiene.js");
+	const bigPrev = [
+		"## (1) Overall Goal & Phase\n" + "goal ".repeat(1200),
+		"## (2) Permanent Lessons & Constraints\n- KEEP_LESSON_MARKER\n" + "lesson ".repeat(1200),
+		"## (3) Reusable Helpers & Shared Files\n- ~/memory/team/lib.js KEEP_HELPER_MARKER\n" + "helper ".repeat(1200),
+		"## (4) Current Blockers / Repeated Failures\n" + "blocker ".repeat(1200),
+		"## (5) Current State & Immediate Next Steps\n" + "next ".repeat(1200),
+	].join("\n\n");
+	let capturedPrompt = "";
+	const res = await runStructuredCompaction({
+		preparation: {
+			firstKeptEntryId: "e1",
+			tokensBefore: 170000,
+			previousSummary: bigPrev,
+			messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+			turnPrefixMessages: [],
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+		},
+		model: { id: "test", provider: "mcproxy", contextWindow: 256000, maxTokens: 65536 },
+		apiKey: "k",
+		convertToLlmFn: (m) => m,
+		serializeConversationFn: () => "conv",
+		normalizeContextFn: (c) => c,
+		streamSimple: async (_m, ctx) => {
+			capturedPrompt = ctx.messages[0].content[0].text;
+			return {
+				result: async () => ({
+					stopReason: "stop",
+					content: [{ type: "text", text: "## (1) Overall Goal & Phase\nOK" }],
+					usage: {},
+				}),
+			};
+		},
+	});
+	assert.ok(res);
+	assert.ok(capturedPrompt.includes("KEEP_LESSON_MARKER"), "Section (2) must not be sliced away");
+	assert.ok(capturedPrompt.includes("KEEP_HELPER_MARKER"), "Section (3) must not be sliced away");
 });

@@ -32,9 +32,22 @@ export function normalizeColumnSingleValuePalettes(column) {
 }
 
 export function normalizeWorldSingleValuePalettes(world) {
-  const columns = world?.columns;
-  if (!columns || typeof columns !== 'object') return 0;
+  if (!world || typeof world !== 'object') return 0;
   let normalized = 0;
+  // prismarine-world WorldSync exposes columns via getColumns() and async.columns,
+  // whereas plain mocks / World expose world.columns directly.
+  if (typeof world.getColumns === 'function') {
+    const entries = world.getColumns();
+    if (Array.isArray(entries)) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        normalized += normalizeColumnSingleValuePalettes(entry?.column ?? entry);
+      }
+      return normalized;
+    }
+  }
+  const columns = world.async?.columns ?? world.columns;
+  if (!columns || typeof columns !== 'object') return 0;
   for (const column of Object.values(columns)) {
     normalized += normalizeColumnSingleValuePalettes(column);
   }

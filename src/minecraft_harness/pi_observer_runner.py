@@ -492,6 +492,9 @@ def _observer_command(spec: PiObserverSpec, *, prompt_path: Path, session_dir: P
         "--no-mcp",
         "--extension", str(extension_path),
     ]
+    thinking_level = _pi._pi_thinking_level_for_spec(spec)
+    if thinking_level is not None:
+        command.extend(["--thinking", thinking_level])
     if resume:
         command.append("--continue")
     return command
@@ -610,6 +613,54 @@ class PreparedPiObserver:
     session_resume: bool
     session_rotated: bool
     ready_params: dict[str, Any]
+    _event_queue: asyncio.Queue | None = None
+    _event_worker: asyncio.Task | None = None
+
+    def start_event_writer(self) -> None:
+        if self._event_worker is not None and not self._event_worker.done():
+            return
+        self._event_queue = asyncio.Queue(maxsize=2048)
+        self._event_worker = asyncio.create_task(self._drain_events(), name="pi-observer-event-writer")
+
+    async def _drain_events(self) -> None:
+        assert self._event_queue is not None
+        while True:
+            item = await self._event_queue.get()
+            if item is None:
+                self._event_queue.task_done()
+                return
+            try:
+                await asyncio.to_thread(item)
+            except Exception:
+                pass
+            finally:
+                self._event_queue.task_done()
+
+    def enqueue_event(self, fn: Any) -> None:
+        if self._event_queue is not None and self._event_worker is not None and not self._event_worker.done():
+            try:
+                self._event_queue.put_nowait(fn)
+                return
+            except asyncio.QueueFull:
+                pass
+        fn()
+
+    async def flush_events(self, timeout_s: float = 10.0) -> None:
+        worker = self._event_worker
+        queue = self._event_queue
+        if worker is None or queue is None:
+            return
+        self._event_worker = None
+        self._event_queue = None
+        if not worker.done():
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                worker.cancel()
+            try:
+                await asyncio.wait_for(worker, timeout=timeout_s)
+            except (asyncio.TimeoutError, Exception):
+                worker.cancel()
 
     def append_event(self, kind: str, payload: dict[str, Any]) -> None:
         try:
@@ -799,39 +850,50 @@ def _sha256_args(args: Any) -> str:
 def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
                      state: dict[str, Any]) -> None:
     record_type = record.get("type")
+    enqueue = getattr(prepared, "enqueue_event", None)
+    def _emit(fn: Any) -> None:
+        if callable(enqueue):
+            enqueue(fn)
+        else:
+            fn()
     if record_type == "agent_start":
         state["agent_runs"] = state.get("agent_runs", 0) + 1
-        prepared.append_event("agent_started", {
+        _emit(lambda payload={
             "runtime": "pi-observer", "round": _turns(state),
             "resumed": prepared.session_resume,
             "model": str(prepared.spec.pi_model.get("model", ""))[:200],
             "pi_pid": int(state["pi_pid"]) if state.get("pi_pid") else None,
-        })
+        }: prepared.append_event("agent_started", payload))
     elif record_type == "tool_execution_start":
         tool = str(record.get("toolName", ""))[:100]
         state["review_tool_calls"] = int(state.get("review_tool_calls", 0)) + 1
         if state.get("review_report_landed"):
             state["post_report_tool_calls"] = int(state.get("post_report_tool_calls", 0)) + 1
-        prepared.append_event("tool_intent", {
+        _emit(lambda payload={
             "tool": tool,
             "call_id": str(record.get("toolCallId", ""))[:200],
             "args_sha256": _sha256_args(record.get("args")),
             "idempotency": ("read_only" if tool in OBSERVER_READ_ONLY_TOOLS
                             else "side_effect"),
             "runtime": "pi-observer",
-        })
+        }: prepared.append_event("tool_intent", payload))
     elif record_type == "tool_execution_end":
         result = record.get("result")
-        reference = prepared.put_artifact(result, PI_OBSERVER_MAX_TOOL_ARTIFACT_BYTES)
         tool = str(record.get("toolName", ""))[:100]
-        prepared.append_event("tool_result", {
-            "tool": tool,
-            "tool_call_id": str(record.get("toolCallId", ""))[:200],
-            "is_error": bool(record.get("isError")),
-            "duration_ms": record.get("durationMs"),
-            "result_ref": reference,
-            "runtime": "pi-observer",
-        })
+        call_id = str(record.get("toolCallId", ""))[:200]
+        is_error = bool(record.get("isError"))
+        duration_ms = record.get("durationMs")
+        def _record_tool_end() -> None:
+            reference = prepared.put_artifact(result, PI_OBSERVER_MAX_TOOL_ARTIFACT_BYTES)
+            prepared.append_event("tool_result", {
+                "tool": tool,
+                "tool_call_id": call_id,
+                "is_error": is_error,
+                "duration_ms": duration_ms,
+                "result_ref": reference,
+                "runtime": "pi-observer",
+            })
+        _emit(_record_tool_end)
         if tool == "observer_report" and not record.get("isError"):
             state["reports"] = _reports(state) + 1
             state["review_report_landed"] = True
@@ -857,20 +919,29 @@ def _handle_pi_event(prepared: PreparedPiObserver, record: dict[str, Any],
         state["compaction_reason"] = record.get("reason")
     elif record_type == "compaction_end":
         result = record.get("result")
-        reference = prepared.put_artifact(result,
-                                          PI_OBSERVER_MAX_COMPACTION_ARTIFACT_BYTES)
-        prepared.append_event("context_compacted", {
-            "runtime": "pi-observer",
-            "reason": state.get("compaction_reason") or record.get("reason"),
-            "result_ref": reference,
-        })
+        if result is None:
+            state["consecutive_failed_compactions"] = (
+                int(state.get("consecutive_failed_compactions", 0) or 0) + 1
+            )
+        else:
+            state["consecutive_failed_compactions"] = 0
+        reason = state.get("compaction_reason") or record.get("reason")
+        def _record_compaction_end() -> None:
+            reference = prepared.put_artifact(result,
+                                              PI_OBSERVER_MAX_COMPACTION_ARTIFACT_BYTES)
+            prepared.append_event("context_compacted", {
+                "runtime": "pi-observer",
+                "reason": reason,
+                "result_ref": reference,
+            })
+        _emit(_record_compaction_end)
     elif record_type == "agent_settled":
         state["in_review_turn"] = False
-        prepared.append_event("agent_turn", {
+        _emit(lambda payload={
             "runtime": "pi-observer", "round": _turns(state),
             "reviews": _reviews(state), "reports": _reports(state),
             "aborted": bool(record.get("aborted")),
-        })
+        }: prepared.append_event("agent_turn", payload))
 
 
 def _event_list(page: Any) -> tuple[list[dict[str, Any]], int | None]:
@@ -1351,6 +1422,60 @@ async def _session_loop(prepared: PreparedPiObserver,
                       "upstream_errors": prepared.proxy.upstream_errors}
             return await _finish_terminated(prepared, process, state, result,
                                             "pi_upstream_errors")
+        raw_cpe = getattr(prepared.proxy, "consecutive_proxy_errors", 0)
+        consecutive_proxy_errors = raw_cpe if type(raw_cpe) is int else 0
+        raw_pe = getattr(prepared.proxy, "proxy_errors", 0)
+        proxy_errors = raw_pe if type(raw_pe) is int else 0
+        last_proxy_error = getattr(prepared.proxy, "last_proxy_error", None)
+        if not isinstance(last_proxy_error, str):
+            last_proxy_error = None
+        if consecutive_proxy_errors >= max_model_failures:
+            prepared.append_event("agent_error", {
+                "runtime": "pi-observer", "error": "pi_proxy_errors",
+                "proxy_errors": proxy_errors,
+                "consecutive_proxy_errors": consecutive_proxy_errors,
+                "last_proxy_error": last_proxy_error,
+            })
+            result = {"agent_id": prepared.spec.agent_id,
+                      "status": "infra_failed", "turns": _turns(state),
+                      "reviews": _reviews(state), "reports": _reports(state),
+                      "reason": "pi_proxy_errors",
+                      "proxy_errors": proxy_errors,
+                      "consecutive_proxy_errors": consecutive_proxy_errors,
+                      "last_proxy_error": last_proxy_error}
+            return await _finish_terminated(prepared, process, state, result,
+                                            "pi_proxy_errors")
+        consecutive_failed_compactions = int(state.get("consecutive_failed_compactions", 0) or 0)
+        if consecutive_failed_compactions >= max_model_failures:
+            prepared.append_event("agent_error", {
+                "runtime": "pi-observer", "error": "pi_compaction_loop",
+                "consecutive_failed_compactions": consecutive_failed_compactions,
+            })
+            result = {"agent_id": prepared.spec.agent_id,
+                      "status": "infra_failed", "turns": _turns(state),
+                      "reviews": _reviews(state), "reports": _reports(state),
+                      "reason": "pi_compaction_loop",
+                      "consecutive_failed_compactions": consecutive_failed_compactions}
+            return await _finish_terminated(prepared, process, state, result,
+                                            "pi_compaction_loop")
+        raw_cue = getattr(prepared.proxy, "consecutive_upstream_errors", 0)
+        consecutive_upstream_errors = raw_cue if type(raw_cue) is int else 0
+        fault_streak = max(
+            consecutive_proxy_errors,
+            consecutive_upstream_errors,
+            consecutive_failed_compactions,
+        )
+        if fault_streak > 0:
+            delay = min(15.0, 0.5 * (2 ** min(fault_streak - 1, 5)))
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set():
+                state["stop_requested"] = True
+                reason = ("pi_session_size_limit" if state.get("session_limit")
+                          else "budget_stop" if state.get("budget_stopped") else "signal")
+                return await _abort_and_wait(prepared, process, queue, state, reason)
         # Bounded missing-report nudge (mirrors ObserverAgent.run()): if this
         # review had new non-observer records and settled without calling
         # observer_report, give the model one follow-up chance before moving on.
@@ -1527,6 +1652,7 @@ async def _run_prepared(prepared: PreparedPiObserver,
         queue: asyncio.Queue = asyncio.Queue()
         pump_task = asyncio.create_task(_pi._pump_stdout(process.stdout, queue),
                                         name="pi-observer-stdout")
+        prepared.start_event_writer()
         heartbeat_task = asyncio.create_task(
             _heartbeat_loop(prepared.client, state, prepared.spec.heartbeat_s),
             name="pi-observer-heartbeat")
@@ -1685,8 +1811,10 @@ async def _run_prepared(prepared: PreparedPiObserver,
             state["status"] = return_value.get("status", "infra_failed")
             return_value.setdefault("session_rotations", state["session_rotations"])
             return_value.setdefault("event_cursor", int(state.get("event_cursor", 0)))
-            _save_event_cursor(prepared.paths.cursor_path,
-                               int(state.get("event_cursor", 0)))
+            _save_cursors(prepared.paths.cursor_path,
+                          int(state.get("event_cursor", 0)),
+                          int(state.get("read_cursor", 0)))
+            await prepared.flush_events()
             await _pi._deliver_finished(prepared.client, return_value, real_stdout,
                                         runner_token=prepared.environment.token)
             return 0
@@ -1708,8 +1836,13 @@ async def _run_prepared(prepared: PreparedPiObserver,
         prepared.proxy.set_allowed_peer_pid(None)
         prepared.bridge.set_allowed_peer_pid(None)
         try:
-            _save_event_cursor(prepared.paths.cursor_path,
-                               int(state.get("event_cursor", 0)))
+            await prepared.flush_events(timeout_s=5.0)
+        except Exception:
+            pass
+        try:
+            _save_cursors(prepared.paths.cursor_path,
+                          int(state.get("event_cursor", 0)),
+                          int(state.get("read_cursor", 0)))
         except Exception:
             pass
         try:

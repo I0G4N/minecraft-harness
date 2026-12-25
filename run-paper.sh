@@ -607,15 +607,18 @@ wait_world() {
 }
 
 wait_server_ready() {
-  local world log deadline
+  local world log deadline started_epoch
   world="$(resolve_world_path)"
   log="$(dirname "$world")/logs/latest.log"
+  started_epoch="$(date +%s)"
   deadline=$((SECONDS + STACK_START_TIMEOUT_S))
   while [ "$SECONDS" -lt "$deadline" ]; do
     if "$CTR_BIN" exec "$SERVER_CONTAINER" timeout 3 harness-control ready >/dev/null 2>&1; then
       return 0
     fi
-    if [ -f "$log" ] && grep -q 'Done (' "$log" 2>/dev/null; then
+    if [ -f "$log" ] \
+       && [ "$(stat -c %Y "$log" 2>/dev/null || echo 0)" -ge "$started_epoch" ] \
+       && grep -q 'Done (' "$log" 2>/dev/null; then
       return 0
     fi
     if ! "$CTR_BIN" inspect -f '{{.State.Running}}' "$SERVER_CONTAINER" 2>/dev/null | grep -q true; then

@@ -502,3 +502,41 @@ test('vehicle exemption prevents physics_stalled and speculative simulatePlayer 
   assert.equal(repeated, 0);
   assert.equal(guard.stats().consecutive, 0);
 });
+
+test('real Mineflayer accessor bot.controlState guards live ticks on tick 1+ while bypassing speculative pathfinder', () => {
+  const bot = makeBot();
+  const privateControl = { forward: false, back: false, left: false, right: false, jump: false, sprint: false, sneak: false };
+  bot.controlState = {};
+  for (const key of Object.keys(privateControl)) {
+    Object.defineProperty(bot.controlState, key, {
+      enumerable: true,
+      get() { return privateControl[key]; },
+      set(v) { privateControl[key] = v; },
+    });
+  }
+  const prevented = [];
+  const guard = installPhysicsGuard(bot, { onPrevented: p => prevented.push(p) });
+  try {
+    // Speculative call BEFORE tick 1 (distinct control, never calls .apply(bot)) -> bypassed.
+    bot.__nextState = () => badState(bot);
+    bot.physics.simulatePlayer({ control: { ...privateControl, forward: true } }, {});
+    assert.equal(prevented.length, 0);
+
+    // Live tick 1 (Mineflayer passes privateControl and calls .apply(bot)) -> repaired BEFORE apply & learns liveControlRef.
+    const out1 = bot.physics.simulatePlayer({ control: privateControl }, {});
+    out1.apply(bot);
+    assert.equal(prevented.length, 1);
+    assert.ok(finiteTriple(bot.entity.position));
+
+    // Speculative call AFTER tick 1 -> bypassed.
+    bot.physics.simulatePlayer({ control: { ...privateControl, jump: true } }, {});
+    assert.equal(prevented.length, 1);
+
+    // Live tick 2 -> repaired immediately BEFORE return.
+    const out2 = bot.physics.simulatePlayer({ control: privateControl }, {});
+    assert.equal(prevented.length, 2);
+    assert.ok(finiteTriple(out2.pos));
+  } finally {
+    guard.uninstall();
+  }
+});

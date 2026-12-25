@@ -404,15 +404,12 @@ export function installPhysicsGuard(bot, options = {}) {
     }
   };
 
-  const guardSimulate = function guardedSimulatePlayer(input, world) {
-    const isSpeculative = Boolean(
-      input && typeof input === 'object' && input.control
-      && bot?.controlState && input.control !== bot.controlState
-    );
-    if (uninstalled || isDead() || isSpeculative) return originalSimulate.apply(this, [input, world]);
-    let before = null;
-    try { before = currentState(); } catch { before = null; }
-    const output = originalSimulate.apply(this, [input, world]);
+  const controlStateUsesAccessors = Boolean(
+    bot?.controlState && typeof Object.getOwnPropertyDescriptor(bot.controlState, 'forward')?.get === 'function'
+  );
+  let liveControlRef = null;
+
+  const inspectAndRepairSimulation = (input, output, before) => {
     try {
       const outputState = output && typeof output === 'object'
         ? {
@@ -484,6 +481,51 @@ export function installPhysicsGuard(bot, options = {}) {
       // Guard bookkeeping must never break the physics tick.
       return output;
     }
+  };
+
+  const guardSimulate = function guardedSimulatePlayer(input, world) {
+    if (uninstalled || isDead()) return originalSimulate.apply(this, [input, world]);
+    // In real Mineflayer, bot.controlState is a getter/setter wrapper over a
+    // private closure controlState passed to simulatePlayer(...).apply(bot), so
+    // `input.control !== bot.controlState` is ALWAYS true on live ticks.
+    // Learn the live private controlState reference on the first .apply(bot)
+    // call so real ticks are always guarded while speculative pathfinder calls
+    // (distinct simulationControl objects that never call .apply(bot)) stay bypassed.
+    if (controlStateUsesAccessors) {
+      if (liveControlRef !== null) {
+        const isSpeculative = Boolean(input && typeof input === 'object' && input.control && input.control !== liveControlRef);
+        if (isSpeculative) return originalSimulate.apply(this, [input, world]);
+        let before = null;
+        try { before = currentState(); } catch { before = null; }
+        const output = originalSimulate.apply(this, [input, world]);
+        return inspectAndRepairSimulation(input, output, before);
+      }
+      let before = null;
+      try { before = currentState(); } catch { before = null; }
+      const output = originalSimulate.apply(this, [input, world]);
+      if (output && typeof output.apply === 'function') {
+        const origApply = output.apply;
+        output.apply = function guardedApply(target) {
+          if (target === bot) {
+            if (input && typeof input === 'object' && input.control) {
+              liveControlRef = input.control;
+            }
+            inspectAndRepairSimulation(input, output, before);
+          }
+          return origApply.call(this, target);
+        };
+      }
+      return output;
+    }
+    const isSpeculative = Boolean(
+      input && typeof input === 'object' && input.control
+      && bot?.controlState && input.control !== bot.controlState
+    );
+    if (isSpeculative) return originalSimulate.apply(this, [input, world]);
+    let before = null;
+    try { before = currentState(); } catch { before = null; }
+    const output = originalSimulate.apply(this, [input, world]);
+    return inspectAndRepairSimulation(input, output, before);
   };
 
   const onPhysicsTick = () => {

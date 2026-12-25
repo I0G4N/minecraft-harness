@@ -399,6 +399,39 @@ class RenderProgramTextTests(unittest.TestCase):
             self.assertIn("module.exports = { ok: true, url, sub }", bundled)
             self.assertIn("from-sub", bundled)
 
+    def test_bundle_local_requires_ignores_strings_regexes_supports_private_and_preserves_lines(self):
+        from minecraft_harness.program_cli import bundle_local_requires
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_home = root / "home"
+            priv_dir = fake_home / "memory" / "private"
+            priv_dir.mkdir(parents=True)
+            (priv_dir / "util.js").write_text(
+                "\n".join(["// pad"] * 40 + ["module.exports = { answer: 42 };"]) + "\n",
+                encoding="utf-8",
+            )
+            entry = root / "main.js"
+            # String literal and regex literal containing quote + require must be ignored.
+            only_fake = (
+                "const r = /'/;\n"
+                "console.log(\"use require('./does-not-exist.js')\");\n"
+                "return 1;\n"
+            )
+            self.assertEqual(bundle_local_requires(only_fake, entry), only_fake)
+
+            # ~/memory/private/ helper bundles and keeps entry line 1 at line 2 (+1 constant offset).
+            with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                src = (
+                    "const u = require('~/memory/private/util.js');\n"
+                    "const msg = \"require('./missing.js')\";\n"
+                    "return u.answer;\n"
+                )
+                bundled = bundle_local_requires(src, entry)
+            self.assertIn("answer: 42", bundled)
+            lines = bundled.splitlines()
+            self.assertEqual(lines[1], "const u = require('~/memory/private/util.js');")
+
     def test_workspaces_documentation_recovers_case_insensitive_readme_and_doc_api(self):
         from minecraft_harness.workspaces import WorkspaceProvisioner
 

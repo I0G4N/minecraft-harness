@@ -129,6 +129,12 @@ class WebTools:
             async with asyncio.timeout(self.timeout_s):
                 async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=False, trust_env=False) as client:
                     async with client.stream(method, url, **kwargs) as response:
+                        if response.status_code in {301, 302, 303, 307, 308}:
+                            return {
+                                "status": "redirect",
+                                "http_status": response.status_code,
+                                "location": response.headers.get("location", ""),
+                            }
                         if response.status_code >= 300:
                             return {"status": "unavailable", "http_status": response.status_code}
                         data = bytearray()
@@ -161,6 +167,13 @@ class WebTools:
                         "reason": "web call budget exhausted"}
             payload = {"query": query, "count": self.count, "need_content": self.need_content}
             document = await self._official(url, payload, self.api_key_env, "deepseek-search")
+            if document.get("status") == "oversize" and self.need_content:
+                # Verbose need_content payloads can exceed max_response_bytes and
+                # return half-JSON; retry once with snippets-only so search succeeds.
+                fallback_payload = {"query": query, "count": self.count, "need_content": False}
+                fallback_doc = await self._official(url, fallback_payload, self.api_key_env, "deepseek-search")
+                if fallback_doc.get("status") not in {"unavailable", "oversize"}:
+                    document = fallback_doc
             if document.get("status") in {"unavailable", "oversize"}:
                 return document
             results = document.get("results")
@@ -231,8 +244,40 @@ class WebTools:
                     "reason": "web call budget exhausted"}
         # Use the already-validated address, retaining Host and TLS SNI. A second
         # DNS resolution must not rebind the request to a private destination.
-        address = addresses[0][4][0]
-        authority = f"[{address}]" if ":" in address else address
-        pinned = parsed._replace(netloc=authority).geturl()
-        return {**await self._read("GET", pinned, headers={"host": parsed.hostname},
-                                 extensions={"sni_hostname": parsed.hostname}), "source": url}
+        # Safely follow up to 3 allowlisted public HTTPS redirects, re-validating
+        # host allowlist and public IP at every hop.
+        from urllib.parse import urljoin
+        current_url = url
+        current_parsed = parsed
+        current_addresses = addresses
+        for _hop in range(4):
+            address = current_addresses[0][4][0]
+            authority = f"[{address}]" if ":" in address else address
+            pinned = current_parsed._replace(netloc=authority).geturl()
+            res = await self._read("GET", pinned, headers={"host": current_parsed.hostname},
+                                   extensions={"sni_hostname": current_parsed.hostname})
+            if res.get("status") != "redirect":
+                return {**res, "source": current_url}
+            location = str(res.get("location") or "").strip()
+            if not location or _hop == 3:
+                return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
+            next_url = urljoin(current_url, location)
+            if len(next_url) > 4096:
+                return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
+            next_parsed = urlsplit(next_url)
+            if (next_parsed.scheme != "https" or not next_parsed.hostname
+                    or next_parsed.username or next_parsed.password
+                    or next_parsed.fragment or next_parsed.port not in (None, 443)
+                    or next_parsed.hostname.lower() not in self.allowed_hosts):
+                return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
+            try:
+                next_addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+                    next_parsed.hostname, 443, type=socket.SOCK_STREAM), self.timeout_s)
+            except (OSError, TimeoutError):
+                return {"status": "unavailable", "source": next_url, "error": "Reference hostname could not be resolved"}
+            if not next_addresses or any(not self._is_public_ip(item[4][0]) for item in next_addresses):
+                raise PermissionError("Private or local fetch destinations are forbidden")
+            current_url = next_url
+            current_parsed = next_parsed
+            current_addresses = next_addresses
+        return {"status": "unavailable", "source": current_url}

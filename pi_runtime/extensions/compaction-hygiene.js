@@ -17,7 +17,10 @@ import path from "node:path";
 export const MAX_PREVIOUS_SUMMARY_CHARS = 14000;
 export const HEAD_KEEP_CHARS = 5000;
 export const TAIL_KEEP_CHARS = 8500;
-export const REASONING_PRUNE_STRIDE = 20;
+// Default 0: prune stale thinking ONLY at compaction boundaries (zero KV-cache
+// penalty) and never retroactively mutate mid-epoch reasoning_content (which
+// busts prefix KV cache and violates DeepSeek intra-user-turn interleaved CoT).
+export const REASONING_PRUNE_STRIDE = 0;
 export const KEEP_RECENT_REASONING_TURNS = 4;
 export const MAX_READ_FILES = 16;
 export const MAX_MODIFIED_FILES = 24;
@@ -517,9 +520,7 @@ function sanitizePreviousSummary(preparation, { telemetryBlock = "" } = {}) {
 		return updated.length;
 	}
 	if (cleaned.length > MAX_PREVIOUS_SUMMARY_CHARS) {
-		const head = cleaned.slice(0, HEAD_KEEP_CHARS).trimEnd();
-		const tail = cleaned.slice(-TAIL_KEEP_CHARS).trimStart();
-		cleaned = `${head}${OMITTED_BANNER}${tail}`;
+		cleaned = boundPreviousSummary(cleaned, MAX_PREVIOUS_SUMMARY_CHARS);
 	}
 	const updated = willSummarizeHistory
 		? [cleaned, telemetryBlock, HYGIENE_INSTRUCTION].filter(Boolean).join("\n\n")
@@ -759,6 +760,44 @@ export function buildStructuredCompactionPrompt(conversationText, previousSummar
 	return sections.join("\n\n");
 }
 
+function boundPreviousSummary(cleanedPrev, maxChars = MAX_PREVIOUS_SUMMARY_CHARS) {
+	if (typeof cleanedPrev !== "string" || cleanedPrev.length <= maxChars) {
+		return cleanedPrev || "";
+	}
+	// Preserve all 5 structured sections proportionally rather than head+tail
+	// slicing out middle sections (Permanent Lessons & Reusable Helpers).
+	const headingRe = /^## \(\d+\) [^\n]+$/gm;
+	const matches = [...cleanedPrev.matchAll(headingRe)];
+	if (matches.length >= 3) {
+		const sections = [];
+		const preamble = cleanedPrev.slice(0, matches[0].index).trim();
+		for (let i = 0; i < matches.length; i += 1) {
+			const start = matches[i].index;
+			const end = i + 1 < matches.length ? matches[i + 1].index : cleanedPrev.length;
+			sections.push(cleanedPrev.slice(start, end).trim());
+		}
+		const sep = "\n\n";
+		const preambleBudget = preamble ? Math.min(preamble.length, 600) : 0;
+		const overhead = sep.length * sections.length + (preambleBudget ? preambleBudget + sep.length : 0);
+		const remainingBudget = Math.max(500, maxChars - overhead);
+		const perSectionFloor = Math.floor(remainingBudget / sections.length);
+		const trimmed = sections.map((sec) => {
+			if (sec.length <= perSectionFloor) return sec;
+			const firstNl = sec.indexOf("\n");
+			const header = firstNl >= 0 ? sec.slice(0, firstNl + 1) : "";
+			const body = firstNl >= 0 ? sec.slice(firstNl + 1) : sec;
+			const note = "\n[... section trimmed ...]";
+			const allow = Math.max(80, perSectionFloor - header.length - note.length);
+			return `${header}${body.slice(0, allow).trimEnd()}${note}`;
+		});
+		const parts = preambleBudget ? [preamble.slice(0, preambleBudget), ...trimmed] : trimmed;
+		const joined = parts.join(sep);
+		if (joined.length <= maxChars) return joined;
+		return joined.slice(0, maxChars);
+	}
+	return `${cleanedPrev.slice(0, HEAD_KEEP_CHARS).trimEnd()}${OMITTED_BANNER}${cleanedPrev.slice(-TAIL_KEEP_CHARS).trimStart()}`;
+}
+
 export async function runStructuredCompaction({
 	preparation,
 	model,
@@ -799,9 +838,7 @@ export async function runStructuredCompaction({
 	}
 
 	const cleanedPrev = stripSummaryMarkers(preparation.previousSummary);
-	const boundedPrev = cleanedPrev.length > MAX_PREVIOUS_SUMMARY_CHARS
-		? `${cleanedPrev.slice(0, HEAD_KEEP_CHARS).trimEnd()}${OMITTED_BANNER}${cleanedPrev.slice(-TAIL_KEEP_CHARS).trimStart()}`
-		: cleanedPrev;
+	const boundedPrev = boundPreviousSummary(cleanedPrev, MAX_PREVIOUS_SUMMARY_CHARS);
 
 	const llmMessages = convertFn(allMessages);
 	const conversationText = serializeFn(llmMessages);
@@ -916,6 +953,8 @@ export function registerCompactionHygiene(
 		return undefined;
 	});
 
+	let consecutiveStructuredFailures = 0;
+
 	pi.on("session_before_compact", (event) => {
 		if (!event || !event.preparation) {
 			return undefined;
@@ -941,12 +980,19 @@ export function registerCompactionHygiene(
 						serializeConversationFn: compactionClient.serializeConversation ?? null,
 					});
 					if (compaction) {
+						consecutiveStructuredFailures = 0;
 						return { compaction };
 					}
 				} catch {
 					if (event.signal?.aborted) {
 						throw new Error("Compaction aborted");
 					}
+				}
+				consecutiveStructuredFailures += 1;
+				// Avoid double-call fallback compaction storms when the provider/proxy
+				// is repeatedly failing compaction calls.
+				if (consecutiveStructuredFailures >= 2) {
+					return { cancel: true };
 				}
 				const prep = event.preparation;
 				if (

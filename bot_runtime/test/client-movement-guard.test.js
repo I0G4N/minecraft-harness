@@ -335,4 +335,38 @@ test('installChatAntiKickGuard paces bursts verbatim in FIFO order without excee
   assert.equal(bot.chat, original);
   assert.equal(offGuard.stats().installed, false);
   offGuard.uninstall();
+
+  // Delayed flush runs via runRaw and catches closed-scope errors instead of throwing uncaught.
+  let rawRuns = 0;
+  let delayedSent = 0;
+  const timers2 = new Map();
+  let tId2 = 0;
+  let now2 = 0;
+  const bot2 = {
+    chat(msg) {
+      if (msg === 'throw-on-flush') throw new Error('Execution has ended');
+      delayedSent += 1;
+    },
+  };
+  const guard2 = installChatAntiKickGuard(bot2, {
+    maxCounter: 40,
+    now: () => now2,
+    setTimer: (fn, ms) => { const id = ++tId2; timers2.set(id, { fn, at: now2 + ms }); return id; },
+    clearTimer: (id) => timers2.delete(id),
+    runRaw: (fn) => { rawRuns += 1; return fn(); },
+  });
+  bot2.chat('m1');
+  bot2.chat('m2');
+  bot2.chat('throw-on-flush');
+  bot2.chat('m4');
+  assert.equal(delayedSent, 2);
+  while (timers2.size > 0) {
+    const [id, entry] = [...timers2.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    timers2.delete(id);
+    now2 = entry.at;
+    assert.doesNotThrow(() => entry.fn());
+  }
+  assert.equal(rawRuns, 2);
+  assert.equal(delayedSent, 3);
+  guard2.uninstall();
 });

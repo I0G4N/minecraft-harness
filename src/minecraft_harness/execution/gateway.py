@@ -801,11 +801,47 @@ class ExecutionGateway:
             self.sessions[agent] = result
 
     async def resume_sessions(self):
-        results = await asyncio.gather(*(self._request("POST", f"/v1/sessions/{agent}/resume?" + urlencode({"session_id": self.sessions[agent]["session_id"]}), {}, agent) for agent in self.agent_ids))
-        for agent, result in zip(self.agent_ids, results):
-            self._check(result, self.sessions[agent])
-            self.sessions[agent] = result
+        active = [agent for agent in self.agent_ids if agent in self.sessions]
+        if active:
+            results = await asyncio.gather(*(self._request("POST", f"/v1/sessions/{agent}/resume?" + urlencode({"session_id": self.sessions[agent]["session_id"]}), {}, agent) for agent in active))
+            for agent, result in zip(active, results):
+                self._check(result, self.sessions[agent])
+                self.sessions[agent] = result
         self.control_paused.clear()
+
+    async def close_agent_session(self, agent_id: str, reason: str = "agent_isolated") -> bool:
+        """Best-effort disconnect a single isolated/degraded player's bot session so it does not stand AFK in-world."""
+        session = self.sessions.get(agent_id)
+        if not session or agent_id in self.fencing:
+            return False
+        self.fencing.add(agent_id)
+        try:
+            async with self.event_locks[agent_id]:
+                session = self.sessions.get(agent_id)
+                if not session:
+                    return False
+                try:
+                    await self._drain(agent_id, session, max_pages=2)
+                except Exception:
+                    pass
+                try:
+                    await self._request(
+                        "DELETE",
+                        f"/v1/sessions/{agent_id}?" + urlencode({"session_id": session["session_id"]}),
+                        agent_id=agent_id,
+                        timeout=15.0,
+                    )
+                except Exception:
+                    pass
+                self.sessions.pop(agent_id, None)
+                self.control_paused.discard(agent_id)
+                try:
+                    await self._settle(agent_id, session, reason)
+                except Exception:
+                    pass
+                return True
+        finally:
+            self.fencing.discard(agent_id)
 
     def announce_restored(self, rollback=False, **lineage):
         event = {"kind": "world_restored", "world_epoch": self.world_epoch, "runtime_epoch": 0,

@@ -79,10 +79,11 @@ class ServerControl:
             raise RuntimeError("world freeze requires server.managed_container; reasoning-only pause is available")
         total = float(timeout_s or self.timeout_s)
         deadline = time.monotonic() + total
-        # Always reserve a bounded slice for the final state inspection so a
-        # completed container stop is not falsely rejected by an exhausted clock.
+        # Reserve both final state inspection and adequate docker/podman stop
+        # grace so a slow save-all flush cannot starve `stop --time` to 1s.
         inspect_reserve = min(5.0, max(0.5, total * 0.15))
-        save_budget = max(0.5, total - inspect_reserve - min(2.0, total * 0.25))
+        stop_reserve = min(45.0, max(2.0, total * 0.45))
+        save_budget = max(0.5, total - inspect_reserve - stop_reserve)
         await self.save(timeout_s=min(save_budget, max(0.001, deadline - time.monotonic())))
         remaining = deadline - time.monotonic()
         if remaining <= 0:

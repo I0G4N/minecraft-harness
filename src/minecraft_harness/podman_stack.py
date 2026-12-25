@@ -572,6 +572,7 @@ def stack_up(
         server_cmd = [
             resolved_engine.binary, "run", "-d",
             "--name", server_name,
+            "--restart", "on-failure:5",
             "--label", f"com.docker.compose.project={project_name}",
             "--label", "com.docker.compose.service=server",
             *resolved_engine.user_args(os.getuid(), os.getgid()),
@@ -627,6 +628,7 @@ def stack_up(
             identity_cmd = [
                 resolved_engine.binary, "run", "-d",
                 "--name", identity_name,
+                "--restart", "on-failure:5",
                 "--label", f"com.docker.compose.project={project_name}",
                 "--label", f"com.docker.compose.service=identity{index}",
                 *resolved_engine.readonly_args(),
@@ -721,6 +723,7 @@ def stack_up(
                 bot_cmd = [
                     resolved_engine.binary, "run", "-d",
                     "--name", bot_name,
+                    "--restart", "on-failure:5",
                     "--label", f"com.docker.compose.project={project_name}",
                     "--label", f"com.docker.compose.service=bot{index}",
                     "--user", "1000:1000",

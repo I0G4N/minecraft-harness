@@ -279,12 +279,36 @@ class Budget:
                 updated["calls"] += 1
                 updated["pending"][request_id] = {"agent_id": agent_id, "reserved_cost": reservation, "purpose": purpose, "role": role}
                 try:
-                    self.recorder.state_event("budget", updated, "model_admitted", {"reservation_id": request_id, "purpose": purpose, "role": role}, actor_id=agent_id)
+                    await self._persist_state_event(
+                        "budget", updated, "model_admitted",
+                        {"reservation_id": request_id, "purpose": purpose, "role": role},
+                        actor_id=agent_id,
+                    )
                 except Exception:
                     self.stopped = True
                     raise
                 self.state = updated
                 return request_id
+
+    async def _persist_state_event(self, key, state, kind, payload, *, actor_id=None):
+        """Persist budget state_event off the event loop with bounded SQLite lock retries."""
+        import sqlite3
+        last_exc = None
+        for attempt in range(4):
+            try:
+                await asyncio.to_thread(
+                    self.recorder.state_event, key, state, kind, payload, actor_id=actor_id
+                )
+                return
+            except sqlite3.OperationalError as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 3:
+                    await asyncio.sleep(0.05 * (2 ** attempt))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
 
     async def settle(self, reservation_id, usage):
         async with self.lock:
@@ -334,10 +358,14 @@ class Budget:
                 if native_web_calls > 0:
                     updated["web_calls"] = int(updated.get("web_calls", 0) or 0) + native_web_calls
                 try:
-                    self.recorder.state_event("budget", updated, "model_usage", {"reservation_id": reservation_id,
-                        "usage": usage, "normalized_usage": normalized, "cost": estimated,
-                        "conservative_cost_usd": conservative,
-                        "purpose": pending.get("purpose", "agent_decision"), "role": pending.get("role", "player"), "budget": updated}, actor_id=pending["agent_id"])
+                    await self._persist_state_event(
+                        "budget", updated, "model_usage",
+                        {"reservation_id": reservation_id,
+                         "usage": usage, "normalized_usage": normalized, "cost": estimated,
+                         "conservative_cost_usd": conservative,
+                         "purpose": pending.get("purpose", "agent_decision"), "role": pending.get("role", "player"), "budget": updated},
+                        actor_id=pending["agent_id"],
+                    )
                 except Exception:
                     self.stopped = True
                     raise

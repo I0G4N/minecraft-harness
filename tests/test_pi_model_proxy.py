@@ -1477,7 +1477,7 @@ class ServerToolsTests(unittest.TestCase):
     def test_compaction_model_error_records_compaction_purpose_and_bounded_pool_limits(self):
         from minecraft_harness.pi_model_proxy import _HTTP_POOL_LIMITS
 
-        self.assertEqual(_HTTP_POOL_LIMITS.max_keepalive_connections, 4)
+        self.assertEqual(_HTTP_POOL_LIMITS.max_keepalive_connections, 8)
         client = httpx.Client(trust_env=False, timeout=10.0)
         self.addCleanup(client.close)
         proxy = self.proxy(extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "high"})

@@ -3351,13 +3351,23 @@ class RunnerManager:
                 return {**outcome, "agent_id": outcome.get("agent_id", agent)}
             if self.closing:
                 return {"agent_id": agent, "status": "stopped", "returncode": returncode}
+            # Track crashes shortly after `runner.ready` (<60s uptime) separately
+            # so flapping containers cannot bypass `restart_limit` even though
+            # `attempts` resets once startup reaches `runner.ready`.
+            started_at = state.get("ready_at")
+            if isinstance(started_at, (int, float)) and (time.monotonic() - started_at) >= 60.0:
+                state["rapid_crashes"] = 0
+            else:
+                state["rapid_crashes"] = int(state.get("rapid_crashes", 0) or 0) + 1
             state["attempts"] += 1
             self._record("runner_crashed", {"agent_id": agent, "pid": process.pid,
                                            "returncode": returncode,
-                                           "attempt": state["attempts"]})
-            if state["attempts"] > self.restart_limit:
+                                           "attempt": state["attempts"],
+                                           "rapid_crashes": state["rapid_crashes"]})
+            if state["attempts"] > self.restart_limit or state["rapid_crashes"] > self.restart_limit:
                 self._record("runner_restart_exhausted", {"agent_id": agent,
-                                                          "attempts": state["attempts"]})
+                                                          "attempts": state["attempts"],
+                                                          "rapid_crashes": state["rapid_crashes"]})
                 return {"agent_id": agent, "status": "infra_failed",
                         "error": f"runner exceeded {self.restart_limit} restarts"}
             state["process"] = None
@@ -3420,8 +3430,10 @@ class RunnerManager:
             exit_task.cancel()
             await asyncio.gather(exit_task, return_exceptions=True)
             # The configured restart limit is a consecutive-failure bound, not a
-            # lifetime crash quota for a 54-hour run.
+            # lifetime crash quota for a 54-hour run; rapid post-ready crashes
+            # are separately bounded via `rapid_crashes` in `_monitor`.
             state["attempts"] = 0
+            state["ready_at"] = time.monotonic()
             state["last_heartbeat"] = time.monotonic()
             old_hb = state.get("heartbeat_task")
             if old_hb is not None and not old_hb.done():

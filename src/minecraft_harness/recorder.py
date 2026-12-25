@@ -184,33 +184,44 @@ class Recorder:
             data = data.encode('utf-8')
         digest = hashlib.sha256(data).hexdigest()
         target = self.artifact_dir / digest
+        # Verify already-published content-addressed artifacts outside self.lock
+        # so large SHA-256 disk re-reads never stall SQLite event writers.
+        if target.exists():
+            if target.is_symlink() or self._file_digest(target)!=digest:
+                raise ValueError('artifact integrity violation')
+            return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
         with self.lock:
-            if target.exists():
-                if target.is_symlink() or self._file_digest(target)!=digest:
-                    raise ValueError('artifact integrity violation')
-                return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
             if self.artifact_bytes+len(data)>self.limits.get('max_artifact_bytes',16*1024**3):
                 raise StorageLimitError('artifact quota exhausted')
             if shutil.disk_usage(self.run_dir).free-len(data)<self.limits.get('min_free_disk_bytes',256*1024**2):
                 raise StorageLimitError('disk reserve would be exhausted')
         descriptor, temporary = tempfile.mkstemp(prefix='.pending-',dir=self.artifact_dir)
+        published = False
         try:
             with os.fdopen(descriptor,'wb') as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            already_exists = False
             with self.lock:
                 if target.exists():
-                    if target.is_symlink() or self._file_digest(target)!=digest:
-                        raise ValueError('artifact integrity violation')
-                    return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
-                if self.artifact_bytes+len(data)>self.limits.get('max_artifact_bytes',16*1024**3):
-                    raise StorageLimitError('artifact quota exhausted')
-                if shutil.disk_usage(self.run_dir).free-len(data)<self.limits.get('min_free_disk_bytes',256*1024**2):
-                    raise StorageLimitError('disk reserve would be exhausted')
-                os.replace(temporary,target)
+                    already_exists = True
+                else:
+                    if self.artifact_bytes+len(data)>self.limits.get('max_artifact_bytes',16*1024**3):
+                        raise StorageLimitError('artifact quota exhausted')
+                    if shutil.disk_usage(self.run_dir).free-len(data)<self.limits.get('min_free_disk_bytes',256*1024**2):
+                        raise StorageLimitError('disk reserve would be exhausted')
+                    os.replace(temporary,target)
+                    self.artifact_bytes += len(data)
+                    published = True
+            if already_exists:
+                if target.is_symlink() or self._file_digest(target)!=digest:
+                    raise ValueError('artifact integrity violation')
+                return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
+            if published:
+                # fsync_directory runs after releasing self.lock so disk sync
+                # spikes do not block concurrent ledger reads/writes.
                 fsync_directory(self.artifact_dir)
-                self.artifact_bytes += len(data)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)

@@ -837,24 +837,29 @@ def create_dashboard(run_dir, port, status_reader, control_writer, *, display_pr
                     req_lines.append(f'{header}: {val}')
                 req_lines.extend(['', ''])
                 upstream.sendall('\r\n'.join(req_lines).encode('latin-1'))
-                sockets = [self.connection, upstream]
+                import selectors
+                sel = selectors.DefaultSelector()
+                sel.register(self.connection, selectors.EVENT_READ)
+                sel.register(upstream, selectors.EVENT_READ)
                 idle_rounds = 0
-                while True:
-                    readable, _, errored = select.select(sockets, [], sockets, 30.0)
-                    if errored:
-                        break
-                    if not readable:
-                        idle_rounds += 1
-                        if idle_rounds >= 4:
-                            break
-                        continue
-                    idle_rounds = 0
-                    for src in readable:
-                        dst = upstream if src is self.connection else self.connection
-                        chunk = src.recv(32768)
-                        if not chunk:
-                            return
-                        dst.sendall(chunk)
+                try:
+                    while True:
+                        events = sel.select(timeout=30.0)
+                        if not events:
+                            idle_rounds += 1
+                            if idle_rounds >= 4:
+                                break
+                            continue
+                        idle_rounds = 0
+                        for key, _mask in events:
+                            src = key.fileobj
+                            dst = upstream if src is self.connection else self.connection
+                            chunk = src.recv(32768)
+                            if not chunk:
+                                return
+                            dst.sendall(chunk)
+                finally:
+                    sel.close()
             except (OSError, BrokenPipeError, ConnectionResetError):
                 pass
             finally:

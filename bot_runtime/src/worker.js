@@ -220,24 +220,43 @@ function recordLog(level, message) {
 let currentScope;
 const jobs = new Map();
 const controlOwners = new Map();
+const timerOwners = new Map();
 let goalOwner = null;
+let digOwner = null;
+let inBackgroundCallback = 0;
 const runDeadline = performance.now() + (config.runDeadlineAt ? Math.max(0, config.runDeadlineAt - Date.now()) : config.remainingRunMs ?? 129600000);
-const makeScope = (id, jobId = null) => ({ id, jobId, actions: new Set(), timers: new Map(), listeners: [], closed: false, cancelled: false, functionDone: false, logCount: 0, logBytes: 0, logsSuppressed: 0, logsTruncated: 0, lastLogLevel: null, lastLogMessage: null, consecutiveSameLog: 0, repeatedLogCount: 0 });
-function cleanup(scope) {
-  scope.closed = true;
-  let controlsStopped = 0; let goalStopped = false;
-  // Scope ownership prevents a foreground return from stopping an explicitly
-  // registered task, or leaking its own controls merely because another task
-  // exists. Run native cleanup outside the now-closed scope.
+const makeScope = (id, jobId = null) => ({ id, jobId, actions: new Set(), timers: new Map(), abortControllers: new Set(), listeners: [], closed: false, cancelled: false, functionDone: false, logCount: 0, logBytes: 0, logsSuppressed: 0, logsTruncated: 0, lastLogLevel: null, lastLogMessage: null, consecutiveSameLog: 0, repeatedLogCount: 0 });
+function stopScopeMotion(scope) {
+  let controlsStopped = 0;
+  let goalStopped = false;
+  let diggingStopped = false;
   scopes.run(undefined, () => {
     for (const [name, owner] of controlOwners) if (owner === scope) {
       try { bot?.setControlState?.(name, false); controlsStopped++; } catch {}
       controlOwners.delete(name);
     }
     if (goalOwner === scope) { try { bot?.pathfinder?.setGoal(null); goalStopped = true; } catch {} goalOwner = null; }
+    if (digOwner === scope) { try { bot?.stopDigging?.(); diggingStopped = true; } catch {} digOwner = null; }
   });
+  return { controlsStopped, goalStopped, diggingStopped };
+}
+function cleanup(scope) {
+  scope.closed = true;
+  // Scope ownership prevents a foreground return from stopping an explicitly
+  // registered task, or leaking its own controls merely because another task
+  // exists. Run native cleanup outside the now-closed scope.
+  const { controlsStopped, goalStopped } = stopScopeMotion(scope);
   const summary = { logs_suppressed: scope.logsSuppressed, logs_truncated: scope.logsTruncated, log_bytes: scope.logBytes, timers_cleared: scope.timers.size, listeners_removed: scope.listeners.length, unfinished_actions: scope.actions.size, movement_controls_stopped: controlsStopped, pathfinder_goal_stopped: goalStopped };
-  for (const [handle, stop] of scope.timers) stop(handle);
+  for (const [handle, stop] of scope.timers) {
+    timerOwners.delete(handle);
+    stop(handle);
+  }
+  if (scope.abortControllers) {
+    for (const controller of scope.abortControllers) {
+      try { controller.abort(); } catch {}
+    }
+    scope.abortControllers.clear();
+  }
   for (const [emitter, event, listener] of scope.listeners) emitter.removeListener(event, listener);
   scope.timers.clear(); scope.listeners.length = 0; scope.actions.clear();
   return summary;
@@ -254,15 +273,25 @@ const errorValue = error => {
 };
 const CONSECUTIVE_LOG_COALESCE_AFTER = 3;
 const REPEATED_LOG_FLUSH_BATCH = 1000;
-function emitScopedLogLine(scope, level, message, argTruncated = false) {
+function emitScopedLogLine(scope, level, message, argTruncated = false, { priority = false } = {}) {
   if (!scope || scope.closed) return;
-  if (pendingSends >= 48 || scope.logCount >= (config.maxLogs ?? 128) || scope.logBytes >= (config.maxLogBytes ?? 262144)) { scope.logsSuppressed++; return; }
+  if (priority) {
+    if (pendingSends >= 60) { scope.logsSuppressed++; return; }
+  } else if (pendingSends >= 48 || scope.logCount >= (config.maxLogs ?? 128) || scope.logBytes >= (config.maxLogBytes ?? 262144)) {
+    scope.logsSuppressed++;
+    return;
+  }
   const text = String(message ?? '');
-  const limit = Math.min(16384, Math.max(0, (config.maxLogBytes ?? 262144) - scope.logBytes));
-  let bounded = Buffer.from(text).subarray(0, limit).toString('utf8');
-  while (Buffer.byteLength(bounded) > limit) bounded = bounded.slice(0, -1);
-  if (Buffer.byteLength(text) > limit || argTruncated) scope.logsTruncated++;
-  scope.logBytes += Buffer.byteLength(bounded); scope.logCount++;
+  const remaining = priority
+    ? 16384
+    : Math.min(16384, Math.max(0, (config.maxLogBytes ?? 262144) - scope.logBytes));
+  let bounded = Buffer.from(text).subarray(0, remaining).toString('utf8');
+  while (Buffer.byteLength(bounded) > remaining) bounded = bounded.slice(0, -1);
+  if (Buffer.byteLength(text) > remaining || argTruncated) scope.logsTruncated++;
+  if (!priority) {
+    scope.logBytes += Buffer.byteLength(bounded);
+    scope.logCount++;
+  }
   if (scope === currentScope) recordLog(level, bounded);
   send({ type: 'log', execution_id: scope.id, job_id: scope.jobId, level, message: bounded });
 }
@@ -288,6 +317,7 @@ function scopedLogger() {
     if (scope.completed && leftoverScopes.has(scope)) {
       const bgText = values.slice(0, 32).map(value => typeof value === 'string' ? value.slice(0, 240) : JSON.stringify(serialize(value, 240))).join(' ');
       recordBackgroundLog(bgText);
+      return;
     }
     const text = values.slice(0, 32).map(value => typeof value === 'string' ? value.slice(0, 16384) : JSON.stringify(serialize(value, 4096))).join(' ');
     if (scope.lastLogLevel === level && scope.lastLogMessage === text) {
@@ -409,9 +439,14 @@ function instrumentMethod(target, name) {
     if (target === bot && name === 'setControlState') {
       if (args[1]) controlOwners.set(args[0], scope); else controlOwners.delete(args[0]);
     } else if (target === bot && name === 'clearControlStates') controlOwners.clear();
+    else if (target === bot && name === 'dig') digOwner = scope;
+    else if (target === bot && name === 'stopDigging') digOwner = null;
     else if (target === bot?.pathfinder && name === 'setGoal') goalOwner = args[0] ? scope : null;
     const result = original.apply(this, args);
     if (result && typeof result.then === 'function') {
+      if (target === bot && name === 'dig') {
+        Promise.resolve(result).finally(() => { if (digOwner === scope) digOwner = null; });
+      }
       Promise.resolve(result).then(value => {
         if (value && typeof value === 'object') for (const method of containerMethods) instrumentMethod(value, method);
       }, () => {});
@@ -441,7 +476,18 @@ function instrumentEmitter(target) {
       if (scope?.closed) throw new Error('Execution has ended');
       if (!scope) return original.call(this, event, listener);
       const wrapped = (...args) => scopes.run(scope, () => {
-        if (!scope.closed) return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
+        if (scope.closed) return undefined;
+        const isBackground = Boolean(scope.completed && leftoverScopes.has(scope));
+        if (!isBackground) return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
+        inBackgroundCallback += 1;
+        try {
+          return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
+        } catch (err) {
+          recordBackgroundLog(`[listener:${String(event)} error] ${safeString(err?.message ?? err).slice(0, 200)}`);
+          return undefined;
+        } finally {
+          inBackgroundCallback -= 1;
+        }
       });
       // Register once explicitly to avoid registering wrapper internals twice.
       if (method.includes('Once') || method === 'once') {
@@ -830,6 +876,8 @@ function makeAgentFacingBot(getReal) {
       if (prop === 'entity') return entityView(real.entity);
       if (prop === 'entities') return entitiesView(real.entities);
       if (prop === 'players') return playersView(real.players);
+      if (prop === 'player') return playerView(real.player);
+      if (prop === 'vehicle') return entityView(real.vehicle);
       if (prop === 'physics') return readOnlyPhysicsView(real.physics);
       if (prop === 'removeAllListeners') return (event) => {
         const allScopes = new Set([...leftoverScopes, ...jobs.values()]);
@@ -855,13 +903,14 @@ function makeAgentFacingBot(getReal) {
         real.awaitMessage(...args.map(toHostRegExp))
       );
       if (prop === 'findPlayer' && typeof real.findPlayer === 'function') return (filter) => {
-        const normalized = typeof filter === 'function' ? p => filter(playerView(p)) : toHostRegExp(filter);
-        return playerView(real.findPlayer(normalized));
+        const normalized = typeof filter === 'function' ? e => filter(entityView(e)) : toHostRegExp(filter);
+        const found = real.findPlayer(normalized);
+        return Array.isArray(found) ? found.map(entityView) : entityView(found);
       };
       if (prop === 'findPlayers' && typeof real.findPlayers === 'function') return (filter) => {
-        const normalized = typeof filter === 'function' ? p => filter(playerView(p)) : toHostRegExp(filter);
+        const normalized = typeof filter === 'function' ? e => filter(entityView(e)) : toHostRegExp(filter);
         const found = real.findPlayers(normalized);
-        return Array.isArray(found) ? found.map(playerView) : found;
+        return Array.isArray(found) ? found.map(entityView) : found;
       };
       if (prop === 'nearestEntity') return (match) => {
         if (typeof real.nearestEntity !== 'function') return undefined;
@@ -883,7 +932,7 @@ function makeAgentFacingBot(getReal) {
         return real.lookAt(point, force);
       };
       if (prop === 'chat' && typeof real.chat === 'function') return (message) => {
-        const text = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
+        const text = String(message ?? '').replace(/[\r\n\t\x00-\x1f\x7f\u00a7]+/g, ' ').trim();
         if (!text) return;
         if (text.length > MAX_OUTGOING_CHAT_CHARS) {
           const clipped = text.slice(0, MAX_OUTGOING_CHAT_CHARS - 3) + '...';
@@ -891,6 +940,18 @@ function makeAgentFacingBot(getReal) {
           return real.chat(clipped);
         }
         return real.chat(text);
+      };
+      if (prop === 'whisper' && typeof real.whisper === 'function') return (username, message) => {
+        const target = String(username ?? '').replace(/[\r\n\t\x00-\x1f\x7f\u00a7]+/g, '').trim();
+        const text = String(message ?? '').replace(/[\r\n\t\x00-\x1f\x7f\u00a7]+/g, ' ').trim();
+        if (!target || !text) return;
+        const maxMsg = Math.max(16, MAX_OUTGOING_CHAT_CHARS - target.length - 8);
+        if (text.length > maxMsg) {
+          const clipped = text.slice(0, maxMsg - 3) + '...';
+          chatWarnLogger.warn(`[chat] whisper clipped from ${text.length} to ${maxMsg} chars`);
+          return real.whisper(target, clipped);
+        }
+        return real.whisper(target, text);
       };
       if (prop === 'pathfinder' && real.pathfinder) {
         return getPathfinderProxy(real);
@@ -1231,6 +1292,12 @@ function installBot(client) {
       if (selfName && sender === selfName) return;
       enqueuePendingChat({ system: false, username: sender, message: text });
     });
+    addBotListener(client, 'whisper', (username, message) => {
+      const sender = String(username ?? '').slice(0, 64);
+      const text = String(message ?? '').slice(0, 4096);
+      if (selfName && sender === selfName) return;
+      enqueuePendingChat({ system: false, username: sender, message: `[whisper] ${text}` });
+    });
     addBotListener(client, 'messagestr', (message, messagePosition) => {
       if (messagePosition !== 'system' && messagePosition !== 'game_info') return;
       const text = String(message ?? '').replace(/\s+/g, ' ').trim().slice(0, 512);
@@ -1264,6 +1331,11 @@ function installBot(client) {
     try {
       chatGuard = installChatAntiKickGuard(client, {
         mode: attackGuardMode,
+        // Match identity-proxy.js allowChatRate (4 msgs / 1000ms) so paced
+        // bursts are queued instead of silently dropped on the wire, and run
+        // delayed flushes outside any closed execution AsyncLocalStorage scope.
+        maxCounter: 80,
+        runRaw: fn => scopes.run(undefined, fn),
         onDelayed: ({ total, delayMs, queued }) => {
           if (total !== 1 && total % 10 !== 0) return;
           stderrEvidence('CHAT_ANTI_KICK_PACED', { count: total, delay_ms: delayMs, queued, execution_id: currentScope?.id ?? null });
@@ -1428,13 +1500,19 @@ async function performSoftReset(reason, detail) {
   }
   pendingBackgroundLogs.length = 0;
   pendingBackgroundLogsDropped = 0;
+  const detailText = detail && typeof detail === 'object'
+    ? String(detail.detail || detail.message || detail.reason || '').replace(/\s+/g, ' ').trim().slice(0, 180)
+    : '';
+  const resetLabel = detailText && detailText !== String(reason ?? '')
+    ? `${String(reason ?? 'reset')}: ${detailText}`
+    : String(reason ?? 'reset');
   if (clearedTimers > 0 || clearedListeners > 0) {
     pendingRuntimeNotices.push(
-      `[runtime] Bot reconnected (${String(reason ?? 'reset')}); ${clearedTimers} background timer(s) and ${clearedListeners} listener(s) were cleared while globalThis values persisted.`
+      `[runtime] Bot reconnected (${resetLabel}); ${clearedTimers} background timer(s) and ${clearedListeners} listener(s) were cleared while globalThis values persisted.`
     );
   } else {
     pendingRuntimeNotices.push(
-      `[runtime] Bot reconnected (${String(reason ?? 'reset')}); prior connection listeners were cleared while globalThis values persisted.`
+      `[runtime] Bot reconnected (${resetLabel}); prior connection listeners were cleared while globalThis values persisted.`
     );
   }
   while (pendingRuntimeNotices.length > 4) pendingRuntimeNotices.shift();
@@ -1700,7 +1778,18 @@ function setupViewer() {
   }
   function viewerAllChunks() {
     try {
-      const columns = bot?.world?.columns || {};
+      if (typeof bot?.world?.getColumns === 'function') {
+        const entries = bot.world.getColumns();
+        if (Array.isArray(entries)) {
+          for (const entry of entries) {
+            if (!entry?.column || typeof entry.column.toJson !== 'function') continue;
+            if (!Number.isInteger(entry.chunkX) || !Number.isInteger(entry.chunkZ)) continue;
+            enqueueViewerChunkKey(entry.chunkX, entry.chunkZ);
+          }
+          return;
+        }
+      }
+      const columns = bot?.world?.async?.columns || bot?.world?.columns || {};
       for (const [key, column] of Object.entries(columns)) {
         if (!column || typeof column.toJson !== 'function') continue;
         const [x, z] = String(key).split(',').map(Number);
@@ -2133,6 +2222,14 @@ function snapshot() {
 }
 
 const timerAPI = {};
+function maybeReclaimLeftoverScope(scope) {
+  if (!scope || scope === currentScope || scope.closed) return;
+  if (!leftoverScopes.has(scope)) return;
+  if (!scope.actions.size && !scope.timers.size && !scope.listeners.length && (!scope.abortControllers || !scope.abortControllers.size)) {
+    scope.closed = true;
+    leftoverScopes.delete(scope);
+  }
+}
 for (const [name, start, stop] of [
   ['setTimeout', setTimeout, clearTimeout], ['setInterval', setInterval, clearInterval],
   ['setImmediate', setImmediate, clearImmediate],
@@ -2142,15 +2239,41 @@ for (const [name, start, stop] of [
     if (!scope || scope.closed) throw new Error('Timers require an active execution');
     let handle;
     handle = start((...values) => scopes.run(scope, () => {
-      if (name !== 'setInterval') scope.timers.delete(handle);
-      if (!scope.closed) trackPromise(scope, callback(...values));
+      if (name !== 'setInterval') {
+        scope.timers.delete(handle);
+        timerOwners.delete(handle);
+      }
+      if (scope.closed) return;
+      const isBackground = Boolean(scope.completed && leftoverScopes.has(scope));
+      if (!isBackground) {
+        trackPromise(scope, callback(...values));
+        return;
+      }
+      inBackgroundCallback += 1;
+      try {
+        trackPromise(scope, callback(...values));
+      } catch (err) {
+        recordBackgroundLog(`[timer error] ${safeString(err?.message ?? err).slice(0, 200)}`);
+      } finally {
+        inBackgroundCallback -= 1;
+        maybeReclaimLeftoverScope(scope);
+      }
     }), ...args);
     scope.timers.set(handle, stop);
+    timerOwners.set(handle, scope);
     return handle;
   };
 }
 for (const [name, stop] of [['clearTimeout', clearTimeout], ['clearInterval', clearInterval], ['clearImmediate', clearImmediate]]) {
-  timerAPI[name] = (handle) => { scopes.getStore()?.timers.delete(handle); stop(handle); };
+  timerAPI[name] = (handle) => {
+    const owner = timerOwners.get(handle) ?? scopes.getStore();
+    timerOwners.delete(handle);
+    if (owner) {
+      owner.timers.delete(handle);
+      maybeReclaimLeftoverScope(owner);
+    }
+    stop(handle);
+  };
 }
 
 const nodeGlobals = {
@@ -2196,7 +2319,6 @@ function resetSyncSpinGuard() {
   syncSpinResetQueued = false;
 }
 const mcWindowCheck = () => {
-  if (!currentScope) return;
   const active = scopes.getStore();
   if (!active) return;
   if (active.cancelled && config.paperSingleProgram === true) {
@@ -2205,7 +2327,13 @@ const mcWindowCheck = () => {
     error.code = 'ERR_EXECUTION_CANCELLED';
     throw error;
   }
-  if (active !== currentScope || active.aborted) return;
+  if (active.aborted && config.paperSingleProgram === true && !inBackgroundCallback) {
+    const error = new Error('Program exceeded its deadline inside a loop');
+    error.name = 'TimeoutError';
+    error.code = 'ERR_EXECUTION_DEADLINE';
+    throw error;
+  }
+  if (!currentScope || active !== currentScope || active.aborted) return;
   const now = performance.now();
   if (active.checkDeadline && now > active.checkDeadline) {
     const error = new Error('Program exceeded its deadline inside a loop');
@@ -2283,11 +2411,80 @@ const requireAllowed = (name) => {
   const loaded = nativeRequire(name);
   if (name === 'fs' || name === 'node:fs') return readOnlyFs(loaded);
   if (name === 'fs/promises' || name === 'node:fs/promises') return readOnlyFs(loaded);
+  if (name === 'timers' || name === 'node:timers') {
+    return { ...loaded, ...timerAPI, promises: wrapTimersPromises(loaded.promises) };
+  }
+  if (name === 'timers/promises' || name === 'node:timers/promises') {
+    return wrapTimersPromises(loaded);
+  }
   return loaded;
 };
 
+function wrapTimersPromises(mod) {
+  if (!mod || typeof mod !== 'object') return mod;
+  const bindSignal = (scope, options) => {
+    const controller = new AbortController();
+    scope.abortControllers.add(controller);
+    const external = options?.signal;
+    const onExternalAbort = () => controller.abort(external.reason);
+    if (external) {
+      if (external.aborted) controller.abort(external.reason);
+      else external.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const release = () => {
+      scope.abortControllers.delete(controller);
+      if (external) try { external.removeEventListener('abort', onExternalAbort); } catch {}
+      maybeReclaimLeftoverScope(scope);
+    };
+    return { opts: { ...(options || {}), signal: controller.signal }, release };
+  };
+  return {
+    ...mod,
+    setTimeout(delay, value, options) {
+      const scope = scopes.getStore();
+      if (!scope || scope.closed) return Promise.reject(new Error('Timers require an active execution'));
+      const { opts, release } = bindSignal(scope, options);
+      const p = mod.setTimeout(delay, value, opts);
+      p.then(release, release);
+      return trackPromise(scope, p);
+    },
+    setImmediate(value, options) {
+      const scope = scopes.getStore();
+      if (!scope || scope.closed) return Promise.reject(new Error('Timers require an active execution'));
+      const { opts, release } = bindSignal(scope, options);
+      const p = mod.setImmediate(value, opts);
+      p.then(release, release);
+      return trackPromise(scope, p);
+    },
+    setInterval(delay, value, options) {
+      const scope = scopes.getStore();
+      if (!scope || scope.closed) throw new Error('Timers require an active execution');
+      const { opts, release } = bindSignal(scope, options);
+      const iter = mod.setInterval(delay, value, opts);
+      const origReturn = typeof iter?.return === 'function' ? iter.return.bind(iter) : null;
+      const origThrow = typeof iter?.throw === 'function' ? iter.throw.bind(iter) : null;
+      const origNext = typeof iter?.next === 'function' ? iter.next.bind(iter) : null;
+      return {
+        [Symbol.asyncIterator]() { return this; },
+        async next(...a) {
+          try {
+            const res = await origNext(...a);
+            if (res?.done) release();
+            return res;
+          } catch (err) {
+            release();
+            throw err;
+          }
+        },
+        async return(...a) { release(); return origReturn ? origReturn(...a) : { value: undefined, done: true }; },
+        async throw(...a) { release(); return origThrow ? origThrow(...a) : Promise.reject(a[0]); },
+      };
+    },
+  };
+}
+
 function retainLeftover(scope) {
-  if (!scope.actions.size && !scope.timers.size && !scope.listeners.length) {
+  if (!scope.actions.size && !scope.timers.size && !scope.listeners.length && (!scope.abortControllers || !scope.abortControllers.size)) {
     scope.closed = true;
     leftoverScopes.delete(scope);
     return;
@@ -2339,45 +2536,20 @@ async function execute(message) {
     resetSyncSpinGuard();
     pendingInvoke = () => fn(agentBot ?? bot, requireAllowed, logger, context);
     try {
-      result = await scopes.run(scope, () => {
-        drainPendingChat(line => logger.log(line));
-        if (pendingRuntimeNotices.length) {
-          for (const notice of pendingRuntimeNotices.splice(0)) {
-            logger.log(notice);
-          }
-        }
-        if (pendingBackgroundLogs.length || pendingBackgroundLogsDropped) {
-          const drained = pendingBackgroundLogs.splice(0);
-          let omitted = pendingBackgroundLogsDropped;
-          pendingBackgroundLogsDropped = 0;
-          const kept = [];
-          let usedBytes = 0;
-          for (let i = drained.length - 1; i >= 0; i -= 1) {
-            const item = drained[i];
-            const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
-            const line = '[bg] ' + item.message + suffix;
-            const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-            const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_BACKGROUND_LOG_BYTES);
-            if (fitsBytes) {
-              kept.push(line);
-              usedBytes += lineBytes;
-            } else {
-              omitted += item.count || 1;
-            }
-          }
-          if (omitted > 0) {
-            logger.log('[bg] (... ' + omitted + ' earlier background log(s) omitted)');
-          }
-          for (let i = kept.length - 1; i >= 0; i -= 1) {
-            logger.log(kept[i]);
-          }
-        }
-        return vm.runInContext(`${INVOKE_KEY}()`, context, { timeout: syncBudget });
-      });
+      result = await scopes.run(scope, () => vm.runInContext(`${INVOKE_KEY}()`, context, { timeout: syncBudget }));
     } catch (caught) {
       if (caught && (caught.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || caught.code === 'ERR_EXECUTION_DEADLINE')) {
         timedOut = true;
         error = { name: 'TimeoutError', message: caught.message || 'Program exceeded its deadline' };
+        if (config.paperSingleProgram === true && leftoverPolicy) {
+          stopScopeMotion(scope);
+          if (scope.actions.size > 0 || scope.timers.size > 0) {
+            pendingRuntimeNotices.push(
+              `[runtime] Previous execution timed out with ${scope.actions.size} pending action(s) and ${scope.timers.size} timer(s) still active; its movement controls were stopped, while unguarded async callbacks may continue.`
+            );
+            while (pendingRuntimeNotices.length > 4) pendingRuntimeNotices.shift();
+          }
+        }
       } else {
         error = errorValue(caught);
       }
@@ -2399,10 +2571,48 @@ async function execute(message) {
   drainPendingExecutions();
 }
 
+function drainTailNotices(scope, { skipRuntimeNotices = false } = {}) {
+  // Emit [chat]/[game]/[runtime]/[bg] at the TAIL of program output with
+  // priority=true so Pi's bash truncateTail (last 50 KB / 2,000 lines) and
+  // verbose script stdout never silently clip teammate messages or deaths.
+  drainPendingChat(line => emitScopedLogLine(scope, 'log', line, false, { priority: true }));
+  if (!skipRuntimeNotices && pendingRuntimeNotices.length) {
+    for (const notice of pendingRuntimeNotices.splice(0)) {
+      emitScopedLogLine(scope, 'log', notice, false, { priority: true });
+    }
+  }
+  if (pendingBackgroundLogs.length || pendingBackgroundLogsDropped) {
+    const drained = pendingBackgroundLogs.splice(0);
+    let omitted = pendingBackgroundLogsDropped;
+    pendingBackgroundLogsDropped = 0;
+    const kept = [];
+    let usedBytes = 0;
+    for (let i = drained.length - 1; i >= 0; i -= 1) {
+      const item = drained[i];
+      const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
+      const line = '[bg] ' + item.message + suffix;
+      const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+      const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_BACKGROUND_LOG_BYTES);
+      if (fitsBytes) {
+        kept.push(line);
+        usedBytes += lineBytes;
+      } else {
+        omitted += item.count || 1;
+      }
+    }
+    if (omitted > 0) {
+      emitScopedLogLine(scope, 'log', '[bg] (... ' + omitted + ' earlier background log(s) omitted)', false, { priority: true });
+    }
+    for (let i = kept.length - 1; i >= 0; i -= 1) {
+      emitScopedLogLine(scope, 'log', kept[i], false, { priority: true });
+    }
+  }
+}
+
 function completeScope(scope, result, error, timedOut, options = {}) {
   if (scope.completed) return;
   flushRepeatedLog(scope);
-  drainPendingChat(line => emitScopedLogLine(scope, 'log', line));
+  drainTailNotices(scope, { skipRuntimeNotices: timedOut });
   scope.completed = true;
   if (currentScope === scope) currentScope = null;
   const unfinishedActions = scope.actions.size;
@@ -2451,16 +2661,7 @@ function abortExecution(executionId) {
   const scope = currentScope;
   flushRepeatedLog(scope);
   if (config.paperSingleProgram === true && leftoverPolicy) {
-    scopes.run(undefined, () => {
-      for (const [name, owner] of controlOwners) if (owner === scope) {
-        try { bot?.setControlState?.(name, false); } catch {}
-        controlOwners.delete(name);
-      }
-      if (goalOwner === scope) {
-        try { bot?.pathfinder?.setGoal?.(null); } catch {}
-        goalOwner = null;
-      }
-    });
+    stopScopeMotion(scope);
     if (scope.actions.size > 0 || scope.timers.size > 0) {
       pendingRuntimeNotices.push(
         `[runtime] Previous execution timed out with ${scope.actions.size} pending action(s) and ${scope.timers.size} timer(s) still active; its movement controls were stopped, while unguarded async callbacks may continue.`
@@ -2469,6 +2670,7 @@ function abortExecution(executionId) {
     }
   }
   scope.aborted = true;
+  scope.completed = true;
   currentScope = null;
   retainLeftover(scope);
   send({ type: 'abort_ack', execution_id: executionId });
@@ -2505,16 +2707,7 @@ process.on('message', (message) => {
       const scope = currentScope;
       scope.cancelled = true;
       if (config.paperSingleProgram === true && leftoverPolicy) {
-        scopes.run(undefined, () => {
-          for (const [name, owner] of controlOwners) if (owner === scope) {
-            try { bot?.setControlState?.(name, false); } catch {}
-            controlOwners.delete(name);
-          }
-          if (goalOwner === scope) {
-            try { bot?.pathfinder?.setGoal?.(null); } catch {}
-            goalOwner = null;
-          }
-        });
+        stopScopeMotion(scope);
         scope.aborted = true;
         completeScope(scope, null, { name: 'CancelledError', message: 'Cancelled by caller' }, false, { forceNeedsReset: false, resetReason: 'cancelled' });
         drainPendingExecutions();

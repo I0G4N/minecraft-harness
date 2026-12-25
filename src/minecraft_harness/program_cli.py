@@ -23,15 +23,30 @@ _MAX_BUNDLED_MODULES = 64
 
 
 def _is_local_require_specifier(spec: str) -> bool:
-    return spec.startswith(("./", "../", "/workspace/", "/memory/team/", "~/memory/team/"))
+    return spec.startswith((
+        "./", "../",
+        "/workspace/",
+        "/memory/team/", "~/memory/team/",
+        "/memory/private/", "~/memory/private/",
+    ))
+
+
+_REGEX_PREV_KEYWORDS = frozenset({
+    "return", "case", "throw", "typeof", "void", "delete", "in",
+    "instanceof", "new", "yield", "await", "of", "else", "do",
+})
 
 
 def _strip_js_comments(code: str) -> str:
-    """Replace // and /* ... */ JS comments with spaces, preserving strings and newlines."""
+    """Replace // and /* ... */ JS comments with spaces, preserving strings, regexes, and newlines."""
     out: list[str] = []
     i = 0
     n = len(code)
     in_quote: str | None = None
+    in_regex = False
+    in_regex_class = False
+    last_sig_char = ""
+    last_ident = ""
     while i < n:
         ch = code[i]
         if in_quote is not None:
@@ -42,6 +57,27 @@ def _strip_js_comments(code: str) -> str:
                 continue
             if ch == in_quote:
                 in_quote = None
+                last_sig_char = ch
+                last_ident = ""
+            i += 1
+            continue
+        if in_regex:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(code[i + 1])
+                i += 2
+                continue
+            if ch == "[":
+                in_regex_class = True
+            elif ch == "]":
+                in_regex_class = False
+            elif ch == "/" and not in_regex_class:
+                in_regex = False
+                last_sig_char = "/"
+                last_ident = ""
+            elif ch == "\n":
+                in_regex = False
+                in_regex_class = False
             i += 1
             continue
         if ch in ("'", '"', "`"):
@@ -69,20 +105,126 @@ def _strip_js_comments(code: str) -> str:
                     out.append("\n" if code[i] == "\n" else " ")
                     i += 1
                 continue
+            if (
+                last_sig_char == ""
+                or last_sig_char in "([{,;:=!&|?+-*%<>~^"
+                or last_ident in _REGEX_PREV_KEYWORDS
+            ):
+                in_regex = True
+                in_regex_class = False
+                out.append(ch)
+                i += 1
+                continue
         out.append(ch)
+        if ch.isalnum() or ch in ("_", "$"):
+            last_ident += ch
+            last_sig_char = ch
+        elif not ch.isspace():
+            last_ident = ""
+            last_sig_char = ch
         i += 1
     return "".join(out)
 
 
-def _allowed_bundle_roots(entry_file: Path) -> tuple[list[Path], Path | None]:
+def _iter_local_require_specs(code: str) -> list[str]:
+    """Return local require('...') specifiers outside JS comments, string literals, and regexes."""
+    stripped = _strip_js_comments(code)
+    # Build a mask of non-string/non-regex code regions so require('./x') inside
+    # string literals like console.log("require('./x')") is never false-matched.
+    specs: list[str] = []
+    i = 0
+    n = len(stripped)
+    in_quote: str | None = None
+    in_regex = False
+    in_regex_class = False
+    last_sig_char = ""
+    last_ident = ""
+    while i < n:
+        ch = stripped[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+                last_sig_char = ch
+                last_ident = ""
+            i += 1
+            continue
+        if in_regex:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "[":
+                in_regex_class = True
+            elif ch == "]":
+                in_regex_class = False
+            elif ch == "/" and not in_regex_class:
+                in_regex = False
+                last_sig_char = "/"
+                last_ident = ""
+            elif ch == "\n":
+                in_regex = False
+                in_regex_class = False
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "/" and (
+            last_sig_char == ""
+            or last_sig_char in "([{,;:=!&|?+-*%<>~^"
+            or last_ident in _REGEX_PREV_KEYWORDS
+        ):
+            in_regex = True
+            in_regex_class = False
+            i += 1
+            continue
+        if ch == "r" and stripped.startswith("require", i):
+            prev_ok = i == 0 or (stripped[i - 1] not in ".$_" and not stripped[i - 1].isalnum())
+            end_kw = i + 7
+            next_ok = end_kw < n and (stripped[end_kw].isspace() or stripped[end_kw] == "(")
+            if prev_ok and next_ok:
+                m = _LOCAL_REQUIRE_RE.match(stripped, i)
+                if m:
+                    spec = m.group(2)
+                    if _is_local_require_specifier(spec):
+                        specs.append(spec)
+                    i = m.end()
+                    last_sig_char = ")"
+                    last_ident = ""
+                    continue
+        if ch.isalnum() or ch in ("_", "$"):
+            last_ident += ch
+            last_sig_char = ch
+        elif not ch.isspace():
+            last_ident = ""
+            last_sig_char = ch
+        i += 1
+    return specs
+
+
+def _allowed_bundle_roots(entry_file: Path) -> tuple[list[Path], Path | None, Path | None]:
     roots: list[Path] = []
     team_root: Path | None = None
+    private_root: Path | None = None
     for candidate in (Path.home() / "memory" / "team", Path("/memory/team")):
         try:
             if candidate.exists():
                 resolved = candidate.resolve()
                 if team_root is None:
                     team_root = resolved
+                if resolved not in roots:
+                    roots.append(resolved)
+        except OSError:
+            continue
+    for candidate in (Path.home() / "memory" / "private", Path("/workspace/memory/private"), Path("/memory/private")):
+        try:
+            if candidate.exists():
+                resolved = candidate.resolve()
+                if private_root is None:
+                    private_root = resolved
                 if resolved not in roots:
                     roots.append(resolved)
         except OSError:
@@ -94,7 +236,7 @@ def _allowed_bundle_roots(entry_file: Path) -> tuple[list[Path], Path | None]:
                 roots.append(resolved)
         except OSError:
             continue
-    return roots, team_root
+    return roots, team_root, private_root
 
 
 def _resolve_local_module_path(
@@ -102,6 +244,7 @@ def _resolve_local_module_path(
     from_dir: Path,
     allowed_roots: list[Path],
     team_root: Path | None,
+    private_root: Path | None = None,
 ) -> Path:
     if spec.startswith("~/memory/team/"):
         if team_root is None:
@@ -112,6 +255,15 @@ def _resolve_local_module_path(
             base = Path(spec)
         else:
             base = team_root / spec[len("/memory/team/"):]
+    elif spec.startswith("~/memory/private/"):
+        if private_root is None:
+            raise ValueError(f"local require target unavailable: {spec}")
+        base = private_root / spec[len("~/memory/private/"):]
+    elif spec.startswith("/memory/private/"):
+        if private_root is None:
+            base = Path(spec)
+        else:
+            base = private_root / spec[len("/memory/private/"):]
     elif spec.startswith("/"):
         base = Path(spec)
     else:
@@ -140,26 +292,22 @@ def _resolve_local_module_path(
 
 
 def bundle_local_requires(source: str, entry_file: Path, *, max_bytes: int = 524288) -> str:
-    """Inline read-only local JS/JSON `require()` targets from workspace/team roots."""
+    """Inline read-only local JS/JSON `require()` targets from workspace/team/private roots."""
     if "require" not in source:
         return source
-    has_local = any(_is_local_require_specifier(m.group(2)) for m in _LOCAL_REQUIRE_RE.finditer(_strip_js_comments(source)))
-    if not has_local:
+    if not _iter_local_require_specs(source):
         return source
 
     entry_resolved = entry_file.resolve()
-    allowed_roots, team_root = _allowed_bundle_roots(entry_resolved)
+    allowed_roots, team_root, private_root = _allowed_bundle_roots(entry_resolved)
     modules: dict[str, dict[str, str]] = {}
     spec_maps: dict[str, dict[str, str]] = {}
 
     def scan_file_specs(code: str, from_dir: Path, map_key: str) -> None:
         mapping: dict[str, str] = {}
         spec_maps[map_key] = mapping
-        for match in _LOCAL_REQUIRE_RE.finditer(_strip_js_comments(code)):
-            spec = match.group(2)
-            if not _is_local_require_specifier(spec):
-                continue
-            target = _resolve_local_module_path(spec, from_dir, allowed_roots, team_root)
+        for spec in _iter_local_require_specs(code):
+            target = _resolve_local_module_path(spec, from_dir, allowed_roots, team_root, private_root)
             mod_id = str(target)
             mapping[spec] = mod_id
             if mod_id in modules:
@@ -190,28 +338,34 @@ def bundle_local_requires(source: str, entry_file: Path, *, max_bytes: int = 524
             entries_js.append(
                 f"{json.dumps(mod_id)}: function(module,exports,require){{\n{info['code']}\n}}"
             )
-    prologue = (
-        "const __mcOrigRequire = require;\n"
-        f"const __mcSpecMaps = {json.dumps(spec_maps, ensure_ascii=False)};\n"
-        "const __mcModules = {\n" + ",\n".join(entries_js) + "\n};\n"
-        "const __mcCache = Object.create(null);\n"
-        "const __mcLoad = (id) => {\n"
-        "  if (id in __mcCache) return __mcCache[id].exports;\n"
-        "  const mod = { exports: {} };\n"
-        "  __mcCache[id] = mod;\n"
-        "  __mcModules[id](mod, mod.exports, __mcMakeReq(id));\n"
-        "  return mod.exports;\n"
-        "};\n"
-        "const __mcMakeReq = (owner) => (name) => {\n"
-        "  const map = __mcSpecMaps[owner];\n"
-        "  if (map && Object.prototype.hasOwnProperty.call(map, name)) return __mcLoad(map[name]);\n"
-        "  return __mcOrigRequire(name);\n"
-        "};\n"
+    # Place entry source first and hoist bundled module table in a function
+    # declaration below it so entry line numbers stay stable (+1 constant line)
+    # instead of shifting by hundreds of lines on SyntaxError / stack traces.
+    bundled = (
         f"return await (async (require) => {{\n{source}\n}})(__mcMakeReq({json.dumps(entry_key)}));\n"
+        "function __mcMakeReq(owner) {\n"
+        "  const __mcOrigRequire = require;\n"
+        f"  const __mcSpecMaps = {json.dumps(spec_maps, ensure_ascii=False)};\n"
+        "  const __mcModules = {\n" + ",\n".join(entries_js) + "\n  };\n"
+        "  const __mcCache = __mcMakeReq.__c || (__mcMakeReq.__c = Object.create(null));\n"
+        "  const __mcLoad = (id) => {\n"
+        "    if (id in __mcCache) return __mcCache[id].exports;\n"
+        "    const mod = { exports: {} };\n"
+        "    __mcCache[id] = mod;\n"
+        "    __mcModules[id](mod, mod.exports, __mcBind(id));\n"
+        "    return mod.exports;\n"
+        "  };\n"
+        "  const __mcBind = (cur) => (name) => {\n"
+        "    const map = __mcSpecMaps[cur];\n"
+        "    if (map && Object.prototype.hasOwnProperty.call(map, name)) return __mcLoad(map[name]);\n"
+        "    return __mcOrigRequire(name);\n"
+        "  };\n"
+        "  return __mcBind(owner);\n"
+        "}\n"
     )
-    if len(prologue.encode("utf-8")) > max_bytes:
+    if len(bundled.encode("utf-8")) > max_bytes:
         raise ValueError(f"bundled program exceeds {max_bytes // 1024} KiB")
-    return prologue
+    return bundled
 
 
 def _default_timeout_ms() -> int:
@@ -302,6 +456,8 @@ async def invoke(args):
                 response = await client.post(endpoint, json={"request_id": request_id, "source": source, "timeout_ms": args.timeout_ms, "world_epoch": session["world_epoch"], "run_id": session["run_id"], "session_id": session.get("session_id")})
                 if response.status_code == 409:
                     return {"status": "rejected", "request_id": request_id, "reason": "session paused or run/epoch changed; observe before deciding again"}
+                if response.status_code == 504:
+                    return {"status": "unknown", "request_id": request_id, "reason": "broker deadline exceeded; submission may have reached the world; inspect status before retrying"}
                 response.raise_for_status()
             except httpx.TransportError:
                 return {"status": "unknown", "request_id": request_id, "reason": "submission may have reached the world; do not automatically resubmit"}

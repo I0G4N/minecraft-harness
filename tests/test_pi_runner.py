@@ -840,19 +840,19 @@ class PrctlGuardTests(unittest.TestCase):
         s128 = _pi_compaction_settings(128000)["compaction"]
         self.assertTrue(s128["enabled"])
         self.assertEqual(s128["reserveTokens"], 24576)
-        self.assertEqual(s128["keepRecentTokens"], 12000)
+        self.assertEqual(s128["keepRecentTokens"], 16000)
         self.assertLess(128000 - s128["reserveTokens"], 128000 - 4096 - 4096)
 
         s256_16k = _pi_compaction_settings(256000, max_output_tokens=16384)["compaction"]
         self.assertTrue(s256_16k["enabled"])
         self.assertEqual(s256_16k["reserveTokens"], 36864)
-        self.assertEqual(s256_16k["keepRecentTokens"], 12000)
+        self.assertEqual(s256_16k["keepRecentTokens"], 24000)
         self.assertLess(256000 - s256_16k["reserveTokens"], 256000 - 16384 - 4096)
 
         s256_64k = _pi_compaction_settings(256000, max_output_tokens=65536)["compaction"]
         self.assertTrue(s256_64k["enabled"])
         self.assertEqual(s256_64k["reserveTokens"], 85333)
-        self.assertEqual(s256_64k["keepRecentTokens"], 12000)
+        self.assertEqual(s256_64k["keepRecentTokens"], 24000)
         self.assertLess(256000 - s256_64k["reserveTokens"], 256000 - 65536 - 4096)
 
         s256_trig = _pi_compaction_settings(
@@ -860,13 +860,13 @@ class PrctlGuardTests(unittest.TestCase):
         )["compaction"]
         self.assertTrue(s256_trig["enabled"])
         self.assertEqual(s256_trig["reserveTokens"], 144000)
-        self.assertEqual(s256_trig["keepRecentTokens"], 12000)
+        self.assertEqual(s256_trig["keepRecentTokens"], 24000)
 
         s256_high_trig = _pi_compaction_settings(
             256000, max_output_tokens=65536, compaction_trigger_tokens=200000
         )["compaction"]
         self.assertEqual(s256_high_trig["reserveTokens"], 85333)
-        self.assertEqual(s256_high_trig["keepRecentTokens"], 12000)
+        self.assertEqual(s256_high_trig["keepRecentTokens"], 24000)
 
         s_retry0 = _pi_compaction_settings(256000, max_retries=0)
         self.assertEqual(s_retry0["retry"], {"enabled": False, "maxRetries": 0, "provider": {"maxRetries": 0}})

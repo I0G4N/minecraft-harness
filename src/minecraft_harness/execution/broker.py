@@ -115,7 +115,7 @@ class SubmissionBroker:
             if len(self.tasks) > self.max_connections:
                 await self.reply(writer, 429, {"error": "broker connection limit"})
                 return
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(30):
                 header = await reader.readuntil(b"\r\n\r\n")
                 if len(header) > 16384:
                     raise ValueError("header too large")

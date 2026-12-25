@@ -82,7 +82,9 @@ class ServerEvidenceCollector:
     def _connect(self):
         connection = sqlite3.connect(self.registry, timeout=30)
         try:
-            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA busy_timeout=15000")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
             with connection:
                 yield connection
         finally:

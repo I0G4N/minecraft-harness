@@ -134,7 +134,10 @@ class PiToolBridge:
             def setup(self) -> None:
                 super().setup()
                 try:
-                    self.connection.settimeout(30.0)
+                    # Leave 15s headroom above web.timeout_s (default 30s) plus
+                    # artifact fsync / JSON serialization so slow web tools do
+                    # not falsely surface as "bridge is unreachable".
+                    self.connection.settimeout(45.0)
                 except OSError:
                     pass
 

@@ -946,7 +946,11 @@ def _pi_compaction_settings(
         reserve = max(base_reserve, window - effective_trigger)
     else:
         reserve = base_reserve
-    keep_recent = min(12000, max(512, min(window // 8, max(512, (window - reserve) // 4))))
+    # Keep enough recent raw tokens (~24K on 256K windows) so that when
+    # thinking tokens are counted during cut-point selection and subsequently
+    # stripped on the post-compaction boundary, ~6-8 recent turns of actual
+    # tool execution trace survive instead of 2-3 turns.
+    keep_recent = min(24000, max(512, min(window // 8, max(512, (window - reserve) // 4))))
     settings: dict[str, Any] = {
         "compaction": {
             "enabled": True,
@@ -1647,7 +1651,7 @@ class PreparedPiRunner:
     def start_event_writer(self) -> None:
         if self._event_worker is not None and not self._event_worker.done():
             return
-        self._event_queue = asyncio.Queue()
+        self._event_queue = asyncio.Queue(maxsize=2048)
         self._event_worker = asyncio.create_task(self._drain_events(), name="pi-event-writer")
 
     async def _drain_events(self) -> None:
@@ -1666,9 +1670,12 @@ class PreparedPiRunner:
 
     def enqueue_event(self, fn: Any) -> None:
         if self._event_queue is not None and self._event_worker is not None and not self._event_worker.done():
-            self._event_queue.put_nowait(fn)
-        else:
-            fn()
+            try:
+                self._event_queue.put_nowait(fn)
+                return
+            except asyncio.QueueFull:
+                pass
+        fn()
 
     async def flush_events(self, timeout_s: float = 10.0) -> None:
         worker = self._event_worker
@@ -2366,6 +2373,15 @@ async def _session_loop_inner(prepared: PreparedPiRunner,
             })
             return result
         _handle_pi_event(prepared, record, state)
+        # Abort immediately inside a live multi-tool run if failed compactions
+        # hit the circuit-breaker ceiling, preventing intra-run compaction storms.
+        if record.get("type") == "compaction_end" and record.get("result") is None:
+            max_model_failures_live = max(1, min(int(prepared.spec.agent_config.get("max_model_failures", 5) or 5), 100))
+            if int(state.get("consecutive_failed_compactions", 0) or 0) >= max_model_failures_live:
+                try:
+                    await _send_json(stdin, {"type": "abort"})
+                except (BrokenPipeError, ConnectionError, RuntimeError, OSError):
+                    pass
         if record.get("type") == "response" and record.get("command") == "prompt" \
                 and record.get("success") is False:
             prepared.append_event("agent_error", {
@@ -2497,7 +2513,13 @@ async def _session_loop_inner(prepared: PreparedPiRunner,
             prepared.append_event("agent_stopped", {
                 "runtime": "pi", "status": "turns_exhausted", "turns": _turns(state)})
             return result
-        fault_streak = max(consecutive_proxy_errors, consecutive_failed_compactions - 1)
+        raw_cue = getattr(prepared.proxy, "consecutive_upstream_errors", 0)
+        consecutive_upstream_errors = raw_cue if type(raw_cue) is int else 0
+        fault_streak = max(
+            consecutive_proxy_errors,
+            consecutive_upstream_errors,
+            consecutive_failed_compactions,
+        )
         if fault_streak > 0:
             raw_base = prepared.spec.agent_config.get("proxy_error_backoff_base_s", 0.5)
             try:

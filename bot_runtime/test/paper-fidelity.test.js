@@ -1066,3 +1066,79 @@ test('softReset with zero leftover timers still emits [runtime] reconnect notice
     JSON.stringify(after.logs),
   );
 });
+
+test('cross-program clearInterval reclaims leftover scopes so persistent daemon survives >maxLeftoverScopes turns', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    maxLeftoverScopes: 4,
+  });
+  const { base } = await f.createSession('alice');
+
+  // Seed oldest persistent daemon in turn 1.
+  const seed = await f.wait(base, (await f.submit(base, `
+    globalThis.daemonTicks = 0;
+    globalThis.daemonHandle = setInterval(() => { globalThis.daemonTicks += 1; }, 20);
+    return 'seeded';
+  `)).execution_id);
+  assert.equal(seed.status, 'succeeded', JSON.stringify(seed.error));
+
+  // Create and clear 8 cross-program intervals (> maxLeftoverScopes=4).
+  for (let i = 0; i < 8; i += 1) {
+    const create = await f.wait(base, (await f.submit(base, `
+      globalThis.tmpTimer = setInterval(() => {}, 5000);
+      return 'created';
+    `)).execution_id);
+    assert.equal(create.status, 'succeeded', JSON.stringify(create.error));
+    const clear = await f.wait(base, (await f.submit(base, `
+      clearInterval(globalThis.tmpTimer);
+      return 'cleared';
+    `)).execution_id);
+    assert.equal(clear.status, 'succeeded', JSON.stringify(clear.error));
+  }
+  await delay(60);
+  const check = await f.wait(base, (await f.submit(base, `
+    const before = globalThis.daemonTicks;
+    await bot.fake.wait(70);
+    const after = globalThis.daemonTicks;
+    clearInterval(globalThis.daemonHandle);
+    return { before, after };
+  `)).execution_id);
+  assert.equal(check.status, 'succeeded', JSON.stringify(check.error));
+  assert.ok(check.result.after > check.result.before, `persistent daemon was evicted: ${JSON.stringify(check.result)}`);
+});
+
+test('whisper delivers in program_output at tail after stdout and checkDeadline timeout stops movement controls', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    chatDelivery: 'program_output',
+  });
+  const { base } = await f.createSession('alice');
+
+  const res = await f.wait(base, (await f.submit(base, `
+    bot.emit('whisper', 'bob', 'meet at portal');
+    console.log('script-body-line');
+    return 'ok';
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  const msgs = (res.logs || []).map(l => l.message);
+  const bodyIdx = msgs.indexOf('script-body-line');
+  const whisperIdx = msgs.indexOf('[chat] bob: [whisper] meet at portal');
+  assert.ok(bodyIdx >= 0 && whisperIdx > bodyIdx, `expected whisper after body logs: ${JSON.stringify(msgs)}`);
+
+  // checkDeadline timeout inside a loop must stop movement controls just like abortExecution.
+  const loopTimeout = await f.wait(base, (await f.submit(base, `
+    bot.setControlState('forward', true);
+    while (true) {
+      await bot.fake.wait(15);
+    }
+  `, { timeout_ms: 260 })).execution_id);
+  assert.equal(loopTimeout.status, 'timed_out');
+
+  const after = await f.wait(base, (await f.submit(base, `return bot.controlState.forward;`)).execution_id);
+  assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
+  assert.equal(after.result, false, 'checkDeadline timeout must stop forward controlState');
+});

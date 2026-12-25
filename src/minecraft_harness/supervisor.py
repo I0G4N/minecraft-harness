@@ -125,6 +125,7 @@ class Supervisor:
         # faulted runtime can enter a recovery loop that rejects the pause
         # control with "maintenance operation already in progress" forever.
         self.paused = False
+        self._quota_auto_resume_at = None
         self._next_recovery_at = 0.0
         self._runtime_recovery_exhausted = False
 
@@ -451,6 +452,8 @@ class Supervisor:
                 elif provider_quota:
                     if not self.paused:
                         self.paused = True
+                        cooldown = float(self.config.get("supervision", {}).get("quota_pause_cooldown_s", 120.0))
+                        self._quota_auto_resume_at = (time.monotonic() + cooldown) if cooldown > 0 else None
                         if self.budget is not None and hasattr(self.budget, 'admission'):
                             self.budget.admission.clear()
                         if self.gateway is not None and hasattr(self.gateway, 'admission'):
@@ -720,6 +723,15 @@ class Supervisor:
             if self.agent_failure_policy == "isolate":
                 if error_kind or status in DEGRADED_AGENT_STATUSES:
                     self._record_agent_degraded(agent, outcome)
+                    if self.gateway is not None and hasattr(self.gateway, "close_agent_session"):
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.create_task(
+                                self.gateway.close_agent_session(agent, reason=f"agent_{status}"),
+                                name=f"isolate-disconnect-{agent}",
+                            )
+                        except RuntimeError:
+                            pass
                     if observer is not None and hasattr(observer, "wakeup"):
                         try:
                             observer.wakeup({'kind': 'agent_degraded', 'agent_id': agent,
@@ -1232,6 +1244,24 @@ class Supervisor:
                         else ("stopped" if self.budget.stopped else "budget_exhausted")
                     )
                     break
+                if (self.paused and not self.frozen and not operation
+                        and self._quota_auto_resume_at is not None
+                        and now >= self._quota_auto_resume_at):
+                    self._quota_auto_resume_at = None
+                    try:
+                        if self.gateway is not None and not self.sessions_fenced and hasattr(self.gateway, "resume_sessions"):
+                            await self.gateway.resume_sessions()
+                        if self.budget is not None and hasattr(self.budget, "admission"):
+                            self.budget.admission.set()
+                        if self.gateway is not None and hasattr(self.gateway, "admission"):
+                            self.gateway.admission.set()
+                        self._resume_clock()
+                        self.paused = False
+                        self.status = "running"
+                        self.recorder.set_state("status", self.status)
+                        self.recorder.append("quota_pause_resumed", {"automatic": True})
+                    except Exception as exc:
+                        self._record_error("quota_auto_resume_failed", exc)
                 if (not operation and not self.frozen and not self.paused
                         and not self._runtime_recovery_exhausted
                         and self.gateway.fault and now >= self._next_recovery_at):
@@ -1853,6 +1883,7 @@ class Supervisor:
         elif command in {"pause", "freeze"}:
             if command == "freeze" and not server.container:
                 raise RuntimeError("world freeze requires server.managed_container")
+            self._quota_auto_resume_at = None
             self.paused = True
             self.budget.admission.clear()
             self.gateway.admission.clear()

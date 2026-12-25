@@ -6,7 +6,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=12G
 #SBATCH --time=24:00:00
-#SBATCH --signal=B:TERM@120
+#SBATCH --signal=B:TERM@300
 #SBATCH --output=/ssd_data1/users/%u/logs/%x-%j.out
 #SBATCH --error=/ssd_data1/users/%u/logs/%x-%j.err
 
@@ -517,6 +517,8 @@ run_resume_mode() {
     echo "[INFO] $(date -u +%FT%TZ) Resume slice teardown complete"
   }
 
+  local slice_started_epoch
+  slice_started_epoch="$(date +%s)"
   echo "[INFO] $(date -u +%FT%TZ) Bringing up Podman stack for resume slice (project=${stack_project})"
   if ! PYTHONPATH="${REPO_DIR}/src${SITE_PACKAGES:+:$SITE_PACKAGES}" \
        "$PYTHON_BIN" -m minecraft_harness.cli stack up "${stack_args[@]}"; then
@@ -538,7 +540,9 @@ run_resume_mode() {
     if podman exec "$server_container" timeout 3 harness-control ready >/dev/null 2>&1; then
       break
     fi
-    if [ -n "$server_log" ] && [ -f "$server_log" ] && grep -q 'Done (' "$server_log" 2>/dev/null; then
+    if [ -n "$server_log" ] && [ -f "$server_log" ] \
+       && [ "$(stat -c %Y "$server_log" 2>/dev/null || echo 0)" -ge "$slice_started_epoch" ] \
+       && grep -q 'Done (' "$server_log" 2>/dev/null; then
       break
     fi
     if ! podman inspect -f '{{.State.Running}}' "$server_container" 2>/dev/null | grep -q true; then

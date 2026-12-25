@@ -114,9 +114,10 @@ class MemoryStore:
 
     @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=1)
+        connection = sqlite3.connect(self.path, timeout=15)
         connection.row_factory = sqlite3.Row
         try:
+            connection.execute("PRAGMA busy_timeout=15000")
             connection.execute("PRAGMA synchronous=FULL")
             with connection:
                 yield connection

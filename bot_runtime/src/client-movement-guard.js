@@ -262,6 +262,7 @@ export function installChatAntiKickGuard(bot, options = {}) {
   const setTimer = options.setTimer ?? setTimeout;
   const clearTimer = options.clearTimer ?? clearTimeout;
   const onDelayed = typeof options.onDelayed === 'function' ? options.onDelayed : null;
+  const runRaw = typeof options.runRaw === 'function' ? options.runRaw : (fn) => fn();
 
   let counter = 0;
   let lastTickAt = now();
@@ -293,7 +294,14 @@ export function installChatAntiKickGuard(bot, options = {}) {
         const item = queue.shift();
         counter += costPerMsg;
         stats.sent += 1;
-        original.apply(item.thisArg, item.args);
+        runRaw(() => {
+          try {
+            original.apply(item.thisArg, item.args);
+          } catch {
+            // Delayed flush runs asynchronously after the caller scope may have
+            // closed; never let a stale-scope error crash the worker via softReset.
+          }
+        });
         decay();
       }
     } finally {
