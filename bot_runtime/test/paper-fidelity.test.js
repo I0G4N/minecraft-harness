@@ -1142,3 +1142,186 @@ test('whisper delivers in program_output at tail after stdout and checkDeadline 
   assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
   assert.equal(after.result, false, 'checkDeadline timeout must stop forward controlState');
 });
+
+test('bot.dig abort via stopScopeMotion and Block not in view never trigger softReset and stopDigging stays wrapped', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const seed = await f.wait(base, (await f.submit(base, `
+    globalThis.keptAcrossDig = 'alive';
+    return 'ok';
+  `)).execution_id);
+  assert.equal(seed.status, 'succeeded', JSON.stringify(seed.error));
+
+  // Case 1: Block not in view caught by caller must not emit unhandledRejection/softReset.
+  const viewErr = await f.wait(base, (await f.submit(base, `
+    let caught = null;
+    try { await bot.dig({ obstructed: true }); } catch (err) { caught = err.message; }
+    await bot.fake.wait(60);
+    return { caught, kept: globalThis.keptAcrossDig };
+  `)).execution_id);
+  assert.equal(viewErr.status, 'succeeded', JSON.stringify(viewErr.error));
+  assert.deepEqual(viewErr.result, { caught: 'Block not in view', kept: 'alive' });
+
+  // Case 2: Timeout while digging -> stopScopeMotion calls bot.stopDigging() -> Digging aborted must NOT softReset.
+  const timedDig = await f.wait(base, (await f.submit(base, `
+    await bot.dig({ name: 'obsidian', digMs: 5000 });
+    return 'unreachable';
+  `, { timeout_ms: 150 })).execution_id);
+  assert.equal(timedDig.status, 'timed_out');
+
+  await delay(80);
+  const after = await f.wait(base, (await f.submit(base, `
+    return {
+      kept: globalThis.keptAcrossDig,
+      digging: Boolean(bot.targetDigBlock),
+      stopDiggingName: bot.stopDigging.name,
+    };
+  `)).execution_id);
+  assert.equal(after.status, 'succeeded', JSON.stringify(after.error));
+  assert.equal(after.runtime_epoch, 1);
+  assert.equal(after.result.kept, 'alive');
+  assert.equal(after.result.digging, false);
+  assert.equal(after.result.stopDiggingName, 'bound stopDigging', 'bot.stopDigging must stay wrapped after digging overwrites it');
+
+  const events = (await f.req('GET', `${base}/events?limit=1000`)).body.events;
+  assert.equal(events.some(e => e.kind === 'runtime_soft_reset'), false, JSON.stringify(events.filter(e => e.kind.includes('reset'))));
+});
+
+test('priority tail notices survive maxLogs cap on server.js', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    chatDelivery: 'program_output',
+    maxLogs: 5,
+  });
+  const { base } = await f.createSession('alice');
+
+  const res = await f.wait(base, (await f.submit(base, `
+    for (let i = 0; i < 12; i++) console.log('line-' + i);
+    bot.emit('chat', 'bob', 'critical-team-msg');
+    bot.emit('messagestr', 'player2 fell from a high place', 'system');
+    return 'done';
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  const msgs = (res.logs || []).map(l => l.message);
+  assert.equal(msgs.filter(m => m.startsWith('line-')).length, 5, JSON.stringify(msgs));
+  assert.ok(msgs.includes('[chat] bob: critical-team-msg'), JSON.stringify(msgs));
+  assert.ok(msgs.includes('[game] player2 fell from a high place'), JSON.stringify(msgs));
+});
+
+test('trackPromise logs async leftover rejections to [bg], ignores pathfinder rejections, and reclaims leftover scopes', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+    maxLeftoverScopes: 3,
+  });
+  const { base } = await f.createSession('alice');
+
+  const seed = await f.wait(base, (await f.submit(base, `
+    globalThis.daemonCount = 0;
+    globalThis.daemonTimer = setInterval(() => { globalThis.daemonCount += 1; }, 20);
+    return 'seeded';
+  `)).execution_id);
+  assert.equal(seed.status, 'succeeded', JSON.stringify(seed.error));
+
+  // Spawn 6 fire-and-forget promises (> maxLeftoverScopes=3), including 1 async rejection and 1 pathfinder rejection.
+  const bgErr = await f.wait(base, (await f.submit(base, `
+    setTimeout(async () => { throw new Error('async-bg-boom'); }, 15);
+    setTimeout(async () => { const e = new Error('stopped'); e.name = 'PathStopped'; throw e; }, 20);
+    return 'scheduled';
+  `)).execution_id);
+  assert.equal(bgErr.status, 'succeeded', JSON.stringify(bgErr.error));
+
+  const allMsgs = [];
+  for (let i = 0; i < 6; i += 1) {
+    const r = await f.wait(base, (await f.submit(base, `
+      bot.fake.wait(10);
+      return ${i};
+    `)).execution_id);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r.error));
+    for (const entry of r.logs || []) allMsgs.push(entry.message);
+  }
+  await delay(80);
+  const check = await f.wait(base, (await f.submit(base, `
+    const before = globalThis.daemonCount;
+    await bot.fake.wait(70);
+    const after = globalThis.daemonCount;
+    clearInterval(globalThis.daemonTimer);
+    return { before, after };
+  `)).execution_id);
+  assert.equal(check.status, 'succeeded', JSON.stringify(check.error));
+  assert.ok(check.result.after > check.result.before, `daemon was evicted: ${JSON.stringify(check.result)}`);
+  for (const entry of check.logs || []) allMsgs.push(entry.message);
+  assert.ok(allMsgs.some(m => m.includes('async-bg-boom')), JSON.stringify(allMsgs));
+  assert.equal(allMsgs.some(m => m.includes('stopped')), false, `PathStopped should be ignored: ${JSON.stringify(allMsgs)}`);
+});
+
+test('timed-out program marks scope aborted so detached async retry loop stops while interval daemon survives', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const seed = await f.wait(base, (await f.submit(base, `
+    globalThis.bgAlive = 0;
+    globalThis.bgId = setInterval(() => { globalThis.bgAlive += 1; }, 20);
+    return 'seeded';
+  `)).execution_id);
+  assert.equal(seed.status, 'succeeded');
+
+  const timed = await f.wait(base, (await f.submit(base, `
+    globalThis.retryTicks = 0;
+    (async () => {
+      for (let i = 0; i < 40; i++) {
+        await bot.fake.wait(25);
+        globalThis.retryTicks += 1;
+      }
+    })();
+    while (true) {
+      await bot.fake.wait(20);
+    }
+  `, { timeout_ms: 200 })).execution_id);
+  assert.equal(timed.status, 'timed_out');
+
+  await delay(120);
+  const s1 = await f.wait(base, (await f.submit(base, `return { ticks: globalThis.retryTicks, bg: globalThis.bgAlive };`)).execution_id);
+  await delay(120);
+  const s2 = await f.wait(base, (await f.submit(base, `
+    clearInterval(globalThis.bgId);
+    return { ticks: globalThis.retryTicks, bg: globalThis.bgAlive };
+  `)).execution_id);
+  assert.equal(s2.result.ticks, s1.result.ticks, `detached async retry loop kept running after timeout: ${s1.result.ticks} -> ${s2.result.ticks}`);
+  assert.ok(s2.result.bg > s1.result.bg, `intentional setInterval daemon must survive timeout: ${s1.result.bg} -> ${s2.result.bg}`);
+});
+
+test('entityView exposes read-only passengers mapped through entityView', async t => {
+  const f = await fixture(t, {
+    lifecycle: 'paper_aligned',
+    paperSingleProgram: true,
+    leftoverPolicy: 'allow',
+  });
+  const { base } = await f.createSession('alice');
+
+  const res = await f.wait(base, (await f.submit(base, `
+    'use strict';
+    bot.fake.spawnEntity({ id: 50, name: 'boat', type: 'object', position: { x: 1, y: 64, z: 1 }, passengers: [{ id: 51, name: 'villager', type: 'mob', position: { x: 1, y: 65, z: 1 } }] });
+    const boat = bot.entities[50];
+    const p0 = boat.passengers[0];
+    let mutated = false;
+    try { p0.name = 'hacked'; mutated = true; } catch {}
+    let pushed = false;
+    try { boat.passengers.push({}); pushed = true; } catch {}
+    return { name: p0.name, len: boat.passengers.length, mutated, pushed };
+  `)).execution_id);
+  assert.equal(res.status, 'succeeded', JSON.stringify(res.error));
+  assert.deepEqual(res.result, { name: 'villager', len: 1, mutated: false, pushed: false });
+});

@@ -79,7 +79,7 @@ export function inspectChat(body, offset, name) {
   return null;
 }
 export function allowChatRate(chatTimes, now = Date.now(), { limit = 4, windowMs = 1000 } = {}) {
-  while (chatTimes.length && now - chatTimes[0] > windowMs) chatTimes.shift();
+  while (chatTimes.length && now - chatTimes[0] >= windowMs) chatTimes.shift();
   if (chatTimes.length >= limit) return false;
   chatTimes.push(now);
   return true;

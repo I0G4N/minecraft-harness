@@ -37,22 +37,46 @@ function parseWrapped(source) {
   });
 }
 
+const FUNCTION_TYPES = new Set([
+  'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression',
+]);
+
+function loopBodyContainsAwaitOrTry(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) {
+    for (const child of node) if (loopBodyContainsAwaitOrTry(child)) return true;
+    return false;
+  }
+  if (typeof node.type !== 'string') return false;
+  if (node.type === 'AwaitExpression' || node.type === 'TryStatement' || node.type === 'YieldExpression') return true;
+  if (node.type === 'ForOfStatement' && node.await) return true;
+  if (FUNCTION_TYPES.has(node.type)) return false;
+  for (const key of Object.keys(node)) {
+    if (key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
+    const value = node[key];
+    if (value && typeof value === 'object' && loopBodyContainsAwaitOrTry(value)) return true;
+  }
+  return false;
+}
+
 // Collect `{at, text}` edits in source coordinates. Never mutates the AST.
 function collectEdits(ast, sourceLength, { stride = DEFAULT_STRIDE } = {}) {
   const edits = [];
   let invalid = null;
-  const checkStmt = stride > 1
+  let usedStride = false;
+  const stridedCheckStmt = stride > 1
     ? `if(((${TICKS_VAR}=(${TICKS_VAR}|0)+1)&${stride - 1})===1)${CHECK}();`
     : `${CHECK}();`;
+  const immediateCheckStmt = `${CHECK}();`;
   function fail(reason) { if (!invalid) invalid = reason; }
-  function walk(node, inFinalizer = false) {
+  function walk(node, inFinalizer = false, inTryBlock = false) {
     if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) { for (const child of node) walk(child, inFinalizer); return; }
+    if (Array.isArray(node)) { for (const child of node) walk(child, inFinalizer, inTryBlock); return; }
     if (typeof node.type !== 'string') return;
     if (node.type === 'TryStatement') {
-      if (node.block) walk(node.block, inFinalizer);
-      if (node.handler) walk(node.handler, inFinalizer);
-      if (node.finalizer) walk(node.finalizer, true);
+      if (node.block) walk(node.block, inFinalizer, true);
+      if (node.handler) walk(node.handler, inFinalizer, inTryBlock);
+      if (node.finalizer) walk(node.finalizer, true, false);
       return;
     }
     if (!inFinalizer && LOOP_TYPES.has(node.type)) {
@@ -64,6 +88,9 @@ function collectEdits(ast, sourceLength, { stride = DEFAULT_STRIDE } = {}) {
       } else {
         const start = body.start - WRAP_PREFIX.length;
         const end = body.end - WRAP_PREFIX.length;
+        const needsImmediate = stride <= 1 || inTryBlock || Boolean(node.await) || loopBodyContainsAwaitOrTry(body);
+        const checkStmt = needsImmediate ? immediateCheckStmt : stridedCheckStmt;
+        if (!needsImmediate && stride > 1) usedStride = true;
         if (body.type === 'BlockStatement') {
           // Insert immediately after the opening `{` of the body block.
           edits.push({ at: start + 1, kind: 'check', text: checkStmt });
@@ -75,13 +102,14 @@ function collectEdits(ast, sourceLength, { stride = DEFAULT_STRIDE } = {}) {
         }
       }
     }
+    const childInTry = FUNCTION_TYPES.has(node.type) ? false : inTryBlock;
     for (const key of Object.keys(node)) {
       if (key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
       const value = node[key];
-      if (value && typeof value === 'object') walk(value, inFinalizer);
+      if (value && typeof value === 'object') walk(value, inFinalizer, childInTry);
     }
   }
-  walk(ast, false);
+  walk(ast, false, false);
   for (const edit of edits) {
     if (!Number.isInteger(edit.at) || edit.at < 0 || edit.at > sourceLength) {
       fail('invalid-edit-offset');
@@ -89,7 +117,7 @@ function collectEdits(ast, sourceLength, { stride = DEFAULT_STRIDE } = {}) {
     }
   }
   if (edits.length > MAX_EDITS) fail('too-many-edits');
-  return { edits, invalid };
+  return { edits, invalid, usedStride };
 }
 
 function applyEdits(source, edits) {
@@ -146,11 +174,11 @@ export function instrumentLoopDeadlines(source, options = {}) {
     const isPowerOfTwo = requestedStride >= 1 && (requestedStride & (requestedStride - 1)) === 0;
     let stride = isPowerOfTwo ? requestedStride : DEFAULT_STRIDE;
     if (stride > 1 && source.includes(TICKS_VAR)) stride = 1;
-    const { edits, invalid } = collectEdits(ast, source.length, { stride });
+    const { edits, invalid, usedStride } = collectEdits(ast, source.length, { stride });
     if (invalid) return fallback(invalid);
     if (!edits.length) return source;
     let output = applyEdits(source, edits);
-    if (stride > 1) {
+    if (usedStride) {
       output += `\nvar ${TICKS_VAR}=0;`;
     }
     try {

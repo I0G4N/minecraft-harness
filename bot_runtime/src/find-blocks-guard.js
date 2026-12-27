@@ -31,9 +31,16 @@ export function normalizeColumnSingleValuePalettes(column) {
   return normalized;
 }
 
-export function normalizeWorldSingleValuePalettes(world) {
+export function normalizeWorldSingleValuePalettes(world, seen = null) {
   if (!world || typeof world !== 'object') return 0;
   let normalized = 0;
+  const normalizeColumn = (column) => {
+    if (!column || typeof column !== 'object') return 0;
+    if (seen && seen.has(column)) return 0;
+    const count = normalizeColumnSingleValuePalettes(column);
+    if (seen) seen.add(column);
+    return count;
+  };
   // prismarine-world WorldSync exposes columns via getColumns() and async.columns,
   // whereas plain mocks / World expose world.columns directly.
   if (typeof world.getColumns === 'function') {
@@ -41,7 +48,7 @@ export function normalizeWorldSingleValuePalettes(world) {
     if (Array.isArray(entries)) {
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
-        normalized += normalizeColumnSingleValuePalettes(entry?.column ?? entry);
+        normalized += normalizeColumn(entry?.column ?? entry);
       }
       return normalized;
     }
@@ -49,19 +56,24 @@ export function normalizeWorldSingleValuePalettes(world) {
   const columns = world.async?.columns ?? world.columns;
   if (!columns || typeof columns !== 'object') return 0;
   for (const column of Object.values(columns)) {
-    normalized += normalizeColumnSingleValuePalettes(column);
+    normalized += normalizeColumn(column);
   }
   return normalized;
 }
 
 export function installFindBlocksFix(bot) {
   if (!bot) return () => {};
-  normalizeWorldSingleValuePalettes(bot.world);
+  const normalizedColumns = new WeakSet();
+  normalizeWorldSingleValuePalettes(bot.world, normalizedColumns);
 
   const onChunkLoad = (point) => {
     try {
       const column = bot.world?.getColumnAt?.(point);
-      if (column) normalizeColumnSingleValuePalettes(column);
+      if (column && typeof column === 'object') {
+        normalizedColumns.delete(column);
+        normalizeColumnSingleValuePalettes(column);
+        normalizedColumns.add(column);
+      }
     } catch { /* best-effort normalization */ }
   };
   const hasEmitter = typeof bot.on === 'function' && typeof bot.removeListener === 'function';
@@ -73,7 +85,7 @@ export function installFindBlocksFix(bot) {
   let wrappedFindBlocks = null;
   if (originalFindBlocks) {
     wrappedFindBlocks = function guardedFindBlocks(options) {
-      try { normalizeWorldSingleValuePalettes(bot.world); } catch { /* ignore */ }
+      try { normalizeWorldSingleValuePalettes(bot.world, normalizedColumns); } catch { /* ignore */ }
       return originalFindBlocks.call(this, options);
     };
     bot.findBlocks = wrappedFindBlocks;

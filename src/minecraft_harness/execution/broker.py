@@ -38,6 +38,7 @@ class SubmissionBroker:
         self.tokens = {agent: secrets.token_urlsafe(32) for agent in gateway.agent_ids}
         self.server = None
         self.tasks = set()
+        self._in_flight_submits = set()
         self.agent_tasks = {}
         self.writers = set()
         self.socket_path = None
@@ -46,6 +47,8 @@ class SubmissionBroker:
         self.max_connections = max(1, int(config.get("cli_broker_max_connections", 32)))
         self.max_per_agent = max(1, min(self.max_connections, int(config.get("cli_broker_max_per_agent", 6))))
         self.reply_timeout_s = max(0.1, float(config.get("cli_broker_reply_timeout_s", 5.0)))
+        self.read_timeout_s = max(1.0, float(config.get("cli_broker_read_timeout_s", 30.0)))
+        self.op_timeout_s = max(1.0, float(config.get("cli_broker_op_timeout_s", 60.0)))
 
     async def start(self):
         configured_socket = self.gateway.config.get("cli_broker_socket")
@@ -93,11 +96,12 @@ class SubmissionBroker:
             self.server = None
         for writer in list(self.writers):
             writer.close()
-        tasks = list(self.tasks)
+        tasks = list(self.tasks | self._in_flight_submits)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._in_flight_submits.clear()
         self.writers.clear()
         if self.socket_path:
             try:
@@ -115,7 +119,7 @@ class SubmissionBroker:
             if len(self.tasks) > self.max_connections:
                 await self.reply(writer, 429, {"error": "broker connection limit"})
                 return
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(self.read_timeout_s):
                 header = await reader.readuntil(b"\r\n\r\n")
                 if len(header) > 16384:
                     raise ValueError("header too large")
@@ -160,16 +164,17 @@ class SubmissionBroker:
                 body = json.loads(raw) if raw else {}
                 if not isinstance(body, dict):
                     raise ValueError("JSON object required")
-                session = self.gateway.sessions.get(agent)
-                if not session or self.gateway.closing:
-                    await self.reply(writer, 409, {"error": "session unavailable"})
-                    return
-                query = parse_qs(parsed.query)
-                if query.get("session_id", [session["session_id"]]) != [session["session_id"]]:
-                    await self.reply(writer, 409, {"error": "stale session"})
-                    return
-                route = path[4:]
-                code = 200
+            session = self.gateway.sessions.get(agent)
+            if not session or self.gateway.closing:
+                await self.reply(writer, 409, {"error": "session unavailable"})
+                return
+            query = parse_qs(parsed.query)
+            if query.get("session_id", [session["session_id"]]) != [session["session_id"]]:
+                await self.reply(writer, 409, {"error": "stale session"})
+                return
+            route = path[4:]
+            code = 200
+            async with asyncio.timeout(self.op_timeout_s):
                 if method == "GET" and not route:
                     result = {key: session[key] for key in PUBLIC_SESSION_FIELDS if key in session}
                     result["submission_authority"] = "durable_gateway"
@@ -185,7 +190,21 @@ class SubmissionBroker:
                     if not self.gateway.admission.is_set() or agent in self.gateway.control_paused:
                         await self.reply(writer, 409, {"error": "session paused"})
                         return
-                    result = await self.gateway.submit(agent, body.get("source"), body.get("timeout_ms", 60000), body["request_id"])
+                    # Shield submit() across HTTP timeout so an admitted POST always
+                    # finishes persisting its execution_id instead of becoming an orphan.
+                    submit_task = asyncio.create_task(
+                        self.gateway.submit(agent, body.get("source"), body.get("timeout_ms", 60000), body["request_id"])
+                    )
+                    self._in_flight_submits.add(submit_task)
+                    def _release_submit(done_task):
+                        self._in_flight_submits.discard(done_task)
+                        if not done_task.cancelled():
+                            try:
+                                done_task.exception()
+                            except Exception:
+                                pass
+                    submit_task.add_done_callback(_release_submit)
+                    result = await asyncio.shield(submit_task)
                     code = 202
                 elif method == "GET" and len(route) == 2 and route[0] == "programs":
                     result = await self.gateway.status(agent, route[1])
@@ -198,7 +217,7 @@ class SubmissionBroker:
                 else:
                     await self.reply(writer, 404, {"error": "route not found"})
                     return
-                await self.reply(writer, code, result)
+            await self.reply(writer, code, result)
         except (ValueError, UnicodeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             await self.reply(writer, 400, {"error": "invalid request"})
         except asyncio.CancelledError:

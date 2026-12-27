@@ -4,7 +4,7 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { deflateSync } from 'node:zlib';
-import { inspectChat, inspectMovement, PacketFrames, startIdentityProxy, varint } from '../src/identity-proxy.js';
+import { allowChatRate, inspectChat, inspectMovement, PacketFrames, startIdentityProxy, varint } from '../src/identity-proxy.js';
 
 const text = value => Buffer.concat([varint(Buffer.byteLength(value)), Buffer.from(value)]);
 const packet = (id, body = Buffer.alloc(0), compressed = false) => {
@@ -117,4 +117,13 @@ test('serverbound chat strings validate UTF-16 length and reject illegal MC char
   const short = Buffer.concat([varint(10), Buffer.alloc(3, 0x61)]);
   assert.deepEqual(inspectChat(short, 0, 'chat_command'), { reason: 'truncated', length: 10 });
   assert.equal(inspectChat(long, 0, 'position'), null);
+});
+
+test('allowChatRate admits the 5th message at the exact 1000ms window boundary', () => {
+  const times = [];
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(allowChatRate(times, 10000), true);
+  }
+  assert.equal(allowChatRate(times, 10999), false);
+  assert.equal(allowChatRate(times, 11000), true);
 });

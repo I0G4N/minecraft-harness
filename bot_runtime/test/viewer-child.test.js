@@ -193,6 +193,8 @@ test('VIEWER_VIEW_DISTANCE defaults to 4 and worker.js exposes droppedItem and s
   const childSrc = fs.readFileSync(VIEWER_CHILD_PATH, 'utf8');
 
   assert.match(workerSrc, /VIEWER_VIEW_DISTANCE\s*\?\?\s*'4'/);
+  assert.match(workerSrc, /const rawX = entry\.chunkX;/);
+  assert.match(workerSrc, /const x = Number\(rawX\);/);
   assert.match(workerSrc, /timeOfDay:/);
   assert.match(workerSrc, /isRaining:/);
   assert.match(workerSrc, /isSneaking:/);

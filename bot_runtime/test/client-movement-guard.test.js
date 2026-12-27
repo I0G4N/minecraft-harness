@@ -370,3 +370,42 @@ test('installChatAntiKickGuard paces bursts verbatim in FIFO order without excee
   assert.equal(delayedSent, 3);
   guard2.uninstall();
 });
+
+test('installChatAntiKickGuard paces bot.whisper with shared counter and adds jitterPadMs', () => {
+  let nowMs = 10000;
+  let nextId = 1;
+  const timers = new Map();
+  const sent = [];
+  const bot = {
+    chat(msg) { sent.push({ kind: 'chat', at: nowMs, msg }); },
+    whisper(user, msg) { sent.push({ kind: 'whisper', at: nowMs, user, msg }); },
+  };
+  const origChat = bot.chat;
+  const origWhisper = bot.whisper;
+  const guard = installChatAntiKickGuard(bot, {
+    maxCounter: 80,
+    jitterPadMs: 50,
+    now: () => nowMs,
+    setTimer: (fn, ms) => { const id = nextId++; timers.set(id, { fn, at: nowMs + ms, delay: ms }); return id; },
+    clearTimer: (id) => timers.delete(id),
+  });
+  bot.chat('c1');
+  bot.chat('c2');
+  bot.whisper('bob', 'w1');
+  bot.whisper('bob', 'w2');
+  bot.whisper('bob', 'w3');
+  bot.chat('c3');
+  assert.equal(sent.length, 4, 'first 4 chat+whisper messages share the 80-tick burst cap');
+  assert.equal(guard.stats().delayed, 2);
+  assert.equal([...timers.values()][0].delay, 1050, 'msg 5 waits 1000ms + 50ms jitter pad');
+  while (timers.size > 0) {
+    const [id, entry] = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    timers.delete(id);
+    nowMs = entry.at;
+    entry.fn();
+  }
+  assert.deepEqual(sent.map(item => item.kind === 'chat' ? item.msg : `w:${item.msg}`), ['c1', 'c2', 'w:w1', 'w:w2', 'w:w3', 'c3']);
+  guard.uninstall();
+  assert.equal(bot.chat, origChat);
+  assert.equal(bot.whisper, origWhisper);
+});

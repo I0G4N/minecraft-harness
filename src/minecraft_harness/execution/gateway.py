@@ -124,6 +124,7 @@ class ExecutionGateway:
         self.completion_lock = asyncio.Lock()
         self._submission_has_chat = OrderedDict()
         self._agent_telemetry = {}
+        self._telemetry_locks = {}
 
     def _agent_telemetry_path(self, agent_id):
         agent_dir = self.run_dir / "agents" / agent_id
@@ -176,13 +177,10 @@ class ExecutionGateway:
         self._agent_telemetry[agent_id] = state
         return state
 
-    def _persist_agent_telemetry(self, agent_id, state):
-        path = self._agent_telemetry_path(agent_id)
-        if path is None:
-            return
+    def _write_agent_telemetry_payload(self, path, payload):
         tmp_path = path.parent / f".{EXEC_TELEMETRY_FILENAME}.tmp.{os.getpid()}"
         try:
-            tmp_path.write_text(json.dumps(state) + "\n", encoding="utf-8")
+            tmp_path.write_text(payload, encoding="utf-8")
             os.replace(tmp_path, path)
         except OSError:
             try:
@@ -190,17 +188,33 @@ class ExecutionGateway:
             except OSError:
                 pass
 
-    def _record_exec_telemetry(self, agent_id, record):
-        if not isinstance(record, dict) or record.get("status") not in TERMINAL:
+    def _persist_agent_telemetry(self, agent_id, state):
+        path = self._agent_telemetry_path(agent_id)
+        if path is None:
             return
+        self._write_agent_telemetry_payload(path, json.dumps(state) + "\n")
+
+    async def _persist_agent_telemetry_async(self, agent_id):
+        path = self._agent_telemetry_path(agent_id)
+        state = self._agent_telemetry.get(agent_id)
+        if path is None or state is None:
+            return
+        payload = json.dumps(state) + "\n"
+        lock = self._telemetry_locks.setdefault(agent_id, asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(self._write_agent_telemetry_payload, path, payload)
+
+    def _record_exec_telemetry(self, agent_id, record, *, persist=True):
+        if not isinstance(record, dict) or record.get("status") not in TERMINAL:
+            return False
         exec_id = record.get("execution_id")
         if not isinstance(exec_id, str) or not exec_id:
-            return
+            return False
         if self._agent_telemetry_path(agent_id) is None:
-            return
+            return False
         state = self._load_agent_telemetry(agent_id)
         if exec_id in state["seenExecIds"]:
-            return
+            return False
         state["seenExecIds"].append(exec_id)
         if len(state["seenExecIds"]) > _EXEC_TELEMETRY_MAX_SEEN_IDS:
             del state["seenExecIds"][:-_EXEC_TELEMETRY_MAX_SEEN_IDS]
@@ -221,21 +235,27 @@ class ExecutionGateway:
         has_chat = self._submission_has_chat.pop((agent_id, req_id), False) if req_id else False
         if has_chat:
             state["chatExecCalls"] += 1
-        self._persist_agent_telemetry(agent_id, state)
+        if persist:
+            self._persist_agent_telemetry(agent_id, state)
+        return True
 
-    def _record_chat_sent_telemetry(self, agent_id, count):
+    def _record_chat_sent_telemetry(self, agent_id, count, *, persist=True):
         if count <= 0 or self._agent_telemetry_path(agent_id) is None:
-            return
+            return False
         state = self._load_agent_telemetry(agent_id)
         state["chatSentCount"] += count
-        self._persist_agent_telemetry(agent_id, state)
+        if persist:
+            self._persist_agent_telemetry(agent_id, state)
+        return True
 
-    def _record_death_telemetry(self, agent_id, count):
+    def _record_death_telemetry(self, agent_id, count, *, persist=True):
         if count <= 0 or self._agent_telemetry_path(agent_id) is None:
-            return
+            return False
         state = self._load_agent_telemetry(agent_id)
         state["deathCount"] += count
-        self._persist_agent_telemetry(agent_id, state)
+        if persist:
+            self._persist_agent_telemetry(agent_id, state)
+        return True
 
     def sync_run_deadline(self, *, deadline=None, remaining_run_ms=None):
         """Synchronize the run wall-clock deadline used for background job TTLs."""
@@ -553,6 +573,7 @@ class ExecutionGateway:
         self.node_cursors[agent] = cursor
         self_chat_count = 0
         death_count = 0
+        telemetry_dirty = False
         self_name = session.get("username") or agent
         for event in events:
             self._observe_runtime_epoch(agent, event.get('session_id'), event.get('runtime_epoch'))
@@ -567,11 +588,13 @@ class ExecutionGateway:
                     death_count += 1
                 elif kind in _TERMINAL_EVENT_KINDS:
                     if isinstance(payload, dict) and isinstance(payload.get("record"), dict):
-                        self._record_exec_telemetry(agent, payload["record"])
+                        telemetry_dirty = self._record_exec_telemetry(agent, payload["record"], persist=False) or telemetry_dirty
         if self_chat_count > 0:
-            self._record_chat_sent_telemetry(agent, self_chat_count)
+            telemetry_dirty = self._record_chat_sent_telemetry(agent, self_chat_count, persist=False) or telemetry_dirty
         if death_count > 0:
-            self._record_death_telemetry(agent, death_count)
+            telemetry_dirty = self._record_death_telemetry(agent, death_count, persist=False) or telemetry_dirty
+        if telemetry_dirty:
+            await self._persist_agent_telemetry_async(agent)
         self._check(result, session, allow_expired=closing)
         ack = await self._request("POST", f"/v1/sessions/{agent}/events/ack", {**self._identity(session), "cursor": cursor}, agent)
         self._check(ack, session, allow_expired=closing)
@@ -606,6 +629,7 @@ class ExecutionGateway:
             pending, created = await self._record("reserve_submission", agent_id, request_id, digest, pending)
             if not created:
                 return pending
+            record = None
             try:
                 record = await self._request("POST", f"/v1/sessions/{agent_id}/programs", {"request_id": request_id, "request_sequence": pending["request_sequence"],
                                               "source": source, "timeout_ms": timeout_ms, **self._identity(session)}, agent_id)
@@ -614,7 +638,14 @@ class ExecutionGateway:
                 await self._record("append", "execution_accepted", record, actor_id=agent_id, execution_id=record.get("execution_id"), world_epoch=expected_epoch)
                 return record
             except asyncio.CancelledError:
-                known = await self._record("submission", agent_id, request_id) or pending
+                if isinstance(record, dict) and record.get("execution_id"):
+                    try:
+                        await asyncio.shield(self._record("update_submission", agent_id, request_id, record))
+                    except Exception:
+                        pass
+                    known = record
+                else:
+                    known = await self._record("submission", agent_id, request_id) or pending
                 if known.get("execution_id"):
                     try:
                         await asyncio.shield(self.cancel(agent_id, known["execution_id"]))
@@ -650,7 +681,8 @@ class ExecutionGateway:
                 await self._record("state_event", key, True, "execution_finished", record,
                                    actor_id=agent_id, execution_id=record["execution_id"],
                                    world_epoch=record.get("world_epoch", self.world_epoch), runtime_epoch=record.get("runtime_epoch") or 0)
-                self._record_exec_telemetry(agent_id, record)
+                if self._record_exec_telemetry(agent_id, record, persist=False):
+                    await self._persist_agent_telemetry_async(agent_id)
         return record
 
     async def execute(self, agent_id, source, timeout_ms=60000, request_id=None):

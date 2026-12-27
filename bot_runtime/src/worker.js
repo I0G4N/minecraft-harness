@@ -223,6 +223,7 @@ const controlOwners = new Map();
 const timerOwners = new Map();
 let goalOwner = null;
 let digOwner = null;
+let digOwnerToken = null;
 let inBackgroundCallback = 0;
 const runDeadline = performance.now() + (config.runDeadlineAt ? Math.max(0, config.runDeadlineAt - Date.now()) : config.remainingRunMs ?? 129600000);
 const makeScope = (id, jobId = null) => ({ id, jobId, actions: new Set(), timers: new Map(), abortControllers: new Set(), listeners: [], closed: false, cancelled: false, functionDone: false, logCount: 0, logBytes: 0, logsSuppressed: 0, logsTruncated: 0, lastLogLevel: null, lastLogMessage: null, consecutiveSameLog: 0, repeatedLogCount: 0 });
@@ -236,7 +237,7 @@ function stopScopeMotion(scope) {
       controlOwners.delete(name);
     }
     if (goalOwner === scope) { try { bot?.pathfinder?.setGoal(null); goalStopped = true; } catch {} goalOwner = null; }
-    if (digOwner === scope) { try { bot?.stopDigging?.(); diggingStopped = true; } catch {} digOwner = null; }
+    if (digOwner === scope) { try { bot?.stopDigging?.(); diggingStopped = true; } catch {} digOwner = null; digOwnerToken = null; }
   });
   return { controlsStopped, goalStopped, diggingStopped };
 }
@@ -293,7 +294,7 @@ function emitScopedLogLine(scope, level, message, argTruncated = false, { priori
     scope.logCount++;
   }
   if (scope === currentScope) recordLog(level, bounded);
-  send({ type: 'log', execution_id: scope.id, job_id: scope.jobId, level, message: bounded });
+  send({ type: 'log', execution_id: scope.id, job_id: scope.jobId, level, message: bounded, ...(priority ? { priority: true } : {}) });
 }
 function flushRepeatedLog(scope) {
   if (!scope || scope.closed || scope.repeatedLogCount <= 0) return;
@@ -419,12 +420,65 @@ function serializeWithinFrame(buildMessage, rawResult, resultLimit = effectiveRe
 function trackPromise(scope, value) {
   if (!scope || !value || typeof value.then !== 'function') return value;
   scope.actions.add(value);
-  Promise.resolve(value).then(() => scope.actions.delete(value), () => scope.actions.delete(value));
+  const onFulfilled = () => {
+    scope.actions.delete(value);
+    maybeReclaimLeftoverScope(scope);
+  };
+  const onRejected = (err) => {
+    scope.actions.delete(value);
+    if (scope.completed && leftoverScopes.has(scope)) {
+      if (!(pathfinderRejectionGuardEnabled && isPathfinderRejection(err))) {
+        recordBackgroundLog(`[async error] ${safeString(err?.message ?? err).slice(0, 200)}`);
+      }
+    }
+    maybeReclaimLeftoverScope(scope);
+  };
+  Promise.resolve(value).then(onFulfilled, onRejected);
   return value;
 }
 
 const instrumented = new WeakMap();
 const containerMethods = ['withdraw', 'deposit', 'close', 'putInput', 'putFuel', 'takeOutput', 'takeInput', 'takeFuel', 'enchant', 'combine', 'trade'];
+
+function installStopDiggingGuard(client) {
+  if (!client || typeof client.stopDigging !== 'function') return () => {};
+  const desc = Object.getOwnPropertyDescriptor(client, 'stopDigging');
+  if (desc && !desc.configurable) return () => {};
+  let currentImpl = client.stopDigging;
+  const wrapped = function stopDigging(...args) {
+    const scope = scopes.getStore();
+    if (scope?.closed) throw new Error('Execution has ended');
+    if (scope) recordApi('stopDigging', args);
+    digOwner = null;
+    digOwnerToken = null;
+    return currentImpl.apply(this, args);
+  };
+  Object.defineProperty(client, 'stopDigging', {
+    configurable: true,
+    enumerable: desc ? Boolean(desc.enumerable) : true,
+    get() { return wrapped; },
+    set(next) {
+      if (typeof next === 'function' && next !== wrapped) {
+        currentImpl = next;
+      }
+    },
+  });
+  const names = instrumented.get(client) ?? new Set();
+  names.add('stopDigging');
+  instrumented.set(client, names);
+  return () => {
+    const namesSet = instrumented.get(client);
+    if (namesSet) namesSet.delete('stopDigging');
+    try {
+      Object.defineProperty(client, 'stopDigging', {
+        configurable: true,
+        enumerable: desc ? Boolean(desc.enumerable) : true,
+        writable: true,
+        value: currentImpl,
+      });
+    } catch {}
+  };
+}
 
 function instrumentMethod(target, name) {
   const original = target?.[name];
@@ -436,16 +490,28 @@ function instrumentMethod(target, name) {
     const scope = scopes.getStore();
     if (scope?.closed) throw new Error('Execution has ended');
     if (scope && (target === bot || (bot && target === bot.pathfinder))) recordApi(name, args);
+    let currentDigToken = null;
     if (target === bot && name === 'setControlState') {
       if (args[1]) controlOwners.set(args[0], scope); else controlOwners.delete(args[0]);
     } else if (target === bot && name === 'clearControlStates') controlOwners.clear();
-    else if (target === bot && name === 'dig') digOwner = scope;
-    else if (target === bot && name === 'stopDigging') digOwner = null;
-    else if (target === bot?.pathfinder && name === 'setGoal') goalOwner = args[0] ? scope : null;
+    else if (target === bot && name === 'dig') {
+      currentDigToken = {};
+      digOwner = scope;
+      digOwnerToken = currentDigToken;
+    } else if (target === bot && name === 'stopDigging') {
+      digOwner = null;
+      digOwnerToken = null;
+    } else if (target === bot?.pathfinder && name === 'setGoal') goalOwner = args[0] ? scope : null;
     const result = original.apply(this, args);
     if (result && typeof result.then === 'function') {
       if (target === bot && name === 'dig') {
-        Promise.resolve(result).finally(() => { if (digOwner === scope) digOwner = null; });
+        const clearDigOwner = () => {
+          if (digOwnerToken === currentDigToken) {
+            digOwner = null;
+            digOwnerToken = null;
+          }
+        };
+        Promise.resolve(result).then(clearDigOwner, clearDigOwner);
       }
       Promise.resolve(result).then(value => {
         if (value && typeof value === 'object') for (const method of containerMethods) instrumentMethod(value, method);
@@ -532,6 +598,7 @@ const entityViewCache = new WeakMap();
 const proxyToRealEntity = new WeakMap();
 const entityVectorCaches = new WeakMap();
 const arrayViewCache = new WeakMap();
+const entityArrayViewCache = new WeakMap();
 const entitiesViewCache = new WeakMap();
 const playerViewCache = new WeakMap();
 const playersViewCache = new WeakMap();
@@ -614,13 +681,17 @@ function getEntityVectorView(entity, key) {
   return cache[key];
 }
 
-function readOnlyArrayView(arr) {
+function readOnlyArrayView(arr, mapItem = null) {
   if (!Array.isArray(arr)) return arr;
-  let proxy = arrayViewCache.get(arr);
+  const cache = mapItem ? entityArrayViewCache : arrayViewCache;
+  let proxy = cache.get(arr);
   if (proxy) return proxy;
   proxy = new Proxy(arr, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
+      if (mapItem && typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop)) {
+        return mapItem(value);
+      }
       if (typeof value === 'function' && prop !== 'constructor') {
         return function (...args) { return value.apply(receiver, args); };
       }
@@ -634,10 +705,13 @@ function readOnlyArrayView(arr) {
       const desc = Reflect.getOwnPropertyDescriptor(target, prop);
       if (!desc) return undefined;
       if (!desc.configurable) return desc;
-      return { ...desc, writable: false };
+      const value = (mapItem && typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop))
+        ? mapItem(Reflect.get(target, prop, target))
+        : desc.value;
+      return { ...desc, writable: false, ...(mapItem ? { value } : {}) };
     },
   });
-  arrayViewCache.set(arr, proxy);
+  cache.set(arr, proxy);
   return proxy;
 }
 
@@ -677,6 +751,7 @@ function entityView(entity) {
     get(target, prop, receiver) {
       if (prop === 'position' || prop === 'velocity') return getEntityVectorView(target, prop);
       if (prop === 'metadata' && Array.isArray(target.metadata)) return readOnlyArrayView(target.metadata);
+      if (prop === 'passengers' && Array.isArray(target.passengers)) return readOnlyArrayView(target.passengers, entityView);
       if (prop === 'vehicle') return entityView(target.vehicle);
       const value = Reflect.get(target, prop, receiver);
       if (typeof value === 'function' && prop !== 'constructor') {
@@ -695,6 +770,7 @@ function entityView(entity) {
       let value;
       if (prop === 'position' || prop === 'velocity') value = getEntityVectorView(target, prop);
       else if (prop === 'metadata' && Array.isArray(target.metadata)) value = readOnlyArrayView(target.metadata);
+      else if (prop === 'passengers' && Array.isArray(target.passengers)) value = readOnlyArrayView(target.passengers, entityView);
       else if (prop === 'vehicle') value = entityView(target.vehicle);
       else value = Reflect.get(target, prop, target);
       return desc.configurable
@@ -1259,6 +1335,7 @@ function installBot(client) {
   }
   const emitterMethods = new Set(['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'off', 'removeListener', 'removeAllListeners', 'emit']);
   try {
+    botListenerDisposers.push(installStopDiggingGuard(client));
     for (const name of Object.keys(client)) if (!emitterMethods.has(name)) instrumentMethod(client, name);
     if (client.pathfinder) {
       instrumentMethod(client.pathfinder, 'goto');
@@ -1783,8 +1860,13 @@ function setupViewer() {
         if (Array.isArray(entries)) {
           for (const entry of entries) {
             if (!entry?.column || typeof entry.column.toJson !== 'function') continue;
-            if (!Number.isInteger(entry.chunkX) || !Number.isInteger(entry.chunkZ)) continue;
-            enqueueViewerChunkKey(entry.chunkX, entry.chunkZ);
+            const rawX = entry.chunkX;
+            const rawZ = entry.chunkZ;
+            if (rawX === null || rawX === undefined || rawX === '' || rawZ === null || rawZ === undefined || rawZ === '') continue;
+            const x = Number(rawX);
+            const z = Number(rawZ);
+            if (!Number.isInteger(x) || !Number.isInteger(z)) continue;
+            enqueueViewerChunkKey(x, z);
           }
           return;
         }
@@ -2174,6 +2256,35 @@ function makeFakeBot() {
   fake.setControlState = (name, value) => { fake.controlState[name] = value; };
   fake.pathfinder = { setGoal: () => {}, goto: async () => {}, isMoving: () => false };
   fake.chat = (message) => send({ type: 'fake_chat_broadcast', username: fake.username, message: String(message).slice(0, 4096) });
+  fake.targetDigBlock = null;
+  let fakeDigReject = null;
+  const fakeNoop = () => {};
+  fake.stopDigging = fakeNoop;
+  fake.dig = (block) => new Promise((resolve, reject) => {
+    if (block?.obstructed) {
+      reject(new Error('Block not in view'));
+      return;
+    }
+    if (fake.targetDigBlock) fake.stopDigging();
+    fake.targetDigBlock = block ?? { name: 'stone' };
+    fakeDigReject = reject;
+    fake.stopDigging = () => {
+      if (!fake.targetDigBlock) return;
+      fake.targetDigBlock = null;
+      const cancel = fakeDigReject;
+      fakeDigReject = null;
+      fake.stopDigging = fakeNoop;
+      cancel?.(new Error('Digging aborted'));
+    };
+    const timer = setTimeout(() => {
+      if (fakeDigReject !== reject) return;
+      fake.targetDigBlock = null;
+      fakeDigReject = null;
+      fake.stopDigging = fakeNoop;
+      resolve();
+    }, Number(block?.digMs) || 5000);
+    timer.unref?.();
+  });
   fake.fake = {
     mode: 'fake',
     wait: (ms) => new Promise(resolve => setTimeout(() => resolve('fake_wait_done'), ms)),
@@ -2515,6 +2626,7 @@ async function execute(message) {
   let result;
   let error;
   let timedOut = false;
+  let stoppedMotion = null;
   try {
     const guardedSource = instrumentLoopDeadlines(message.source, {
       // The injector fails safe (returns the original source) rather than
@@ -2542,7 +2654,7 @@ async function execute(message) {
         timedOut = true;
         error = { name: 'TimeoutError', message: caught.message || 'Program exceeded its deadline' };
         if (config.paperSingleProgram === true && leftoverPolicy) {
-          stopScopeMotion(scope);
+          stoppedMotion = stopScopeMotion(scope);
           if (scope.actions.size > 0 || scope.timers.size > 0) {
             pendingRuntimeNotices.push(
               `[runtime] Previous execution timed out with ${scope.actions.size} pending action(s) and ${scope.timers.size} timer(s) still active; its movement controls were stopped, while unguarded async callbacks may continue.`
@@ -2562,12 +2674,16 @@ async function execute(message) {
   }
   // A timed-out execution was detached by the supervisor. Its leftover work
   // keeps running, but this invocation must not emit a second completion.
-  if (scope.aborted) {
+  const externallyAborted = Boolean(scope.aborted);
+  if (timedOut && config.paperSingleProgram === true && leftoverPolicy) {
+    scope.aborted = true;
+  }
+  if (externallyAborted) {
     retainLeftover(scope);
     drainPendingExecutions();
     return;
   }
-  completeScope(scope, result, error, timedOut);
+  completeScope(scope, result, error, timedOut, { motion: stoppedMotion });
   drainPendingExecutions();
 }
 
@@ -2626,7 +2742,10 @@ function completeScope(scope, result, error, timedOut, options = {}) {
     // not clear controls; a later program can observe and continue them.
     summary = { logs_suppressed: scope.logsSuppressed, logs_truncated: scope.logsTruncated, log_bytes: scope.logBytes,
       timers_cleared: 0, listeners_removed: 0, unfinished_actions: unfinishedActions,
-      movement_controls_stopped: 0, pathfinder_goal_stopped: false, leftover_retained: true };
+      movement_controls_stopped: options.motion?.controlsStopped ?? 0,
+      pathfinder_goal_stopped: Boolean(options.motion?.goalStopped),
+      digging_stopped: Boolean(options.motion?.diggingStopped),
+      leftover_retained: true };
     retainLeftover(scope);
   } else {
     summary = cleanup(scope);
@@ -2707,9 +2826,9 @@ process.on('message', (message) => {
       const scope = currentScope;
       scope.cancelled = true;
       if (config.paperSingleProgram === true && leftoverPolicy) {
-        stopScopeMotion(scope);
+        const motion = stopScopeMotion(scope);
         scope.aborted = true;
-        completeScope(scope, null, { name: 'CancelledError', message: 'Cancelled by caller' }, false, { forceNeedsReset: false, resetReason: 'cancelled' });
+        completeScope(scope, null, { name: 'CancelledError', message: 'Cancelled by caller' }, false, { forceNeedsReset: false, resetReason: 'cancelled', motion });
         drainPendingExecutions();
       }
     }
@@ -2738,6 +2857,13 @@ process.on('disconnect', () => process.exit(0));
 process.on('uncaughtException', error => handleAsyncFatal(error, 'UNCAUGHT_EXCEPTION'));
 let ignoredPathfinderRejections = 0;
 process.on('unhandledRejection', error => {
+  // Detached async loops stopped by mcWindowCheck() after timeout/cancel reject
+  // outside the main execution's await chain; never let that trigger softReset
+  // and wipe unrelated live daemons.
+  if (error && (error.code === 'ERR_EXECUTION_DEADLINE' || error.code === 'ERR_EXECUTION_CANCELLED')) {
+    recordBackgroundLog(`[aborted loop stopped] ${safeString(error.message ?? error.code).slice(0, 160)}`);
+    return;
+  }
   // Pathfinder's normal route outcomes can reject derived/background promises
   // after their caller has moved on. That is not a worker-fatal condition.
   if (pathfinderRejectionGuardEnabled && isPathfinderRejection(error)) {

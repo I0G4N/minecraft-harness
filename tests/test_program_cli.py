@@ -170,7 +170,7 @@ class RenderProgramTextTests(unittest.TestCase):
             },
         }
         lines = render_program_text(result).splitlines()
-        self.assertEqual(lines[0], "Error: Unexpected token ';'")
+        self.assertEqual(lines[0], "SyntaxError: Unexpected token ';'")
         self.assertEqual(lines[1], "  at execution-abc.js:11")
         self.assertIn("__mcWindowCheck", lines[2])
         self.assertEqual(lines[3].strip(), "^")
@@ -186,7 +186,7 @@ class RenderProgramTextTests(unittest.TestCase):
         }
         self.assertEqual(
             render_program_text(result).splitlines(),
-            ["Error: x is not a function", "  at execution-def.js:3:7", "Status: failed"],
+            ["TypeError: x is not a function", "  at execution-def.js:3:7", "  at foo", "Status: failed"],
         )
 
     def test_error_without_stack_stays_compact(self):
@@ -443,3 +443,116 @@ class RenderProgramTextTests(unittest.TestCase):
             self.assertIn("mineflayer-pathfinder/readme.md", paths)
             self.assertIn("minecraft-data/doc/api.md", paths)
             self.assertTrue(any(p.startswith("prismarine-chunk/") for p in paths))
+
+    def test_render_program_text_caps_stack_frames_at_5_and_shows_reset_reason_and_detail(self):
+        stack = "SoftResetError: Bot client reset\n" + "\n".join(
+            f"    at fn{i} (execution-xyz.js:{i + 1}:2)" for i in range(8)
+        )
+        text = render_program_text({
+            "status": "interrupted",
+            "reset_reason": "bot_disconnected",
+            "detail": {"reason": "kicked", "message": "fly is not enabled"},
+            "error": {"name": "SoftResetError", "message": "Bot client reset", "stack": stack},
+        })
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "SoftResetError: Bot client reset")
+        frame_lines = [line for line in lines if line.startswith("  at ")]
+        self.assertEqual(len(frame_lines), 5)
+        self.assertIn("Reset reason: bot_disconnected", lines)
+        self.assertTrue(any(line.startswith("Detail: ") and "fly is not enabled" in line for line in lines))
+        self.assertEqual(lines[-1], "Status: interrupted")
+
+    def test_bundle_local_requires_template_expressions_nested_backticks_block_regex_and_file_map(self):
+        from minecraft_harness.program_cli import bundle_local_requires
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.js").write_text("module.exports = 'A';\n", encoding="utf-8")
+            (root / "b.js").write_text("module.exports = 'B';\n", encoding="utf-8")
+            (root / "c.js").write_text("module.exports = 4;\n", encoding="utf-8")
+            entry = root / "main.js"
+            src = (
+                "const x = `prefix ${require('./a.js')} ${`inner ${require('./b.js')}`}`;\n"
+                r"if (true) { void 0; } /require('\.\/fake-after-block\.js')/.test(x);" "\n"
+                "const f = () => { return 1; }\n"
+                r"/require('\.\/fake-after-arrow\.js')/.test(x);" "\n"
+                "const y = ({ v: 8 } / 2) + require('./c.js');\n"
+                "return x + y;\n"
+            )
+            bundled = bundle_local_requires(src, entry)
+            self.assertIn("module.exports = 'A';", bundled)
+            self.assertIn("module.exports = 'B';", bundled)
+            self.assertIn("module.exports = 4;", bundled)
+            self.assertNotIn("fake-after-block.js", bundled)
+            self.assertNotIn("fake-after-arrow.js", bundled)
+            map_line = bundled.splitlines()[-1]
+            self.assertTrue(map_line.startswith("// __mcFileMap: "), map_line)
+            file_map = json.loads(map_line[len("// __mcFileMap: "):])
+            by_name = {item[0]: (item[1], item[2]) for item in file_map}
+            exec_lines = ["(async function(bot, require, console, globalThis) {", *bundled.splitlines()]
+            for name, (start, end) in by_name.items():
+                self.assertGreaterEqual(start, 3)
+                self.assertLessEqual(start, end)
+                if name == "a.js":
+                    self.assertEqual(exec_lines[start - 1], "module.exports = 'A';")
+                elif name == "b.js":
+                    self.assertEqual(exec_lines[start - 1], "module.exports = 'B';")
+                elif name == "c.js":
+                    self.assertEqual(exec_lines[start - 1], "module.exports = 4;")
+
+    def test_exit_code_nonzero_for_cancelled_exec_and_zero_for_cancel_command(self):
+        exec_id = "12345678-1234-5678-1234-567812345678"
+
+        async def handle(request):
+            return httpx.Response(200, json={"status": "cancelled", "execution_id": exec_id})
+
+        original_client = httpx.AsyncClient
+
+        def client_factory(**kwargs):
+            return original_client(**kwargs, transport=httpx.MockTransport(handle))
+
+        base = ["--url", "http://runtime.test", "--agent", "alice", "--token-env", "TEST_PLAYER_TOKEN"]
+        with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": "tok"}, clear=False), \
+             patch("minecraft_harness.program_cli.httpx.AsyncClient", client_factory):
+            with patch("sys.stdout", io.StringIO()):
+                rc_status = main([*base, "status", "--execution-id", exec_id])
+            with patch("sys.stdout", io.StringIO()):
+                rc_cancel = main([*base, "cancel", "--execution-id", exec_id])
+        self.assertEqual(rc_status, 1)
+        self.assertEqual(rc_cancel, 0)
+
+    def test_exec_cancel_during_in_flight_post_warns_with_request_id(self):
+        async def run():
+            post_started = asyncio.Event()
+
+            async def handle(request):
+                if request.url.path.endswith("/sessions/alice"):
+                    return httpx.Response(200, json={"run_id": "run", "world_epoch": 1})
+                post_started.set()
+                await asyncio.sleep(5)
+                return httpx.Response(202, json={"status": "running", "execution_id": "late"})
+
+            original_client = httpx.AsyncClient
+
+            def client_factory(**kwargs):
+                return original_client(**kwargs, transport=httpx.MockTransport(handle))
+
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "action.js"
+                source.write_text("return 1")
+                args = argparse.Namespace(
+                    url="http://runtime.test", agent="alice", token_env="TEST_PLAYER_TOKEN",
+                    command="exec", file=source, request_id="req-inflight-1", timeout_ms=60000, wait_ms=5000,
+                )
+                stderr = io.StringIO()
+                with patch.dict(os.environ, {"TEST_PLAYER_TOKEN": "tok"}), \
+                     patch("minecraft_harness.program_cli.httpx.AsyncClient", client_factory), \
+                     patch("sys.stderr", stderr):
+                    task = asyncio.create_task(invoke(args))
+                    await asyncio.wait_for(post_started.wait(), timeout=2.0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertIn("req-inflight-1", stderr.getvalue())
+
+        asyncio.run(run())

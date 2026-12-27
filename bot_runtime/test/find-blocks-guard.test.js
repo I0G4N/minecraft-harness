@@ -107,3 +107,35 @@ test('normalizeWorldSingleValuePalettes supports prismarine-world WorldSync (get
   assert.deepEqual(col2.sections[0].palette, [0]);
   dispose2();
 });
+
+test('installFindBlocksFix skips already-normalized columns on repeated findBlocks calls', () => {
+  const baseCol = new Chunk1204();
+  let sectionsReads = 0;
+  const trackedCol = {
+    get sections() {
+      sectionsReads += 1;
+      return baseCol.sections;
+    },
+  };
+  const bot = new EventEmitter();
+  bot.world = {
+    columns: { '0,0': trackedCol },
+    getColumnAt: () => trackedCol,
+  };
+  bot.findBlocks = () => [];
+  const dispose = installFindBlocksFix(bot);
+  assert.equal(sectionsReads, 1, 'initial pass normalizes column once');
+  bot.findBlocks({});
+  bot.findBlocks({});
+  bot.findBlocks({});
+  assert.equal(sectionsReads, 1, 'subsequent findBlocks calls must skip normalized columns');
+  bot.emit('chunkColumnLoad', { x: 0, y: 0, z: 0 });
+  assert.equal(sectionsReads, 2, 'chunkColumnLoad re-normalizes reloaded column');
+  bot.findBlocks({});
+  assert.equal(sectionsReads, 2);
+  const sneaky = new Chunk1204();
+  bot.world.columns['1,0'] = sneaky;
+  bot.findBlocks({});
+  assert.deepEqual(sneaky.sections[0].palette, [0]);
+  dispose();
+});

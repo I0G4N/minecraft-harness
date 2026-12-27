@@ -323,7 +323,10 @@ class Session {
         }
       } else if (message.type === 'log' && this.current?.record.execution_id === message.execution_id) {
         const record = this.current.record;
-        if (record.logs.length < this.config.maxLogs) record.logs.push({ level: message.level, message: message.message });
+        const logCap = message.priority === true
+          ? this.config.maxLogs + (this.config.priorityLogReserve ?? 48)
+          : this.config.maxLogs;
+        if (record.logs.length < logCap) record.logs.push({ level: message.level, message: message.message });
         this.event('program_log', { level: message.level, message: message.message }, record.execution_id, 'agent_claim');
       } else if (message.type === 'abort_ack') {
         const entry = this.aborting.get(message.execution_id);
@@ -837,6 +840,7 @@ export async function start(options = {}) {
     maxRetainedExecutions: options.maxRetainedExecutions ?? Number(process.env.MAX_RETAINED_EXECUTIONS ?? 128),
     maxQueue: options.maxQueue ?? Number(process.env.MAX_QUEUE ?? 32),
     maxLogs: options.maxLogs ?? Number(process.env.MAX_PROGRAM_LOGS ?? 128),
+    priorityLogReserve: options.priorityLogReserve ?? Number(process.env.PRIORITY_LOG_RESERVE ?? 48),
     maxLogBytes: options.maxLogBytes ?? Number(process.env.MAX_PROGRAM_LOG_BYTES ?? 262144),
     maxResultBytes: options.maxResultBytes ?? Number(process.env.MAX_RESULT_BYTES ?? 262144),
     maxResponseBytes: options.maxResponseBytes ?? Number(process.env.MAX_RESPONSE_BYTES ?? 4194304),

@@ -253,11 +253,13 @@ export function installChatAntiKickGuard(bot, options = {}) {
       stats: () => ({ installed: false, sent: 0, delayed: 0, queued: 0, droppedOverflow: 0 }),
     };
   }
-  const original = bot.chat;
+  const originalChat = bot.chat;
+  const originalWhisper = typeof bot.whisper === 'function' ? bot.whisper : null;
   const costPerMsg = options.costPerMsg ?? 20;
   const tickMs = options.tickMs ?? 50;
   const maxCounter = options.maxCounter ?? 160;
   const maxQueue = options.maxQueue ?? 32;
+  const jitterPadMs = options.jitterPadMs ?? 50;
   const now = typeof options.now === 'function' ? options.now : Date.now;
   const setTimer = options.setTimer ?? setTimeout;
   const clearTimer = options.clearTimer ?? clearTimeout;
@@ -281,7 +283,8 @@ export function installChatAntiKickGuard(bot, options = {}) {
   function schedule() {
     if (uninstalled || timer !== null || queue.length === 0) return;
     decay();
-    const delayMs = Math.max(tickMs, Math.ceil((counter + costPerMsg - maxCounter) * tickMs));
+    const rawDelayMs = Math.ceil((counter + costPerMsg - maxCounter) * tickMs);
+    const delayMs = Math.max(tickMs, rawDelayMs > 0 ? rawDelayMs + jitterPadMs : tickMs);
     timer = setTimer(flush, delayMs);
   }
 
@@ -296,7 +299,7 @@ export function installChatAntiKickGuard(bot, options = {}) {
         stats.sent += 1;
         runRaw(() => {
           try {
-            original.apply(item.thisArg, item.args);
+            item.fn.apply(item.thisArg, item.args);
           } catch {
             // Delayed flush runs asynchronously after the caller scope may have
             // closed; never let a stale-scope error crash the worker via softReset.
@@ -309,29 +312,40 @@ export function installChatAntiKickGuard(bot, options = {}) {
     }
   }
 
-  const guardedChat = function guardedChat(...args) {
-    if (uninstalled) return original.apply(this, args);
+  function enqueueOrSend(fn, thisArg, args) {
+    if (uninstalled) return fn.apply(thisArg, args);
     decay();
     if (queue.length === 0 && counter + costPerMsg <= maxCounter) {
       counter += costPerMsg;
       stats.sent += 1;
-      return original.apply(this, args);
+      return fn.apply(thisArg, args);
     }
-    queue.push({ thisArg: this, args });
+    queue.push({ fn, thisArg, args });
     if (queue.length > maxQueue) {
       queue.shift();
       stats.droppedOverflow += 1;
     }
     stats.delayed += 1;
-    const delayMs = Math.max(tickMs, Math.ceil((counter + costPerMsg - maxCounter) * tickMs));
+    const rawDelayMs = Math.ceil((counter + costPerMsg - maxCounter) * tickMs);
+    const delayMs = Math.max(tickMs, rawDelayMs > 0 ? rawDelayMs + jitterPadMs : tickMs);
     if (onDelayed) {
       try { onDelayed({ total: stats.delayed, delayMs, queued: queue.length }); } catch { /* diagnostics */ }
     }
     schedule();
     return undefined;
+  }
+
+  const guardedChat = function guardedChat(...args) {
+    return enqueueOrSend(originalChat, this, args);
   };
+  const guardedWhisper = originalWhisper
+    ? function guardedWhisper(...args) {
+        return enqueueOrSend(originalWhisper, this, args);
+      }
+    : null;
 
   bot.chat = guardedChat;
+  if (guardedWhisper) bot.whisper = guardedWhisper;
   return {
     uninstall() {
       uninstalled = true;
@@ -340,7 +354,8 @@ export function installChatAntiKickGuard(bot, options = {}) {
         timer = null;
       }
       queue.length = 0;
-      if (bot.chat === guardedChat) bot.chat = original;
+      if (bot.chat === guardedChat) bot.chat = originalChat;
+      if (guardedWhisper && bot.whisper === guardedWhisper) bot.whisper = originalWhisper;
     },
     stats: () => ({ ...stats, queued: queue.length }),
   };

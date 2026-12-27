@@ -35,124 +35,86 @@ _REGEX_PREV_KEYWORDS = frozenset({
     "return", "case", "throw", "typeof", "void", "delete", "in",
     "instanceof", "new", "yield", "await", "of", "else", "do",
 })
+_EXPR_BRACE_PREV_KEYWORDS = _REGEX_PREV_KEYWORDS - {"else", "do"}
 
 
-def _strip_js_comments(code: str) -> str:
-    """Replace // and /* ... */ JS comments with spaces, preserving strings, regexes, and newlines."""
-    out: list[str] = []
+def _is_regex_start(last_sig_char: str, last_ident: str, last_closed_brace_kind: str) -> bool:
+    if last_sig_char == "":
+        return True
+    if last_sig_char in "([{,;:=!&|?+-*%<>~^":
+        return True
+    if last_ident in _REGEX_PREV_KEYWORDS:
+        return True
+    if last_sig_char == "}" and last_closed_brace_kind == "block":
+        return True
+    return False
+
+
+def _scan_js_code(code: str, *, collect_requires: bool = False) -> tuple[str, list[str]]:
+    """Single-pass JS lexer handling comments, strings, regexes, block/expr braces, and nested template `${...}`."""
+    out: list[str] | None = None if collect_requires else []
+    specs: list[str] = []
     i = 0
     n = len(code)
     in_quote: str | None = None
+    in_template = False
     in_regex = False
     in_regex_class = False
+    brace_stack: list[str] = []
+    last_closed_brace_kind = ""
     last_sig_char = ""
+    prev_sig_char = ""
     last_ident = ""
+
+    def emit(text: str) -> None:
+        if out is not None:
+            out.append(text)
+
     while i < n:
         ch = code[i]
         if in_quote is not None:
-            out.append(ch)
+            emit(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(code[i + 1])
+                emit(code[i + 1])
                 i += 2
                 continue
             if ch == in_quote:
                 in_quote = None
+                prev_sig_char = last_sig_char
                 last_sig_char = ch
                 last_ident = ""
             i += 1
             continue
-        if in_regex:
-            out.append(ch)
+        if in_template:
             if ch == "\\" and i + 1 < n:
-                out.append(code[i + 1])
+                emit(ch)
+                emit(code[i + 1])
                 i += 2
                 continue
-            if ch == "[":
-                in_regex_class = True
-            elif ch == "]":
-                in_regex_class = False
-            elif ch == "/" and not in_regex_class:
-                in_regex = False
-                last_sig_char = "/"
+            if ch == "`":
+                in_template = False
+                emit(ch)
+                prev_sig_char = last_sig_char
+                last_sig_char = "`"
                 last_ident = ""
-            elif ch == "\n":
-                in_regex = False
-                in_regex_class = False
-            i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            in_quote = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n:
-            nxt = code[i + 1]
-            if nxt == "/":
-                out.append("  ")
-                i += 2
-                while i < n and code[i] != "\n":
-                    out.append(" ")
-                    i += 1
-                continue
-            if nxt == "*":
-                out.append("  ")
-                i += 2
-                while i < n:
-                    if code[i] == "*" and i + 1 < n and code[i + 1] == "/":
-                        out.append("  ")
-                        i += 2
-                        break
-                    out.append("\n" if code[i] == "\n" else " ")
-                    i += 1
-                continue
-            if (
-                last_sig_char == ""
-                or last_sig_char in "([{,;:=!&|?+-*%<>~^"
-                or last_ident in _REGEX_PREV_KEYWORDS
-            ):
-                in_regex = True
-                in_regex_class = False
-                out.append(ch)
                 i += 1
                 continue
-        out.append(ch)
-        if ch.isalnum() or ch in ("_", "$"):
-            last_ident += ch
-            last_sig_char = ch
-        elif not ch.isspace():
-            last_ident = ""
-            last_sig_char = ch
-        i += 1
-    return "".join(out)
-
-
-def _iter_local_require_specs(code: str) -> list[str]:
-    """Return local require('...') specifiers outside JS comments, string literals, and regexes."""
-    stripped = _strip_js_comments(code)
-    # Build a mask of non-string/non-regex code regions so require('./x') inside
-    # string literals like console.log("require('./x')") is never false-matched.
-    specs: list[str] = []
-    i = 0
-    n = len(stripped)
-    in_quote: str | None = None
-    in_regex = False
-    in_regex_class = False
-    last_sig_char = ""
-    last_ident = ""
-    while i < n:
-        ch = stripped[i]
-        if in_quote is not None:
-            if ch == "\\" and i + 1 < n:
+            if ch == "$" and i + 1 < n and code[i + 1] == "{":
+                in_template = False
+                brace_stack.append("template_expr")
+                emit("${")
+                prev_sig_char = last_sig_char
+                last_sig_char = "{"
+                last_ident = ""
                 i += 2
                 continue
-            if ch == in_quote:
-                in_quote = None
-                last_sig_char = ch
-                last_ident = ""
+            emit(ch)
             i += 1
             continue
         if in_regex:
+            emit(ch)
             if ch == "\\" and i + 1 < n:
+                emit(code[i + 1])
                 i += 2
                 continue
             if ch == "[":
@@ -161,6 +123,7 @@ def _iter_local_require_specs(code: str) -> list[str]:
                 in_regex_class = False
             elif ch == "/" and not in_regex_class:
                 in_regex = False
+                prev_sig_char = last_sig_char
                 last_sig_char = "/"
                 last_ident = ""
             elif ch == "\n":
@@ -168,40 +131,103 @@ def _iter_local_require_specs(code: str) -> list[str]:
                 in_regex_class = False
             i += 1
             continue
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"'):
             in_quote = ch
+            emit(ch)
             i += 1
             continue
-        if ch == "/" and (
-            last_sig_char == ""
-            or last_sig_char in "([{,;:=!&|?+-*%<>~^"
-            or last_ident in _REGEX_PREV_KEYWORDS
-        ):
+        if ch == "`":
+            in_template = True
+            emit(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and code[i + 1] == "/":
+            emit("  ")
+            i += 2
+            while i < n and code[i] != "\n":
+                emit(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and code[i + 1] == "*":
+            emit("  ")
+            i += 2
+            while i < n:
+                if code[i] == "*" and i + 1 < n and code[i + 1] == "/":
+                    emit("  ")
+                    i += 2
+                    break
+                emit("\n" if code[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == "/" and _is_regex_start(last_sig_char, last_ident, last_closed_brace_kind):
             in_regex = True
             in_regex_class = False
+            emit(ch)
             i += 1
             continue
-        if ch == "r" and stripped.startswith("require", i):
-            prev_ok = i == 0 or (stripped[i - 1] not in ".$_" and not stripped[i - 1].isalnum())
+        if collect_requires and ch == "r" and code.startswith("require", i):
+            prev_ok = i == 0 or (code[i - 1] not in ".$_" and not code[i - 1].isalnum())
             end_kw = i + 7
-            next_ok = end_kw < n and (stripped[end_kw].isspace() or stripped[end_kw] == "(")
+            next_ok = end_kw < n and (code[end_kw].isspace() or code[end_kw] == "(")
             if prev_ok and next_ok:
-                m = _LOCAL_REQUIRE_RE.match(stripped, i)
+                m = _LOCAL_REQUIRE_RE.match(code, i)
                 if m:
                     spec = m.group(2)
                     if _is_local_require_specifier(spec):
                         specs.append(spec)
                     i = m.end()
+                    prev_sig_char = last_sig_char
                     last_sig_char = ")"
                     last_ident = ""
                     continue
+        if ch == "{":
+            is_arrow_body = prev_sig_char == "=" and last_sig_char == ">"
+            is_expr = (
+                not is_arrow_body
+                and (last_sig_char in "=([,:?!&|+-*%<>~^" or last_ident in _EXPR_BRACE_PREV_KEYWORDS)
+            )
+            brace_stack.append("expr" if is_expr else "block")
+            emit(ch)
+            prev_sig_char = last_sig_char
+            last_sig_char = "{"
+            last_ident = ""
+            i += 1
+            continue
+        if ch == "}":
+            kind = brace_stack.pop() if brace_stack else "block"
+            emit(ch)
+            if kind == "template_expr":
+                in_template = True
+                i += 1
+                continue
+            last_closed_brace_kind = kind
+            prev_sig_char = last_sig_char
+            last_sig_char = "}"
+            last_ident = ""
+            i += 1
+            continue
+        emit(ch)
         if ch.isalnum() or ch in ("_", "$"):
             last_ident += ch
+            prev_sig_char = last_sig_char
             last_sig_char = ch
         elif not ch.isspace():
             last_ident = ""
+            prev_sig_char = last_sig_char
             last_sig_char = ch
         i += 1
+    return ("" if out is None else "".join(out)), specs
+
+
+def _strip_js_comments(code: str) -> str:
+    """Replace // and /* ... */ JS comments with spaces, preserving strings, templates, regexes, and newlines."""
+    stripped, _ = _scan_js_code(code, collect_requires=False)
+    return stripped
+
+
+def _iter_local_require_specs(code: str) -> list[str]:
+    """Return local require('...') specifiers outside JS comments, string/template literals, and regexes."""
+    _, specs = _scan_js_code(code, collect_requires=True)
     return specs
 
 
@@ -329,24 +355,48 @@ def bundle_local_requires(source: str, entry_file: Path, *, max_bytes: int = 524
     if not modules:
         return source
 
+    header = "return await (async (require) => {\n"
+    entry_block = f"{source}\n"
+    mid = (
+        f"}})(__mcMakeReq({json.dumps(entry_key)}));\n"
+        "function __mcMakeReq(owner) {\n"
+        "  const __mcOrigRequire = require;\n"
+        f"  const __mcSpecMaps = {json.dumps(spec_maps, ensure_ascii=False)};\n"
+        "  const __mcModules = {\n"
+    )
+    # Line numbers are in execution-<id>.js coordinates (+1 for worker.js wrapper line).
+    file_map: list[list[object]] = []
+    entry_start = 2 + header.count("\n")
+    entry_end = entry_start + source.count("\n")
+    file_map.append([entry_resolved.name, entry_start, entry_end])
+    cur_line = 2 + (header + entry_block + mid).count("\n")
     entries_js: list[str] = []
-    for mod_id, info in modules.items():
+    mod_items = list(modules.items())
+    for idx, (mod_id, info) in enumerate(mod_items):
+        mod_name = Path(mod_id).name
         if info["kind"] == "json":
             parsed = json.loads(info["code"])
-            entries_js.append(f"{json.dumps(mod_id)}: function(module){{module.exports={json.dumps(parsed, ensure_ascii=False)};}}")
+            chunk = f"{json.dumps(mod_id)}: function(module){{module.exports={json.dumps(parsed, ensure_ascii=False)};}}"
+            entries_js.append(chunk)
+            chunk_lines = chunk.count("\n")
+            file_map.append([mod_name, cur_line, cur_line + chunk_lines])
         else:
-            entries_js.append(
-                f"{json.dumps(mod_id)}: function(module,exports,require){{\n{info['code']}\n}}"
-            )
+            chunk = f"{json.dumps(mod_id)}: function(module,exports,require){{\n{info['code']}\n}}"
+            entries_js.append(chunk)
+            mod_start = cur_line + 1
+            mod_end = mod_start + info["code"].count("\n")
+            file_map.append([mod_name, mod_start, mod_end])
+            chunk_lines = chunk.count("\n")
+        cur_line += chunk_lines + (1 if idx < len(mod_items) - 1 else 0)
     # Place entry source first and hoist bundled module table in a function
     # declaration below it so entry line numbers stay stable (+1 constant line)
     # instead of shifting by hundreds of lines on SyntaxError / stack traces.
     bundled = (
-        f"return await (async (require) => {{\n{source}\n}})(__mcMakeReq({json.dumps(entry_key)}));\n"
-        "function __mcMakeReq(owner) {\n"
-        "  const __mcOrigRequire = require;\n"
-        f"  const __mcSpecMaps = {json.dumps(spec_maps, ensure_ascii=False)};\n"
-        "  const __mcModules = {\n" + ",\n".join(entries_js) + "\n  };\n"
+        header
+        + entry_block
+        + mid
+        + ",\n".join(entries_js)
+        + "\n  };\n"
         "  const __mcCache = __mcMakeReq.__c || (__mcMakeReq.__c = Object.create(null));\n"
         "  const __mcLoad = (id) => {\n"
         "    if (id in __mcCache) return __mcCache[id].exports;\n"
@@ -362,6 +412,7 @@ def bundle_local_requires(source: str, entry_file: Path, *, max_bytes: int = 524
         "  };\n"
         "  return __mcBind(owner);\n"
         "}\n"
+        f"// __mcFileMap: {json.dumps(file_map, ensure_ascii=False)}\n"
     )
     if len(bundled.encode("utf-8")) > max_bytes:
         raise ValueError(f"bundled program exceeds {max_bytes // 1024} KiB")
@@ -452,32 +503,42 @@ async def invoke(args):
             session = metadata.json()
             if session.get("lifecycle") == "paper_aligned" and session.get("submission_authority") != "durable_gateway":
                 raise ValueError("paper_aligned CLI requires the durable Supervisor submission broker")
-            try:
-                response = await client.post(endpoint, json={"request_id": request_id, "source": source, "timeout_ms": args.timeout_ms, "world_epoch": session["world_epoch"], "run_id": session["run_id"], "session_id": session.get("session_id")})
-                if response.status_code == 409:
-                    return {"status": "rejected", "request_id": request_id, "reason": "session paused or run/epoch changed; observe before deciding again"}
-                if response.status_code == 504:
-                    return {"status": "unknown", "request_id": request_id, "reason": "broker deadline exceeded; submission may have reached the world; inspect status before retrying"}
-                response.raise_for_status()
-            except httpx.TransportError:
-                return {"status": "unknown", "request_id": request_id, "reason": "submission may have reached the world; do not automatically resubmit"}
-            result = response.json()
-            if args.command == "submit":
-                return result
-            active_execution_id = result.get("execution_id")
             loop = asyncio.get_running_loop()
             current_task = asyncio.current_task()
             installed_signals = []
-            for sig_name in ("SIGTERM", "SIGINT"):
-                sig = getattr(signal, sig_name, None)
-                if sig is None or current_task is None:
-                    continue
-                try:
-                    loop.add_signal_handler(sig, current_task.cancel)
-                    installed_signals.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    pass
+            if args.command == "exec":
+                for sig_name in ("SIGTERM", "SIGINT"):
+                    sig = getattr(signal, sig_name, None)
+                    if sig is None or current_task is None:
+                        continue
+                    try:
+                        loop.add_signal_handler(sig, current_task.cancel)
+                        installed_signals.append(sig)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
+            active_execution_id = None
+            result = {}
+            post_task = None
             try:
+                try:
+                    post_task = asyncio.create_task(
+                        client.post(
+                            endpoint,
+                            json={"request_id": request_id, "source": source, "timeout_ms": args.timeout_ms, "world_epoch": session["world_epoch"], "run_id": session["run_id"], "session_id": session.get("session_id")},
+                        )
+                    )
+                    response = await post_task
+                    if response.status_code == 409:
+                        return {"status": "rejected", "request_id": request_id, "reason": "session paused or run/epoch changed; observe before deciding again"}
+                    if response.status_code == 504:
+                        return {"status": "unknown", "request_id": request_id, "reason": "broker deadline exceeded; submission may have reached the world; inspect status before retrying"}
+                    response.raise_for_status()
+                except httpx.TransportError:
+                    return {"status": "unknown", "request_id": request_id, "reason": "submission may have reached the world; do not automatically resubmit"}
+                result = response.json()
+                if args.command == "submit":
+                    return result
+                active_execution_id = result.get("execution_id")
                 wait_until = time.monotonic() + wait_ms / 1000.0
                 while result.get("status") in _PENDING_STATUSES:
                     remaining = wait_until - time.monotonic()
@@ -498,11 +559,32 @@ async def invoke(args):
                         return {**result, "status": "unknown", "request_id": request_id, "reason": "lost status connection; query the same execution_id, do not resubmit"}
                 return result
             except asyncio.CancelledError:
+                if post_task is not None and not post_task.done():
+                    post_task.cancel()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(post_task), timeout=0.0)
+                    except Exception:
+                        pass
+                if active_execution_id is None and post_task is not None and post_task.done() and not post_task.cancelled():
+                    try:
+                        done_resp = post_task.result()
+                        if done_resp.status_code < 400:
+                            done_json = done_resp.json()
+                            if isinstance(done_json, dict):
+                                result = done_json
+                                active_execution_id = done_json.get("execution_id")
+                    except Exception:
+                        pass
                 if active_execution_id and result.get("status") in _PENDING_STATUSES:
                     try:
                         await asyncio.shield(client.post(endpoint + "/" + active_execution_id + "/cancel", json={}, timeout=2.0))
                     except Exception:
                         pass
+                elif args.command == "exec" and active_execution_id is None:
+                    print(
+                        f"mc warning: interrupted while submission was in flight (request_id: {request_id}); check status before resubmitting",
+                        file=sys.stderr,
+                    )
                 raise
             finally:
                 for sig in installed_signals:
@@ -561,6 +643,15 @@ def _render_error_location(stack):
                 location.append("    " + code[:240])
                 location.append("    " + caret[:240])
         return location
+    frames = []
+    for raw_line in source_lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("at "):
+            frames.append("  " + stripped[:240])
+            if len(frames) >= 5:
+                break
+    if frames:
+        return frames
     frame = _EXECUTION_FRAME.search(stack)
     if frame:
         return [f"  at {frame.group(1)}:{frame.group(2)}:{frame.group(3)}"]
@@ -595,13 +686,30 @@ def render_program_text(result):
             lines.append(f"[truncated: program logs suppressed{count}]")
     error = result.get("error")
     if isinstance(error, dict):
-        lines.append("Error: " + str(error.get("message", error)))
+        err_name = str(error.get("name") or "").strip()
+        err_msg = str(error.get("message", error))
+        if err_name and err_name != "Error" and not err_msg.startswith(err_name + ":"):
+            lines.append(f"{err_name}: {err_msg}")
+        else:
+            lines.append("Error: " + err_msg)
         lines.extend(_render_error_location(error.get("stack")))
     elif error:
         lines.append("Error: " + str(error))
     if result.get("reason") and not error:
         lines.append("Reason: " + str(result["reason"]))
     status = result.get("status")
+    reset_reason = result.get("reset_reason")
+    if reset_reason and status not in {"succeeded", "done"}:
+        lines.append("Reset reason: " + str(reset_reason))
+    detail = result.get("detail") or (error.get("detail") if isinstance(error, dict) else None)
+    if detail and status not in {"succeeded", "done"}:
+        if isinstance(detail, str):
+            detail_text = detail
+        else:
+            detail_text = json.dumps(detail, ensure_ascii=False, default=str)
+        detail_text = detail_text.replace("\r", " ").replace("\n", " ").strip()[:300]
+        if detail_text:
+            lines.append("Detail: " + detail_text)
     if status and status not in {"succeeded", "done"}:
         lines.append("Status: " + str(status))
     if result.get("wait_expired"):
@@ -646,7 +754,10 @@ def main(argv=None):
             print(render_program_text(result))
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 1 if result.get("status") in {"failed", "timed_out", "unknown", "interrupted", "rejected"} else 0
+        nonzero_statuses = {"failed", "timed_out", "unknown", "interrupted", "rejected"}
+        if args.command != "cancel":
+            nonzero_statuses.add("cancelled")
+        return 1 if result.get("status") in nonzero_statuses else 0
     except (asyncio.CancelledError, KeyboardInterrupt):
         return 143
     except (ValueError, OSError, httpx.HTTPError) as exc:

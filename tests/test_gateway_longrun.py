@@ -478,6 +478,68 @@ class GatewayLongrunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['chatSentCount'], 2)
         self.assertEqual(data['deathCount'], 1)
 
+    async def test_submit_cancellation_after_post_persists_and_cancels_execution_id(self):
+        config = validate_config({})['runtime']
+        gateway = ExecutionGateway(config, self.recorder, ['alice'], self.path)
+        gateway.url = 'http://runtime.test'
+        gateway.token = 'test-token'
+        gateway.world_epoch = 0
+        session = {
+            'agent_id': 'alice',
+            'username': 'alice',
+            'run_id': self.recorder.run_id,
+            'session_id': 'sess-cancel',
+            'world_epoch': 0,
+            'runtime_epoch': 1,
+            'paused': False,
+            'closed': False,
+        }
+        gateway.sessions['alice'] = session
+
+        exec_id = '33333333-3333-3333-3333-333333333333'
+        cancel_called = []
+        persisted = []
+        orig_record = gateway._record
+
+        async def intercept_record(method, *args, **kwargs):
+            if method == 'update_submission' and len(args) >= 3 and args[2].get('execution_id') == exec_id:
+                persisted.append(args[2]['execution_id'])
+                if len(persisted) == 1:
+                    raise asyncio.CancelledError()
+            return await orig_record(method, *args, **kwargs)
+
+        async def mock_transport(request):
+            if request.method == 'POST' and request.url.path.endswith('/programs'):
+                body = json.loads(request.content)
+                return httpx.Response(202, json={
+                    'execution_id': exec_id,
+                    'request_id': body['request_id'],
+                    'request_sequence': body['request_sequence'],
+                    'status': 'accepted',
+                    **gateway._identity(session),
+                })
+            if request.method == 'POST' and request.url.path.endswith(f'/programs/{exec_id}/cancel'):
+                cancel_called.append(exec_id)
+                return httpx.Response(200, json={
+                    'execution_id': exec_id,
+                    'request_id': 'r-cancel',
+                    'status': 'cancelled',
+                    **gateway._identity(session),
+                })
+            return httpx.Response(404, json={'error': 'unexpected'})
+
+        await gateway.client.aclose()
+        gateway.client = httpx.AsyncClient(transport=httpx.MockTransport(mock_transport), trust_env=False)
+        gateway._record = intercept_record
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                await gateway.submit('alice', 'return 1', 60000, 'r-cancel')
+        finally:
+            await gateway.client.aclose()
+
+        self.assertGreaterEqual(len(persisted), 2)
+        self.assertEqual(cancel_called, [exec_id])
+
     async def test_observe_finished_offloads_oversized_logs_and_result(self):
         config = validate_config({})['runtime']
         gateway = ExecutionGateway(config, self.recorder, ['alice'], self.path)

@@ -216,3 +216,27 @@ test('a valid source with no loops is returned unchanged', () => {
   const source = 'const x = 1; return x + 1;';
   assert.equal(instrumentLoopDeadlines(source), source);
 });
+
+test('loops containing await or inside try blocks use stride=1 checks', async () => {
+  const retrySource = `for (let i = 0; i < 10; i++) { await step(i); }`;
+  const retryOut = instrumentLoopDeadlines(retrySource);
+  assertParses(retryOut);
+  assert.equal(retryOut.includes('__mcLoopGuardTicks'), false, retryOut);
+  assert.ok(retryOut.includes('{__mcWindowCheck();'), retryOut);
+
+  const tryWrapSource = `try { while (true) { work(); } } catch {}`;
+  const tryWrapOut = instrumentLoopDeadlines(tryWrapSource);
+  assertParses(tryWrapOut);
+  assert.equal(tryWrapOut.includes('__mcLoopGuardTicks'), false, tryWrapOut);
+
+  const nestedTrySource = `while (true) { try { work(); } catch {} }`;
+  const nestedTryOut = instrumentLoopDeadlines(nestedTrySource);
+  assertParses(nestedTryOut);
+  assert.equal(nestedTryOut.includes('__mcLoopGuardTicks'), false, nestedTryOut);
+
+  // An inner async function must not remove stride=64 optimization from an outer sync loop.
+  const mixedSource = `for (let i = 0; i < 128; i++) { const fn = async () => { await Promise.resolve(); }; void fn; }`;
+  const mixedOut = instrumentLoopDeadlines(mixedSource);
+  assertParses(mixedOut);
+  assert.equal(mixedOut.includes('__mcLoopGuardTicks'), true, mixedOut);
+});
