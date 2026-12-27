@@ -176,6 +176,13 @@ MODEL_FORWARDER_CONTAINER_SOCKET = (
     MODEL_FORWARDER_CONTAINER_DIRECTORY + "/" + MODEL_FORWARDER_SOCKET_NAME)
 MODEL_FORWARDER_ALLOWED_PATH = "/v1/chat/completions"
 MODEL_FORWARDER_ENDPOINT = "http://model-forwarder" + MODEL_FORWARDER_ALLOWED_PATH
+MODEL_FORWARDER_CODEX_PATH = "/backend-api/codex/responses"
+MODEL_FORWARDER_CODEX_ENDPOINT = "http://model-forwarder" + MODEL_FORWARDER_CODEX_PATH
+DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+_CODEX_FORWARDED_HEADER_PREFIXES = ("x-codex-", "x-openai-internal-")
+_CODEX_FORWARDED_HEADERS = frozenset({
+    "x-client-request-id", "session-id", "thread-id", "user-agent", "openai-beta",
+})
 MODEL_FORWARDER_MAX_REQUEST_BYTES = 4_000_000
 MODEL_FORWARDER_MAX_RESPONSE_BYTES = 2_000_000
 
@@ -582,6 +589,45 @@ def _upstream_chat_url(base_url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
+def _upstream_codex_responses_url(base_url: str) -> str:
+    raw = str(base_url or "").strip() or DEFAULT_CODEX_BASE_URL
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ProxyInfraError("model base_url must be an http(s) endpoint")
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/responses"):
+        path += "/responses"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def _extract_codex_headers(headers: Any) -> dict[str, str]:
+    forwarded: dict[str, str] = {}
+    if headers is None:
+        return forwarded
+    for key, value in headers.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        low = key.lower()
+        if low in _CODEX_FORWARDED_HEADERS or any(
+            low.startswith(prefix) for prefix in _CODEX_FORWARDED_HEADER_PREFIXES
+        ):
+            forwarded[low] = value
+    return forwarded
+
+
+def _is_codex_compaction_headers(headers: Any) -> bool:
+    if headers is None:
+        return False
+    raw = headers.get("x-codex-turn-metadata")
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        meta = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(meta, dict) and meta.get("request_kind") == "compaction"
+
+
 def _usage_from_payload(payload: Any) -> dict[str, Any] | None:
     if isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
         return dict(payload["usage"])
@@ -753,6 +799,218 @@ class _SSECapture:
         return result
 
 
+class _ResponsesSSECapture:
+    """Incrementally parse OpenAI Responses API SSE events while relaying bytes.
+
+    Codex Responses streams terminate on ``response.completed`` / ``response.done``
+    (never ``data: [DONE]``) and carry token usage under ``response.usage``.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = b""
+        self._current_event: str | None = None
+        self._data_lines: list[str] = []
+        self.usage: dict[str, Any] | None = None
+        self.model: str | None = None
+        self.response_id: str | None = None
+        self.finish_reason: str | None = None
+        self.chunks = 0
+        self.truncated = False
+        self.done = False
+        self.failed = False
+        self.error_message: str | None = None
+        self._content: list[str] = []
+        self._content_chars = 0
+        self._reasoning: list[str] = []
+        self._reasoning_chars = 0
+        self._tool_calls: list[dict[str, Any]] = []
+        self._tool_call_chars = 0
+
+    def _append_content(self, text: str) -> None:
+        if not text:
+            return
+        if self._content_chars < MAX_CAPTURE_CHARS:
+            remaining = MAX_CAPTURE_CHARS - self._content_chars
+            self._content.append(text[:remaining])
+            self._content_chars += min(len(text), remaining)
+            if len(text) > remaining:
+                self.truncated = True
+        else:
+            self.truncated = True
+
+    def _append_reasoning(self, text: str) -> None:
+        if not text:
+            return
+        if self._reasoning_chars < MAX_CAPTURE_CHARS:
+            remaining = MAX_CAPTURE_CHARS - self._reasoning_chars
+            self._reasoning.append(text[:remaining])
+            self._reasoning_chars += min(len(text), remaining)
+            if len(text) > remaining:
+                self.truncated = True
+
+    def _append_tool_call(self, item: dict[str, Any]) -> None:
+        if len(self._tool_calls) >= MAX_CAPTURE_SERVER_ENTRIES:
+            self.truncated = True
+            return
+        item_type = item.get("type")
+        if item_type == "function_call":
+            args = item.get("arguments")
+            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
+            entry = {
+                "id": item.get("call_id") or item.get("id"),
+                "type": "function",
+                "function": {"name": item.get("name"), "arguments": args_str},
+            }
+        elif item_type == "custom_tool_call":
+            raw_input = item.get("input")
+            inp_str = raw_input if isinstance(raw_input, str) else json.dumps(raw_input, ensure_ascii=False, default=str)
+            entry = {
+                "id": item.get("call_id") or item.get("id"),
+                "type": "custom",
+                "function": {"name": item.get("name"), "arguments": inp_str},
+            }
+        else:
+            return
+        try:
+            encoded_len = len(json.dumps(entry, ensure_ascii=False, default=str))
+        except Exception:
+            encoded_len = MAX_CAPTURE_CHARS + 1
+        if self._tool_call_chars + encoded_len > MAX_CAPTURE_CHARS:
+            self.truncated = True
+            return
+        self._tool_calls.append(entry)
+        self._tool_call_chars += encoded_len
+
+    def _record_output_item(self, item: Any, *, backfill_text: bool = False) -> None:
+        if not isinstance(item, dict):
+            return
+        item_type = item.get("type")
+        if item_type in {"function_call", "custom_tool_call"}:
+            self._append_tool_call(item)
+        elif backfill_text and item_type == "message" and self._content_chars == 0:
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") in {"output_text", "text"}:
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        self._append_content(text)
+        elif backfill_text and item_type == "reasoning" and self._reasoning_chars == 0:
+            for part in (item.get("summary") or []) + (item.get("content") or []):
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    self._append_reasoning(part["text"])
+
+    def _dispatch_event(self, event_name: str | None, data_text: str) -> None:
+        if not data_text:
+            return
+        if data_text == "[DONE]":
+            self.done = True
+            return
+        try:
+            record = json.loads(data_text)
+        except ValueError:
+            return
+        if not isinstance(record, dict):
+            return
+        self.chunks += 1
+        ev_type = record.get("type") or event_name or ""
+        if ev_type == "response.output_text.delta":
+            delta = record.get("delta")
+            if isinstance(delta, str):
+                self._append_content(delta)
+        elif ev_type in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+            delta = record.get("delta")
+            if isinstance(delta, str):
+                self._append_reasoning(delta)
+        elif ev_type == "response.output_item.done":
+            self._record_output_item(record.get("item"), backfill_text=False)
+        elif ev_type in {"response.completed", "response.done"}:
+            self.done = True
+            resp = record.get("response") if isinstance(record.get("response"), dict) else record
+            if isinstance(resp.get("usage"), dict):
+                self.usage = dict(resp["usage"])
+            model = resp.get("model")
+            if isinstance(model, str) and model:
+                self.model = model
+            resp_id = resp.get("id")
+            if isinstance(resp_id, str) and resp_id:
+                self.response_id = resp_id
+            status = resp.get("status")
+            if isinstance(status, str) and status:
+                self.finish_reason = status
+            outputs = resp.get("output")
+            if isinstance(outputs, list):
+                if not self._tool_calls:
+                    for item in outputs:
+                        self._record_output_item(item, backfill_text=False)
+                for item in outputs:
+                    self._record_output_item(item, backfill_text=True)
+        elif ev_type in {"response.failed", "error"}:
+            self.failed = True
+            resp = record.get("response") if isinstance(record.get("response"), dict) else record
+            err = resp.get("error") if isinstance(resp.get("error"), dict) else record.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                self.error_message = err["message"][:400]
+            elif isinstance(record.get("message"), str):
+                self.error_message = record["message"][:400]
+            else:
+                self.error_message = ev_type
+            status = resp.get("status")
+            if isinstance(status, str) and status:
+                self.finish_reason = status
+            if isinstance(resp.get("usage"), dict):
+                self.usage = dict(resp["usage"])
+
+    def _process_line(self, raw_line: bytes) -> None:
+        line = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        if line == "":
+            if self._data_lines:
+                self._dispatch_event(self._current_event, "\n".join(self._data_lines))
+                self._data_lines = []
+            self._current_event = None
+            return
+        if line.startswith(":"):
+            return
+        if line.startswith("event:"):
+            self._current_event = line[6:].strip()
+        elif line.startswith("data:"):
+            self._data_lines.append(line[5:].lstrip(" "))
+
+    def feed(self, chunk: bytes) -> None:
+        self._buffer += chunk
+        while True:
+            index = self._buffer.find(b"\n")
+            if index < 0:
+                break
+            line, self._buffer = self._buffer[:index], self._buffer[index + 1:]
+            self._process_line(line)
+
+    def finish(self) -> None:
+        if self._buffer:
+            line, self._buffer = self._buffer, b""
+            self._process_line(line)
+        if self._data_lines:
+            self._dispatch_event(self._current_event, "\n".join(self._data_lines))
+            self._data_lines = []
+        self._current_event = None
+
+    def document(self) -> dict[str, Any]:
+        content = "".join(self._content)
+        if len(content) > MAX_CAPTURE_CHARS:
+            content = content[:MAX_CAPTURE_CHARS]
+            self.truncated = True
+        result: dict[str, Any] = {
+            "content": content,
+            "tool_calls": list(self._tool_calls),
+            "finish_reason": self.finish_reason,
+            "model": self.model,
+            "response_id": self.response_id,
+            "chunks": self.chunks,
+            "truncated": bool(self.truncated),
+        }
+        if self._reasoning:
+            result["reasoning_content"] = "".join(self._reasoning)[:MAX_CAPTURE_CHARS]
+        return result
+
+
 class PiModelProxy:
     """The loopback OpenAI-compatible proxy for one Pi runner process."""
 
@@ -767,14 +1025,21 @@ class PiModelProxy:
                  on_client_authenticated: Any = None,
                  allowed_peer_pid: int | None = None,
                  forwarder_token: str | None = None,
-                 upstream_api_key: str | None = None) -> None:
+                 upstream_api_key: str | None = None,
+                 runtime_label: str = "pi",
+                 codex_auth: Any = None) -> None:
         if not isinstance(model, dict):
             raise ValueError("Pi model config must be an object")
         self.model = model
         self.model_id = str(model.get("model") or "")
         if not self.model_id:
             raise ValueError("Pi model config needs a model id")
-        self.server_tools = normalize_server_tools(model.get("server_tools"))
+        self.is_codex = str(model.get("kind") or "") == "codex_responses"
+        self.runtime_label = str(runtime_label or "pi")
+        self._codex_auth = codex_auth
+        self.server_tools = (
+            [] if self.is_codex else normalize_server_tools(model.get("server_tools"))
+        )
         forwarder_socket = model.get("model_forwarder_socket")
         if forwarder_socket is not None:
             if not isinstance(forwarder_socket, str) or not forwarder_socket:
@@ -786,13 +1051,24 @@ class PiModelProxy:
                     "model forwarder token is missing from the runner environment")
             self.forwarder_socket = forwarder_socket
             self.forwarder_token = token
-            self.upstream_url = MODEL_FORWARDER_ENDPOINT
+            self.upstream_url = (
+                MODEL_FORWARDER_CODEX_ENDPOINT if self.is_codex
+                else MODEL_FORWARDER_ENDPOINT
+            )
             self._transport = (transport if transport is not None
                                else httpx.HTTPTransport(uds=forwarder_socket))
         else:
             self.forwarder_socket = None
             self.forwarder_token = None
-            self.upstream_url = _upstream_chat_url(str(model.get("base_url") or ""))
+            if self.is_codex:
+                self.upstream_url = _upstream_codex_responses_url(
+                    str(model.get("base_url") or DEFAULT_CODEX_BASE_URL)
+                )
+                if self._codex_auth is None:
+                    from .codex_auth import CodexOAuthManager
+                    self._codex_auth = CodexOAuthManager(model.get("codex_auth_path"))
+            else:
+                self.upstream_url = _upstream_chat_url(str(model.get("base_url") or ""))
         self.rpc = rpc_client
         self.agent_id = agent_id
         self.role = role if role in {"player", "observer"} else "player"
@@ -1103,7 +1379,12 @@ class PiModelProxy:
 
     def _handle_post(self, handler: "_ProxyHandler") -> None:
         path = urlsplit(handler.path).path.rstrip("/")
-        if path != "/v1/chat/completions":
+        if self.is_codex:
+            if path not in {MODEL_FORWARDER_CODEX_PATH, "/v1/responses"}:
+                handler._send_json(404, {"error": {"message": "not found",
+                                                   "type": "invalid_request_error"}})
+                return
+        elif path != "/v1/chat/completions":
             handler._send_json(404, {"error": {"message": "not found",
                                                "type": "invalid_request_error"}})
             return
@@ -1129,10 +1410,13 @@ class PiModelProxy:
                                                "type": "invalid_request_error"}})
             return
         try:
-            self._serve_chat(handler, body, raw)
+            if self.is_codex:
+                self._serve_responses(handler, body, raw)
+            else:
+                self._serve_chat(handler, body, raw)
         except (BrokenPipeError, ConnectionResetError):
-            # Pi went away mid-stream; the reservation is settled by the inner
-            # finally block and no response can be delivered.
+            # Client went away mid-stream; the reservation is settled by the
+            # inner finally block and no response can be delivered.
             return
 
     @staticmethod
@@ -1491,11 +1775,335 @@ class PiModelProxy:
                     phase = "upstream_stream" if sent else "upstream_request"
                     self._append("model_error", {
                         "turn": turn,
-                        "runtime": "pi",
+                        "runtime": self.runtime_label,
                         "phase": phase,
                         "error": type(error).__name__ if error is not None else "IncompleteUpstreamStream",
                         "message": (str(error)[:300] if error is not None else
                                     "upstream stream ended before completion"),
+                        "purpose": effective_purpose,
+                        "role": self.role,
+                        "reservation_id": reservation,
+                    })
+                except Exception:
+                    self._note_ledger_error()
+
+    def _serve_responses(self, handler: "_ProxyHandler", body: dict[str, Any],
+                         raw: bytes) -> None:
+        if not self._client_alive(handler):
+            return
+        try:
+            admission = self._call("budget.wait_admission",
+                                   timeout_s=ADMISSION_WAIT_TIMEOUT_S)
+        except Exception as exc:
+            if getattr(exc, "error_type", "") == "TimeoutError":
+                handler._send_json(503, {"error": {
+                    "message": "run is paused; model admission timed out",
+                    "type": "service_unavailable"}})
+            else:
+                self._note_proxy_error("budget admission unavailable")
+                handler.close_connection = True
+                handler._send_json(503, {"error": {"message": "budget admission unavailable",
+                                                   "type": "service_unavailable"}})
+            return
+        if not self._client_alive(handler):
+            return
+        if isinstance(admission, dict) and (admission.get("admitted") is False
+                                            or admission.get("stop") is True):
+            self._note_denial()
+            message = ("run is paused or stopped" if admission.get("stop")
+                       else "budget admission is closed")
+            handler._send_json(429, {"error": {"message": message,
+                                               "type": "budget_exhausted"}})
+            return
+        try:
+            self._call("budget.validate_request", {"request_bytes": len(raw)})
+        except Exception as exc:
+            if getattr(exc, "error_type", "") in {"BudgetExhausted"}:
+                self._note_denial()
+                handler._send_json(429, {"error": {
+                    "message": "model request exceeds the budget bound",
+                    "type": "budget_exhausted"}})
+            else:
+                self._note_proxy_error("budget validation unavailable")
+                handler.close_connection = True
+                handler._send_json(503, {"error": {
+                    "message": "budget validation unavailable",
+                    "type": "service_unavailable"}})
+            return
+        if not self._client_alive(handler):
+            return
+
+        is_compaction = _is_codex_compaction_headers(handler.headers)
+        budget_purpose = "context_compaction" if is_compaction else self.purpose
+        effective_purpose = "compaction" if is_compaction else self.purpose
+
+        try:
+            reservation = self._call("budget.reserve",
+                                     {"purpose": budget_purpose, "role": self.role})
+        except Exception as exc:
+            if getattr(exc, "error_type", "") in {"BudgetExhausted"}:
+                self._note_denial()
+                handler._send_json(429, {"error": {
+                    "message": "team model budget exhausted",
+                    "type": "budget_exhausted"}})
+            else:
+                self._note_proxy_error("model admission unavailable")
+                handler.close_connection = True
+                handler._send_json(503, {"error": {
+                    "message": "model admission unavailable",
+                    "type": "service_unavailable"}})
+            return
+        if not isinstance(reservation, str) or not reservation:
+            self._note_proxy_error("model admission returned no reservation")
+            handler.close_connection = True
+            handler._send_json(503, {"error": {"message": "model admission returned no reservation",
+                                              "type": "service_unavailable"}})
+            return
+
+        turn = self._next_turn()
+        started = time.monotonic()
+        usage: dict[str, Any] = dict(ZERO_USAGE)
+        response_document: dict[str, Any] | None = None
+        sent = False
+        client_gone = False
+        response_started = False
+        stream_error: BaseException | None = None
+        upstream_error_status: int | None = None
+        upstream_error_excerpt = ""
+        try:
+            try:
+                request_ref = self._put_artifact(body, MAX_REQUEST_ARTIFACT_BYTES,
+                                                 kind="model_request")
+                self._append("model_request", {
+                    "turn": turn, "request_ref": request_ref, "purpose": effective_purpose,
+                    "role": self.role, "reservation_id": reservation,
+                    "runtime": self.runtime_label, "model": str(body.get("model") or self.model_id)})
+            except Exception:
+                self._note_ledger_error()
+                self._note_proxy_error("model request could not be recorded")
+                handler.close_connection = True
+                handler._send_json(503, {"error": {
+                    "message": "model request could not be recorded",
+                    "type": "service_unavailable"}})
+                return
+            self._clear_proxy_errors()
+
+            headers = _extract_codex_headers(handler.headers)
+            headers["content-type"] = "application/json"
+            headers["accept"] = "text/event-stream"
+            if self.forwarder_socket is not None:
+                headers[FORWARDER_TOKEN_HEADER] = self.forwarder_token
+            else:
+                if self._codex_auth is None:
+                    raise ProxyInfraError("Codex OAuth manager is unavailable")
+                try:
+                    access_token, account_id = self._codex_auth.get_credentials()
+                except Exception as exc:
+                    self._note_upstream_error(401)
+                    upstream_error_status = 401
+                    upstream_error_excerpt = str(exc)[:300]
+                    handler._send_json(502, {
+                        "error": {"message": "codex oauth credentials unavailable",
+                                  "type": "authentication_error"}})
+                    return
+                headers["authorization"] = "Bearer " + access_token
+                headers["chatgpt-account-id"] = account_id
+                headers["originator"] = "codex_cli_rs"
+
+            try:
+                with contextlib.nullcontext(self._upstream_client()) as client:
+                    attempt = 0
+                    while True:
+                        attempt += 1
+                        with client.stream("POST", self.upstream_url, content=raw,
+                                           headers=headers) as response:
+                            sent = True
+                            usage = dict(UNKNOWN_USAGE)
+                            content_type = response.headers.get("content-type", "")
+                            if (
+                                response.status_code == 401
+                                and self.forwarder_socket is None
+                                and self._codex_auth is not None
+                                and attempt == 1
+                            ):
+                                failed_tok = headers.get("authorization", "")[7:]
+                                try:
+                                    new_tok, new_acct = self._codex_auth.get_credentials(
+                                        force_refresh=True, failed_token=failed_tok)
+                                    headers["authorization"] = "Bearer " + new_tok
+                                    headers["chatgpt-account-id"] = new_acct
+                                    continue
+                                except Exception:
+                                    pass
+                            if response.status_code >= 400:
+                                self._note_upstream_error(response.status_code)
+                                upstream_error_status = response.status_code
+                                usage = dict(ZERO_USAGE)
+                                payload = b""
+                                for chunk in response.iter_bytes():
+                                    if len(payload) < 256 * 1024:
+                                        payload += chunk[:256 * 1024 - len(payload)]
+                                upstream_error_excerpt = payload.decode(
+                                    "utf-8", errors="replace")[:400]
+                                response_document = None
+                                handler._send_raw(response.status_code,
+                                                  {"content-type": content_type or "application/json",
+                                                   "connection": "close"},
+                                                  payload or json.dumps({
+                                                      "error": {"message": "upstream model error",
+                                                                "type": "upstream_error"}}).encode())
+                                return
+                            if (
+                                "text/event-stream" in content_type.lower()
+                                or (response.status_code == 200 and "json" not in content_type.lower())
+                            ):
+                                capture = _ResponsesSSECapture()
+                                handler._send_stream_headers()
+                                response_started = True
+                                try:
+                                    for chunk in response.iter_bytes():
+                                        capture.feed(chunk)
+                                        handler._write_stream_chunk(chunk)
+                                except (BrokenPipeError, ConnectionResetError):
+                                    client_gone = True
+                                    raise
+                                except httpx.HTTPError as exc:
+                                    stream_error = exc
+                                    self._note_upstream_error(None)
+                                capture.finish()
+                                if stream_error is None and not capture.done and not capture.failed:
+                                    stream_error = RuntimeError(
+                                        "upstream Responses SSE stream ended before response.completed")
+                                    self._note_upstream_error(None)
+                                if capture.failed:
+                                    self._note_upstream_error(None)
+                                    stream_error = RuntimeError(
+                                        capture.error_message or "upstream response failed")
+                                    usage = capture.usage or dict(UNKNOWN_USAGE)
+                                    response_document = None
+                                    handler.close_connection = True
+                                elif stream_error is not None:
+                                    handler.close_connection = True
+                                    usage = capture.usage or dict(UNKNOWN_USAGE)
+                                    response_document = None
+                                else:
+                                    handler._end_stream()
+                                    usage = capture.usage or dict(UNKNOWN_USAGE)
+                                    response_document = capture.document()
+                                    self._note_upstream_success()
+                            else:
+                                payload = bytearray()
+                                for chunk in response.iter_bytes():
+                                    if len(payload) < MAX_RESPONSE_ARTIFACT_BYTES:
+                                        payload.extend(chunk[:MAX_RESPONSE_ARTIFACT_BYTES - len(payload)])
+                                parsed = None
+                                try:
+                                    parsed = json.loads(bytes(payload))
+                                except (UnicodeDecodeError, ValueError):
+                                    parsed = None
+                                raw_bytes = bytes(payload)
+                                if parsed is None and raw_bytes.lstrip().startswith((b"event:", b"data:", b":")):
+                                    capture = _ResponsesSSECapture()
+                                    capture.feed(raw_bytes)
+                                    capture.finish()
+                                    if capture.failed:
+                                        self._note_upstream_error(None)
+                                        stream_error = RuntimeError(
+                                            capture.error_message or "upstream response failed")
+                                        usage = capture.usage or dict(UNKNOWN_USAGE)
+                                        response_document = None
+                                        handler.close_connection = True
+                                    elif not capture.done:
+                                        self._note_upstream_error(None)
+                                        stream_error = RuntimeError(
+                                            "upstream Responses SSE stream ended before response.completed")
+                                        usage = capture.usage or dict(UNKNOWN_USAGE)
+                                        response_document = None
+                                        handler.close_connection = True
+                                    else:
+                                        usage = capture.usage or dict(UNKNOWN_USAGE)
+                                        response_document = capture.document()
+                                        self._note_upstream_success()
+                                else:
+                                    usage = _usage_from_payload(parsed) or dict(UNKNOWN_USAGE)
+                                    response_document = {"json": parsed if parsed is not None
+                                                         else raw_bytes.decode("utf-8", errors="replace")[:MAX_CAPTURE_CHARS]}
+                                    self._note_upstream_success()
+                                response_started = True
+                                handler._send_raw(200, {"content-type": content_type or "application/json",
+                                                        "content-length": str(len(payload))},
+                                                  raw_bytes)
+                            return
+            except ProxyInfraError:
+                raise
+            except (BrokenPipeError, ConnectionResetError):
+                client_gone = True
+                raise
+            except httpx.HTTPError as exc:
+                self._note_upstream_error(None)
+                stream_error = exc
+                if not response_started:
+                    handler._send_json(502, {
+                        "error": {"message": "upstream model request failed",
+                                  "type": "upstream_error"}})
+                else:
+                    handler.close_connection = True
+                return
+        finally:
+            latency_ms = (time.monotonic() - started) * 1000
+            if not sent:
+                settle_usage = dict(ZERO_USAGE)
+            elif client_gone:
+                settle_usage = dict(UNKNOWN_USAGE)
+            else:
+                settle_usage = dict(usage) if isinstance(usage, dict) else dict(UNKNOWN_USAGE)
+            try:
+                self._call("budget.settle", {"reservation_id": reservation,
+                                             "usage": settle_usage})
+            except Exception:
+                self._note_ledger_error()
+            if sent and not client_gone and response_document is not None \
+                    and stream_error is None and upstream_error_status is None:
+                try:
+                    response_ref = self._put_artifact(response_document,
+                                                      MAX_RESPONSE_ARTIFACT_BYTES,
+                                                      kind="model_response")
+                    self._append("model_response", {
+                        "turn": turn, "response_ref": response_ref, "usage": settle_usage,
+                        "latency_ms": round(latency_ms, 3), "purpose": effective_purpose,
+                        "role": self.role, "reservation_id": reservation,
+                        "runtime": self.runtime_label,
+                        "model": response_document.get("model") or str(body.get("model") or self.model_id)})
+                except Exception:
+                    self._note_ledger_error()
+            elif upstream_error_status is not None and not client_gone:
+                try:
+                    self._append("model_error", {
+                        "turn": turn,
+                        "runtime": self.runtime_label,
+                        "phase": "upstream_http",
+                        "status_code": upstream_error_status,
+                        "error": f"HTTP{upstream_error_status}",
+                        "message": (upstream_error_excerpt
+                                    or f"upstream model returned HTTP {upstream_error_status}"),
+                        "latency_ms": round(latency_ms, 3),
+                        "purpose": effective_purpose,
+                        "role": self.role,
+                        "reservation_id": reservation,
+                    })
+                except Exception:
+                    self._note_ledger_error()
+            elif (sent or stream_error is not None) and not client_gone:
+                try:
+                    error = stream_error
+                    phase = "upstream_stream" if sent else "upstream_request"
+                    self._append("model_error", {
+                        "turn": turn,
+                        "runtime": self.runtime_label,
+                        "phase": phase,
+                        "error": type(error).__name__ if error is not None else "IncompleteUpstreamStream",
+                        "message": (str(error)[:300] if error is not None else
+                                    "upstream Responses stream ended before completion"),
                         "purpose": effective_purpose,
                         "role": self.role,
                         "reservation_id": reservation,
@@ -1737,16 +2345,33 @@ class PiModelForwarder:
     """
 
     def __init__(self, model: dict[str, Any], *, socket_path: str | os.PathLike[str],
-                 token: str, allowed_path: str = MODEL_FORWARDER_ALLOWED_PATH,
+                 token: str, allowed_path: str | None = None,
                  owner_uid: int | None = None, owner_gid: int | None = None,
-                 transport: httpx.BaseTransport | None = None) -> None:
+                 transport: httpx.BaseTransport | None = None,
+                 codex_auth: Any = None) -> None:
         if not isinstance(model, dict):
             raise ValueError("Model forwarder needs a model configuration object")
         if not isinstance(token, str) or len(token) < 16 or "\x00" in token:
             raise ValueError("Model forwarder token must be a non-trivial string")
-        if not isinstance(allowed_path, str) or not allowed_path.startswith("/"):
+        self.is_codex = str(model.get("kind") or "") == "codex_responses"
+        effective_path = (
+            allowed_path
+            if allowed_path is not None
+            else (MODEL_FORWARDER_CODEX_PATH if self.is_codex else MODEL_FORWARDER_ALLOWED_PATH)
+        )
+        if not isinstance(effective_path, str) or not effective_path.startswith("/"):
             raise ValueError("Model forwarder path must be absolute")
-        self.upstream_url = _upstream_chat_url(str(model.get("base_url") or ""))
+        if self.is_codex:
+            self.upstream_url = _upstream_codex_responses_url(
+                str(model.get("base_url") or DEFAULT_CODEX_BASE_URL)
+            )
+            if codex_auth is None:
+                from .codex_auth import CodexOAuthManager
+                codex_auth = CodexOAuthManager(model.get("codex_auth_path"))
+            self._codex_auth = codex_auth
+        else:
+            self.upstream_url = _upstream_chat_url(str(model.get("base_url") or ""))
+            self._codex_auth = None
         self.api_key_env = model.get("api_key_env")
         timeout = model.get("timeout_s", DEFAULT_TIMEOUT_S)
         try:
@@ -1768,7 +2393,7 @@ class PiModelForwarder:
         except (TypeError, ValueError):
             self.max_response_bytes = MODEL_FORWARDER_MAX_RESPONSE_BYTES
         self.socket_path = Path(socket_path)
-        self.allowed_path = allowed_path
+        self.allowed_path = effective_path
         self.owner_uid = owner_uid
         self.owner_gid = owner_gid
         self.token = token
@@ -1901,53 +2526,95 @@ class PiModelForwarder:
                                                "type": "invalid_request_error"}})
             return
         raw = handler.rfile.read(length)
-        headers = {"content-type": "application/json",
-                   "accept": handler.headers.get("accept", "text/event-stream, application/json")}
-        api_key = os.environ.get(str(self.api_key_env)) if self.api_key_env else None
-        if api_key:
-            headers["authorization"] = "Bearer " + api_key
+        if self.is_codex:
+            headers = _extract_codex_headers(handler.headers)
+            headers["content-type"] = "application/json"
+            headers["accept"] = "text/event-stream"
+            try:
+                access_token, account_id = self._codex_auth.get_credentials()
+            except Exception:
+                handler._send_json(502, {
+                    "error": {"message": "codex oauth credentials unavailable",
+                              "type": "authentication_error"}})
+                return
+            headers["authorization"] = "Bearer " + access_token
+            headers["chatgpt-account-id"] = account_id
+            headers["originator"] = "codex_cli_rs"
+        else:
+            headers = {"content-type": "application/json",
+                       "accept": handler.headers.get("accept", "text/event-stream, application/json")}
+            api_key = os.environ.get(str(self.api_key_env)) if self.api_key_env else None
+            if api_key:
+                headers["authorization"] = "Bearer " + api_key
         response_started = False
         try:
             with contextlib.nullcontext(self._upstream_client()) as client:
-                with client.stream("POST", self.upstream_url, content=raw,
-                                   headers=headers) as response:
-                    content_type = response.headers.get("content-type", "")
-                    if response.status_code >= 400:
-                        payload = bytearray()
-                        for chunk in response.iter_bytes():
-                            if len(payload) < self.max_response_bytes:
-                                payload.extend(
-                                    chunk[:self.max_response_bytes - len(payload)])
-                        response_started = True
-                        handler._send_raw(
-                            response.status_code,
-                            {"content-type": content_type or "application/json",
-                             "content-length": str(len(payload))}, bytes(payload))
-                        return
-                    if "text/event-stream" in content_type.lower():
-                        response_started = True
-                        handler._send_stream_headers(content_type)
-                        try:
+                attempt = 0
+                while True:
+                    attempt += 1
+                    with client.stream("POST", self.upstream_url, content=raw,
+                                       headers=headers) as response:
+                        content_type = response.headers.get("content-type", "")
+                        if (
+                            self.is_codex
+                            and response.status_code == 401
+                            and self._codex_auth is not None
+                            and attempt == 1
+                        ):
+                            failed_tok = headers.get("authorization", "")[7:]
+                            try:
+                                new_tok, new_acct = self._codex_auth.get_credentials(
+                                    force_refresh=True, failed_token=failed_tok)
+                                headers["authorization"] = "Bearer " + new_tok
+                                headers["chatgpt-account-id"] = new_acct
+                                continue
+                            except Exception:
+                                pass
+                        if response.status_code >= 400:
+                            payload = bytearray()
                             for chunk in response.iter_bytes():
-                                handler._write_stream_chunk(chunk)
-                        except (BrokenPipeError, ConnectionResetError):
-                            handler.close_connection = True
+                                if len(payload) < self.max_response_bytes:
+                                    payload.extend(
+                                        chunk[:self.max_response_bytes - len(payload)])
+                            response_started = True
+                            handler._send_raw(
+                                response.status_code,
+                                {"content-type": content_type or "application/json",
+                                 "content-length": str(len(payload))}, bytes(payload))
                             return
-                        handler._end_stream()
-                    else:
-                        payload = bytearray()
-                        for chunk in response.iter_bytes():
-                            if len(payload) + len(chunk) > self.max_response_bytes:
-                                response_started = True
-                                handler._send_json(502, {
-                                    "error": {"message": "upstream model response exceeded size limit",
-                                              "type": "upstream_error"}})
+                        if (
+                            "text/event-stream" in content_type.lower()
+                            or (self.is_codex and response.status_code == 200 and "json" not in content_type.lower())
+                        ):
+                            response_started = True
+                            stream_ct = (
+                                content_type
+                                if "text/event-stream" in content_type.lower()
+                                else "text/event-stream"
+                            )
+                            handler._send_stream_headers(stream_ct)
+                            try:
+                                for chunk in response.iter_bytes():
+                                    handler._write_stream_chunk(chunk)
+                            except (BrokenPipeError, ConnectionResetError):
+                                handler.close_connection = True
                                 return
-                            payload.extend(chunk)
-                        response_started = True
-                        handler._send_raw(200, {
-                            "content-type": content_type or "application/json",
-                            "content-length": str(len(payload))}, bytes(payload))
+                            handler._end_stream()
+                        else:
+                            payload = bytearray()
+                            for chunk in response.iter_bytes():
+                                if len(payload) + len(chunk) > self.max_response_bytes:
+                                    response_started = True
+                                    handler._send_json(502, {
+                                        "error": {"message": "upstream model response exceeded size limit",
+                                                  "type": "upstream_error"}})
+                                    return
+                                payload.extend(chunk)
+                            response_started = True
+                            handler._send_raw(200, {
+                                "content-type": content_type or "application/json",
+                                "content-length": str(len(payload))}, bytes(payload))
+                        return
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             handler.close_connection = True
         except httpx.HTTPError:

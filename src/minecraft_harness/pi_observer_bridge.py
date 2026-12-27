@@ -130,6 +130,7 @@ class PiObserverBridge:
                  expected_agent_id: str = "observer", host: str = "127.0.0.1",
                  socket_path: str | os.PathLike[str] | None = None,
                  allowed_peer_pid: int | None = None,
+                 allow_descendants: bool = False,
                  web_enabled: bool = False,
                  max_body_bytes: int = MAX_BODY_BYTES,
                  max_text_chars: int = MAX_TEXT_CHARS) -> None:
@@ -161,7 +162,10 @@ class PiObserverBridge:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._socket_stat: os.stat_result | None = None
-        self._peer_gate = PeerCredGate(allowed_pid=allowed_peer_pid)
+        self._peer_gate = PeerCredGate(
+            allowed_pid=allowed_peer_pid,
+            allow_descendants=allow_descendants,
+        )
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> str:

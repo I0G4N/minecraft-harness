@@ -49,7 +49,7 @@ class LongRunConfigurationTests(unittest.TestCase):
     def test_all_checked_in_configs_load_and_paper_defaults_hold(self):
         configs_dir = Path(__file__).resolve().parents[1] / 'configs'
         yaml_files = sorted(configs_dir.glob('*.yaml'))
-        self.assertEqual(len(yaml_files), 13, [p.name for p in yaml_files])
+        self.assertEqual(len(yaml_files), 14, [p.name for p in yaml_files])
         for path in yaml_files:
             with self.subTest(config=path.name):
                 loaded = load_config(path)
@@ -65,6 +65,7 @@ class LongRunConfigurationTests(unittest.TestCase):
             'minecraft-paper-stable-20261022.yaml',
             'minecraft-paper-whole-session.yaml',
             'minecraft-paper-final-20261022.yaml',
+            'minecraft-paper-codex-gpt62-sol.yaml',
             'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
             'minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
         ]

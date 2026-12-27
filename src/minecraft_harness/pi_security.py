@@ -277,6 +277,23 @@ def unix_peer_credentials(connection: Any) -> tuple[int, int, int] | None:
     return int(pid), int(uid), int(gid)
 
 
+def _read_proc_ppid(pid: int) -> int | None:
+    try:
+        stat_text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 1:].split()
+    if len(fields) <= 1:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
 class PeerCredGate:
     """Fail-closed kernel ``SO_PEERCRED`` gate for AF_UNIX servers.
 
@@ -287,7 +304,8 @@ class PeerCredGate:
 
     def __init__(self, *, allowed_pid: int | None = None,
                  allowed_uid: int | None = None,
-                 wait_s: float = 0.2) -> None:
+                 wait_s: float = 0.2,
+                 allow_descendants: bool = False) -> None:
         self._lock = threading.Lock()
         self._ready = threading.Event()
         self._allowed_pid: int | None = None
@@ -296,6 +314,7 @@ class PeerCredGate:
             else (os.getuid() if hasattr(os, "getuid") else 0)
         )
         self._wait_s = max(0.0, float(wait_s))
+        self._allow_descendants = bool(allow_descendants)
         if allowed_pid is not None:
             self.set_allowed_pid(allowed_pid)
 
@@ -328,7 +347,23 @@ class PeerCredGate:
         if creds is None:
             return False
         peer_pid, peer_uid, _peer_gid = creds
-        return peer_pid == allowed_pid and peer_uid == allowed_uid
+        if peer_uid != allowed_uid:
+            return False
+        if peer_pid == allowed_pid:
+            return True
+        if not self._allow_descendants:
+            return False
+        cur = peer_pid
+        seen: set[int] = {cur}
+        for _ in range(16):
+            ppid = _read_proc_ppid(cur)
+            if ppid is None or ppid <= 1 or ppid in seen:
+                return False
+            if ppid == allowed_pid:
+                return True
+            seen.add(ppid)
+            cur = ppid
+        return False
 
 
 def read_stdin_secrets_envelope(

@@ -1081,7 +1081,7 @@ class Supervisor:
             workspace_agents = agents + (['observer'] if self.config['observer']['mode'] == 'llm' else [])
             runner_mode = self.config['runtime'].get('runner_mode', 'inprocess')
             runner_runtime = self.config['runtime'].get('runner_runtime', 'python')
-            if runner_runtime == 'pi' and runner_mode in {'process', 'container'}:
+            if runner_runtime in {'pi', 'codex'} and runner_mode in {'process', 'container'}:
                 coding_containers = await self._provision_pi_workspaces(
                     workspaces, workspace_agents, runner_mode=runner_mode)
             else:
@@ -1522,7 +1522,7 @@ class Supervisor:
 
         runner_mode = self.config["runtime"].get("runner_mode", "process")
         runner_runtime = self.config["runtime"].get("runner_runtime", "python")
-        pi_mode = runner_runtime == "pi"
+        pi_mode = runner_runtime in {"pi", "codex"}
         shared_memory = bool(self.config["collaboration"]["shared_memory"])
         reference_root = (
             "/reference" if runner_mode == "container"
@@ -1561,6 +1561,10 @@ class Supervisor:
                 "pi_model": json.loads(json.dumps(self.config["model"])),
             }
         if observer_enabled:
+            observer_model_cfg = json.loads(json.dumps(self.config["model"]))
+            obs_model_override = self.config["observer"].get("model")
+            if isinstance(obs_model_override, dict):
+                observer_model_cfg.update(json.loads(json.dumps(obs_model_override)))
             observer_config = {**self.config['agents'], **self.config['observer'],
                                'profile': self.config['experiment']['profile'],
                                'web': self._web_config('observer'),
@@ -1573,12 +1577,12 @@ class Supervisor:
                 "role": "observer", "state_root": str(self.run_dir / 'agents' / 'observer'),
                 "shell_enabled": ('observer' in coding_containers) or pi_mode, "heartbeat_s": 10,
                 "agent_config": observer_config,
-                "model": json.loads(json.dumps(self.config["model"])),
+                "model": observer_model_cfg,
                 "cli_environment": {},
-                "pi_model": json.loads(json.dumps(self.config["model"])),
-                # Pi observer tuning (interval_s/max_reviews/max_turns) is read
-                # from here by RunnerManager when runtime.runner_runtime=pi; the
-                # Python ObserverAgent ignores this extra spec key.
+                "pi_model": json.loads(json.dumps(observer_model_cfg)),
+                # Pi/Codex observer tuning (interval_s/max_reviews/max_turns) is read
+                # from here by RunnerManager when runtime.runner_runtime in {pi, codex};
+                # the Python ObserverAgent ignores this extra spec key.
                 "observer": dict(self.config["observer"]),
             }
 
@@ -1638,14 +1642,20 @@ class Supervisor:
         manifest['runner_egress'] = getattr(manager, "runner_egress", egress)
         if getattr(manager, "runner_egress", egress) == "model_only":
             from .pi_model_proxy import (MODEL_FORWARDER_ALLOWED_PATH,
+                                         MODEL_FORWARDER_CODEX_PATH,
                                          MODEL_FORWARDER_CONTAINER_DIRECTORY,
                                          MODEL_FORWARDER_CONTAINER_SOCKET)
+            allowed_path = (
+                MODEL_FORWARDER_CODEX_PATH
+                if self.config["model"].get("kind") == "codex_responses"
+                else MODEL_FORWARDER_ALLOWED_PATH
+            )
             manifest['model_forwarder'] = {
                 'mode': 'model_only',
                 'socket': str(forwarder_socket),
                 'container_socket': MODEL_FORWARDER_CONTAINER_SOCKET,
                 'container_directory': MODEL_FORWARDER_CONTAINER_DIRECTORY,
-                'allowed_path': MODEL_FORWARDER_ALLOWED_PATH,
+                'allowed_path': allowed_path,
                 'provider_credential_in_runner': False,
             }
         else:
@@ -1670,7 +1680,9 @@ class Supervisor:
                 'observer_degraded', False, 'observer_started',
                 {'mode': 'llm',
                  'required': self.config['experiment']['profile'] == 'paper_aligned',
-                 'transport': ('pi_observer'
+                 'transport': ('codex_observer'
+                               if self.config['runtime'].get('runner_runtime') == 'codex'
+                               else 'pi_observer'
                                if self.config['runtime'].get('runner_runtime') == 'pi'
                                else 'runner_process')})
         return tasks, observer_task, None

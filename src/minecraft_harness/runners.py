@@ -80,8 +80,15 @@ _DEFAULT_PI_CONTEXT_WINDOW = 64000
 _PYTHON_RUNNER_MODULE = "minecraft_harness.runner"
 _PI_RUNNER_MODULE = "minecraft_harness.pi_runner"
 _PI_OBSERVER_RUNNER_MODULE = "minecraft_harness.pi_observer_runner"
+_CODEX_RUNNER_MODULE = "minecraft_harness.codex_runner"
+_CODEX_OBSERVER_RUNNER_MODULE = "minecraft_harness.codex_observer_runner"
 _PI_RUNNER_MODULES = (_PYTHON_RUNNER_MODULE, _PI_RUNNER_MODULE,
-                      _PI_OBSERVER_RUNNER_MODULE)
+                      _PI_OBSERVER_RUNNER_MODULE, _CODEX_RUNNER_MODULE,
+                      _CODEX_OBSERVER_RUNNER_MODULE)
+_DEFAULT_CODEX_PACKAGE_DIR = Path.home() / ".codex" / "packages" / "standalone" / "current"
+_DEFAULT_CODEX_MODELS_CACHE = Path.home() / ".codex" / "models_cache.json"
+_CODEX_CONTAINER_PACKAGE_DIR = "/opt/codex"
+_CODEX_CONTAINER_MODELS_CACHE = "/run/mc-codex/models_cache.json"
 _PI_EXTENSION_FILES = {"player": "minecraft-tools.js",
                        "observer": "observer-tools.js"}
 # Runner-container egress policy (AUDIT_2026-10-23_POST_FIXES.md P1-3). The
@@ -138,7 +145,7 @@ def resolve_runner_egress(config):
                 "runtime.runner_egress must be bridge or model_only")
         return explicit
     if (runtime.get("runner_mode") == "container"
-            and runtime.get("runner_runtime", "python") == "pi"):
+            and runtime.get("runner_runtime", "python") in {"pi", "codex"}):
         return _RUNNER_EGRESS_MODEL_ONLY
     return _RUNNER_EGRESS_BRIDGE
 _PI_CLI_ENVIRONMENT_KEYS = ("MC_RUNTIME_URL", "MC_AGENT_ID", "MC_AGENT_TOKEN",
@@ -1840,10 +1847,30 @@ class RunnerManager:
             self.container_source_root)
         self.container_run_id = self.run_id
         self.runner_runtime = str(runtime.get("runner_runtime", "python"))
-        if self.runner_runtime not in {"python", "pi"}:
+        if self.runner_runtime not in {"python", "pi", "codex"}:
             raise RunnerControlError(
-                "runtime.runner_runtime must be python or pi, not " +
+                "runtime.runner_runtime must be python, pi or codex, not " +
                 repr(self.runner_runtime))
+        raw_codex_pkg = runtime.get("codex_package_dir")
+        if isinstance(raw_codex_pkg, str) and raw_codex_pkg.strip():
+            self.codex_package_dir = Path(raw_codex_pkg.strip()).expanduser().resolve()
+        else:
+            self.codex_package_dir = _DEFAULT_CODEX_PACKAGE_DIR.resolve()
+        raw_codex_cache = runtime.get("codex_models_cache")
+        if isinstance(raw_codex_cache, str) and raw_codex_cache.strip():
+            self.codex_models_cache = Path(raw_codex_cache.strip()).expanduser().resolve()
+        else:
+            self.codex_models_cache = _DEFAULT_CODEX_MODELS_CACHE.resolve()
+        raw_codex_compact = runtime.get("codex_auto_compact_token_limit")
+        if raw_codex_compact is None:
+            self.codex_auto_compact_token_limit: int | None = None
+        else:
+            if isinstance(raw_codex_compact, bool) or not isinstance(raw_codex_compact, int):
+                raise RunnerControlError("runtime.codex_auto_compact_token_limit must be an integer")
+            if not 16384 <= raw_codex_compact <= 500000:
+                raise RunnerControlError(
+                    "runtime.codex_auto_compact_token_limit must be between 16384 and 500000")
+            self.codex_auto_compact_token_limit = raw_codex_compact
         pi_cli = runtime.get("pi_cli")
         if not isinstance(pi_cli, str) or not pi_cli.strip():
             pi_cli = _DEFAULT_PI_CLI_RELATIVE
@@ -1873,9 +1900,9 @@ class RunnerManager:
             if self.runner_mode != "container":
                 raise RunnerControlError(
                     "runtime.runner_egress=model_only requires container runner mode")
-            if self.runner_runtime != "pi":
+            if self.runner_runtime not in {"pi", "codex"}:
                 raise RunnerControlError(
-                    "runtime.runner_egress=model_only requires runner_runtime=pi")
+                    "runtime.runner_egress=model_only requires runner_runtime=pi or codex")
             if self.model_forwarder_socket is None:
                 raise RunnerControlError(
                     "runtime.runner_egress=model_only requires the Supervisor to "
@@ -1995,8 +2022,8 @@ class RunnerManager:
                 stderr.decode("utf-8", "replace")[-4000:])
 
     def _agent_egress(self, agent):
-        """Per-agent egress mode (restricted only for the Pi runtime)."""
-        if self.runner_egress == _RUNNER_EGRESS_MODEL_ONLY and self._agent_runtime(agent) == "pi":
+        """Per-agent egress mode (restricted only for Pi/Codex runtimes)."""
+        if self.runner_egress == _RUNNER_EGRESS_MODEL_ONLY and self._agent_runtime(agent) in {"pi", "codex"}:
             return _RUNNER_EGRESS_MODEL_ONLY
         return _RUNNER_EGRESS_BRIDGE
 
@@ -2425,7 +2452,7 @@ class RunnerManager:
             if api_key is not None:
                 envelope["upstream_api_key"] = api_key
                 envelope["upstream_api_key_env"] = api_key_env
-        if self._agent_runtime(agent) == "pi" and self.roles.get(agent) != "observer":
+        if self._agent_runtime(agent) in {"pi", "codex"} and self.roles.get(agent) != "observer":
             cli_secrets = self._pi_cli_secret_environment(agent)
             if cli_secrets:
                 envelope["cli_secrets"] = cli_secrets
@@ -2485,16 +2512,22 @@ class RunnerManager:
                 # Only non-secret game CLI routing keys enter the environment;
                 # MC_AGENT_TOKEN / MC_SUBMISSION_AUTHORITY arrive via stdin.
                 environment.update(self._pi_cli_public_environment(agent))
+        elif self._agent_runtime(agent) == "codex":
+            if self.roles.get(agent) != "observer":
+                environment.update(self._pi_cli_public_environment(agent))
         return environment
 
-    # ---- Pi runtime selection -----------------------------------------
+    # ---- Pi / Codex runtime selection ----------------------------------
     def _agent_runtime(self, agent):
         """Effective runner implementation for one agent.
 
         ``runtime.runner_runtime`` switches both player agents and the Observer to
-        the Pi runtimes (``pi_runner`` / ``pi_observer_runner``); the python
+        the Pi runtimes (``pi_runner`` / ``pi_observer_runner``) or native Codex
+        CLI runtimes (``codex_runner`` / ``codex_observer_runner``); the python
         runtime remains the default for every agent.
         """
+        if self.runner_runtime == "codex":
+            return "codex"
         if self.runner_runtime != "pi":
             return "python"
         return "pi"
@@ -2502,7 +2535,11 @@ class RunnerManager:
     def _agent_module(self, agent):
         if self.runner_module is not None:
             return self.runner_module
-        if self._agent_runtime(agent) != "pi":
+        runtime = self._agent_runtime(agent)
+        if runtime == "codex":
+            return (_CODEX_OBSERVER_RUNNER_MODULE if self.roles.get(agent) == "observer"
+                    else _CODEX_RUNNER_MODULE)
+        if runtime != "pi":
             return _PYTHON_RUNNER_MODULE
         return (_PI_OBSERVER_RUNNER_MODULE if self.roles.get(agent) == "observer"
                 else _PI_RUNNER_MODULE)
@@ -2737,6 +2774,75 @@ class RunnerManager:
             spec["fresh_session_per_review"] = observer_config["fresh_session_per_review"]
         return spec
 
+    def _codex_spec(self, agent):
+        """Mode-specific spec keys consumed by ``codex_runner`` / ``codex_observer_runner``."""
+        container = self.runner_mode == "container"
+        shared_memory = self._shared_memory_enabled()
+        web_enabled = self._web_enabled() and not self._web_native_deepseek()
+        pkg_dir = _CODEX_CONTAINER_PACKAGE_DIR if container else str(self.codex_package_dir)
+        cache_path = _CODEX_CONTAINER_MODELS_CACHE if container else str(self.codex_models_cache)
+        model = self._pi_model_with_forwarder(agent)
+        if self.roles.get(agent) == "observer":
+            observer_config = self._pi_observer_config(agent)
+            spec = {
+                "schema_version": 1,
+                "runner_runtime": "codex",
+                "run_id": self.run_id,
+                "agent_id": _OBSERVER_AGENT_ID,
+                "role": "observer",
+                "state_root": "/state" if container else str(self.run_dir / "agents" / agent),
+                "codex_package_dir": pkg_dir,
+                "codex_models_cache": cache_path,
+                "codex_auto_compact_token_limit": (
+                    model.get("codex_auto_compact_token_limit")
+                    or self.codex_auto_compact_token_limit
+                ),
+                "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
+                "reference_root": "/reference" if container else str(self._pi_host_reference()),
+                "shared_memory": shared_memory,
+                "team_memory_root": (
+                    ("/memory/team" if container else str(self._pi_host_team_memory()))
+                    if shared_memory else None
+                ),
+                "team_memory_readonly": True,
+                "web_enabled": web_enabled,
+                "pi_model": model,
+                "observer": observer_config,
+            }
+            spec.update(self._pi_retention_limits())
+            if isinstance(observer_config.get("interval_s"), (int, float)) and not isinstance(
+                    observer_config.get("interval_s"), bool):
+                spec["interval_s"] = observer_config["interval_s"]
+            for key in ("max_reviews", "max_turns", "max_review_tool_calls"):
+                if type(observer_config.get(key)) is int:
+                    spec[key] = observer_config[key]
+            if type(observer_config.get("fresh_session_per_review")) is bool:
+                spec["fresh_session_per_review"] = observer_config["fresh_session_per_review"]
+            return spec
+        public_cli_environment = self._pi_cli_public_environment(agent)
+        supplied_memory_tools = self.specs[agent].get("memory_tools_enabled", False)
+        spec = {
+            "runner_runtime": "codex",
+            "codex_package_dir": pkg_dir,
+            "codex_models_cache": cache_path,
+            "codex_auto_compact_token_limit": self.codex_auto_compact_token_limit,
+            "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
+            "reference_root": "/reference" if container else str(self._pi_host_reference()),
+            "shared_memory": shared_memory,
+            "team_memory_root": (
+                ("/memory/team" if container else str(self._pi_host_team_memory()))
+                if shared_memory else None
+            ),
+            "team_memory_hints": bool(shared_memory and self._shared_memory_hints_enabled()),
+            "web_enabled": web_enabled,
+            "memory_tools_enabled": bool(supplied_memory_tools),
+            "broker_socket": public_cli_environment.get("MC_RUNTIME_SOCKET"),
+            "cli_environment": public_cli_environment,
+            "pi_model": model,
+        }
+        spec.update(self._pi_retention_limits())
+        return spec
+
     def _runner_spec(self, agent):
         """Full runner spec: existing keys plus the effective runtime contract."""
         spec = dict(self.specs[agent])
@@ -2757,6 +2863,16 @@ class RunnerManager:
                 spec["broker_socket"] = None
                 if not self._shared_memory_enabled():
                     spec.pop("team_memory_root", None)
+        elif runtime == "codex":
+            spec.update(self._codex_spec(agent))
+            if self.roles.get(agent) == "observer":
+                spec["agent_id"] = _OBSERVER_AGENT_ID
+                spec["role"] = "observer"
+                spec["shell_enabled"] = True
+                spec["cli_environment"] = {}
+                spec["broker_socket"] = None
+                if not self._shared_memory_enabled():
+                    spec.pop("team_memory_root", None)
         elif isinstance(spec.get("cli_environment"), dict):
             spec["cli_environment"] = {
                 key: value for key, value in spec["cli_environment"].items()
@@ -2765,8 +2881,8 @@ class RunnerManager:
         return spec
 
     def _process_cwd(self, agent):
-        """Process-mode cwd: the Pi workspace, or run_dir for the Python runner."""
-        if self._agent_runtime(agent) == "pi":
+        """Process-mode cwd: the Pi/Codex workspace, or run_dir for the Python runner."""
+        if self._agent_runtime(agent) in {"pi", "codex"}:
             return self._pi_host_workspace(agent)
         return self.run_dir
 
@@ -2834,6 +2950,22 @@ class RunnerManager:
                     "the pinned Pi prctl guard source is missing: " +
                     str(tree / "prctl_guard.c"))
 
+    def _validate_codex_runtime(self):
+        """Fail closed before spawning Codex runners when the binary or cache is absent."""
+        codex_agents = [agent for agent in self.agents
+                        if self._agent_runtime(agent) == "codex"]
+        if not codex_agents:
+            return
+        codex_bin = self.codex_package_dir / "bin" / "codex"
+        if not codex_bin.is_file() or not os.access(codex_bin, os.X_OK):
+            raise RunnerControlError(
+                "Codex binary is missing or not executable: " + str(codex_bin) +
+                " (set runtime.codex_package_dir or install Codex standalone)")
+        if not self.codex_models_cache.is_file():
+            raise RunnerControlError(
+                "Codex models_cache.json is missing: " + str(self.codex_models_cache) +
+                " (set runtime.codex_models_cache)")
+
     # ---- lifecycle ----------------------------------------------------
     async def start(self):
         if self._started:
@@ -2842,6 +2974,7 @@ class RunnerManager:
         # restarts) imports the same frozen source recorded for this run.
         await asyncio.to_thread(self.freeze_source_snapshot)
         await asyncio.to_thread(self._validate_pi_runtime)
+        await asyncio.to_thread(self._validate_codex_runtime)
         await asyncio.to_thread(self._validate_model_forwarder)
         if self.runner_mode == "container":
             await self._validate_container_runtime()
@@ -3047,6 +3180,10 @@ class RunnerManager:
                 # and MC_SUBMISSION_AUTHORITY arrive via the one-shot stdin pipe.
                 environment["PATH"] = "/state/bin" + os.pathsep + environment["PATH"]
                 environment.update(self._pi_cli_public_environment(agent))
+        elif self._agent_runtime(agent) == "codex":
+            if self.roles.get(agent) != "observer":
+                environment["PATH"] = "/state/bin" + os.pathsep + environment["PATH"]
+                environment.update(self._pi_cli_public_environment(agent))
         return environment
 
     def _container_user_flags(self) -> list[str]:
@@ -3074,7 +3211,7 @@ class RunnerManager:
             "--label", f"minecraft-harness.run={self.run_id}",
             "--label", f"minecraft-harness.agent={agent}",
             "--network", self._container_network_for(agent),
-            "--pids-limit", "256",
+            "--pids-limit", "512" if self._agent_runtime(agent) == "codex" else "256",
             "--memory", f"{self.container_memory_mb}m",
             "--cpus", str(self.container_cpus),
             "--cap-drop=ALL",
@@ -3118,6 +3255,29 @@ class RunnerManager:
                     args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
                                        f"dst={pi['team_memory_root']}"]
             if self.roles.get(agent) != "observer" and pi.get("broker_socket"):
+                args += ["--mount", f"type=bind,src={self._pi_host_broker_dir()},"
+                                   "dst=/run/mc-broker,readonly"]
+        elif self._agent_runtime(agent) == "codex":
+            self._ensure_pi_roots(agent)
+            codex = self._codex_spec(agent)
+            args += [
+                "--mount", f"type=bind,src={self._pi_host_workspace(agent)},"
+                           f"dst={codex['workspace_root']}",
+                "--mount", f"type=bind,src={self._pi_host_reference()},"
+                           f"dst={codex['reference_root']},readonly",
+                "--mount", f"type=bind,src={self.codex_package_dir},"
+                           f"dst={_CODEX_CONTAINER_PACKAGE_DIR},readonly",
+                "--mount", f"type=bind,src={self.codex_models_cache},"
+                           f"dst={_CODEX_CONTAINER_MODELS_CACHE},readonly",
+            ]
+            if self._shared_memory_enabled() and codex.get("team_memory_root"):
+                if self.roles.get(agent) == "observer":
+                    args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
+                                       f"dst={codex['team_memory_root']},readonly"]
+                else:
+                    args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
+                                       f"dst={codex['team_memory_root']}"]
+            if self.roles.get(agent) != "observer" and codex.get("broker_socket"):
                 args += ["--mount", f"type=bind,src={self._pi_host_broker_dir()},"
                                    "dst=/run/mc-broker,readonly"]
         if self.container_site_packages is not None:

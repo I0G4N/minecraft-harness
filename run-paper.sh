@@ -150,7 +150,45 @@ PI_RUNTIME_ROOT="${HARNESS_PI_RUNTIME_ROOT:-$H/pi_runtime}"
 
 RUNTIME_KIND=python
 PI_CLI="${HARNESS_PI_CLI:-$PI_RUNTIME_ROOT/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js}"
-if grep -Eq '^[[:space:]]*runner_runtime:[[:space:]]*pi([[:space:]]|$)' "$CONFIG" 2>/dev/null; then
+CODEX_PACKAGE_DIR=""
+CODEX_MODELS_CACHE=""
+CODEX_AUTH_PATH=""
+if grep -Eq '^[[:space:]]*runner_runtime:[[:space:]]*codex([[:space:]]|$)' "$CONFIG" 2>/dev/null; then
+  RUNTIME_KIND=codex
+  codex_paths="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYCODEX' || true
+import sys, yaml
+from pathlib import Path
+data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+rt = data.get("runtime") or {}
+model = data.get("model") or {}
+pkg = rt.get("codex_package_dir") or str(Path.home() / ".codex/packages/standalone/current")
+cache = rt.get("codex_models_cache") or str(Path.home() / ".codex/models_cache.json")
+auth = model.get("codex_auth_path") or str(Path.home() / ".codex/auth.json")
+print("CODEX_PACKAGE_DIR=" + str(Path(pkg).expanduser().resolve()))
+print("CODEX_MODELS_CACHE=" + str(Path(cache).expanduser().resolve()))
+print("CODEX_AUTH_PATH=" + str(Path(auth).expanduser()))
+PYCODEX
+)"
+  while IFS='=' read -r k v; do
+    case "$k" in
+      CODEX_PACKAGE_DIR) CODEX_PACKAGE_DIR="$v" ;;
+      CODEX_MODELS_CACHE) CODEX_MODELS_CACHE="$v" ;;
+      CODEX_AUTH_PATH) CODEX_AUTH_PATH="$v" ;;
+    esac
+  done <<< "$codex_paths"
+  if [ -z "$CODEX_PACKAGE_DIR" ] || [ ! -x "$CODEX_PACKAGE_DIR/bin/codex" ]; then
+    echo "run-paper.sh: Codex runtime selected but binary is missing/non-executable: ${CODEX_PACKAGE_DIR:-<unset>}/bin/codex" >&2
+    exit 2
+  fi
+  if [ -z "$CODEX_MODELS_CACHE" ] || [ ! -r "$CODEX_MODELS_CACHE" ]; then
+    echo "run-paper.sh: Codex runtime selected but models_cache.json is missing/unreadable: ${CODEX_MODELS_CACHE:-<unset>}" >&2
+    exit 2
+  fi
+  if [ -z "$CODEX_AUTH_PATH" ] || [ ! -r "$CODEX_AUTH_PATH" ]; then
+    echo "run-paper.sh: Codex runtime selected but auth.json is missing/unreadable: ${CODEX_AUTH_PATH:-<unset>}" >&2
+    exit 2
+  fi
+elif grep -Eq '^[[:space:]]*runner_runtime:[[:space:]]*pi([[:space:]]|$)' "$CONFIG" 2>/dev/null; then
   RUNTIME_KIND=pi
   if [ ! -f "$PI_CLI" ]; then
     echo "run-paper.sh: Pi runtime selected but CLI is missing: $PI_CLI" >&2
@@ -347,11 +385,14 @@ probe_runner_image() {
   )
   if [ "$RUNTIME_KIND" = pi ]; then
     mounts+=("--mount" "type=bind,src=$PI_RUNTIME_ROOT,dst=$PI_RUNTIME_ROOT,readonly")
+  elif [ "$RUNTIME_KIND" = codex ]; then
+    mounts+=("--mount" "type=bind,src=$CODEX_PACKAGE_DIR,dst=/opt/codex,readonly")
   fi
   if [ -n "$site_packages" ]; then
     mounts+=("--mount" "type=bind,src=$site_packages,dst=$site_packages,readonly")
   fi
   local probe_script='set -eu
+codex_version="n/a"
 if [ "${PROBE_RUNTIME_KIND:-python}" = "pi" ]; then
   command -v node >/dev/null 2>&1 || { echo "node is missing from the runner image"; exit 1; }
   node_version="$(node --version 2>/dev/null)" || { echo "node --version failed"; exit 1; }
@@ -366,10 +407,13 @@ if [ "${PROBE_RUNTIME_KIND:-python}" = "pi" ]; then
       exit 1
     fi
   done
+elif [ "${PROBE_RUNTIME_KIND:-python}" = "codex" ]; then
+  [ -x /opt/codex/bin/codex ] || { echo "codex binary missing or not executable under /opt/codex/bin/codex"; exit 1; }
+  codex_version="$(/opt/codex/bin/codex --version 2>/dev/null)" || { echo "codex --version failed"; exit 1; }
 fi
 if [ ! -x "$PROBE_PYTHON" ]; then echo "container python is missing or not executable: $PROBE_PYTHON"; exit 1; fi
 PYTHONPATH="$PROBE_PYTHONPATH" "$PROBE_PYTHON" -c "import sys, httpx, yaml" || { echo "container python cannot import sys/httpx/yaml"; exit 1; }
-echo "ok engine=${PROBE_ENGINE:-unknown} runtime=${PROBE_RUNTIME_KIND:-python} python=$PROBE_PYTHON node=${node_version:-n/a}"
+echo "ok engine=${PROBE_ENGINE:-unknown} runtime=${PROBE_RUNTIME_KIND:-python} python=$PROBE_PYTHON node=${node_version:-n/a} codex=${codex_version}"
 '
   local output
   if ! output="$(timeout "${PAPER_IMAGE_PROBE_TIMEOUT_S:-120}" "$CTR_BIN" run --rm --network none \

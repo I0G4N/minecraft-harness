@@ -62,6 +62,9 @@ DEFAULTS = {
                 "pi_cli": "pi_runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
                 "pi_context_window": 64000,
                 "pi_compaction_trigger_tokens": None,
+                "codex_package_dir": None,
+                "codex_models_cache": None,
+                "codex_auto_compact_token_limit": None,
                 # Durable RPC calls must not wait forever when a runner process
                 # dies mid-request; the Supervisor retries/reconciles instead.
                 "runner_rpc_timeout_s": 120},
@@ -169,8 +172,18 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("runtime.lifecycle must be strict or paper_aligned")
     if rt["runner_mode"] not in {"inprocess", "process", "container"}:
         raise ValueError("runtime.runner_mode must be inprocess, process or container")
-    if rt["runner_runtime"] not in {"python", "pi"}:
-        raise ValueError("runtime.runner_runtime must be python or pi")
+    if rt["runner_runtime"] not in {"python", "pi", "codex"}:
+        raise ValueError("runtime.runner_runtime must be python, pi or codex")
+    for key in ("codex_package_dir", "codex_models_cache"):
+        val = rt.get(key)
+        if val is not None:
+            if not isinstance(val, str) or not val.strip() or "\x00" in val:
+                raise ValueError(f"runtime.{key} must be a non-empty path string")
+            rt[key] = str(Path(val.strip()).expanduser().resolve())
+    if rt.get("codex_auto_compact_token_limit") is not None:
+        _integer(rt["codex_auto_compact_token_limit"],
+                 "runtime.codex_auto_compact_token_limit",
+                 minimum=16384, maximum=500000)
     pi_cli = rt.get("pi_cli")
     if (not isinstance(pi_cli, str) or not pi_cli.strip() or "\x00" in pi_cli
             or not pi_cli.strip().endswith(".js")):
@@ -263,8 +276,8 @@ def validate_config(raw: dict) -> dict:
         _integer(result["budgets"]["max_web_calls"], "budgets.max_web_calls", minimum=0)
     if rt["mode"] not in ("fake", "minecraft"):
         raise ValueError("runtime.mode must be fake or minecraft")
-    if model["kind"] not in ("fake", "chat_completions"):
-        raise ValueError("model.kind must be fake or chat_completions")
+    if model["kind"] not in ("fake", "chat_completions", "codex_responses"):
+        raise ValueError("model.kind must be fake, chat_completions or codex_responses")
     from .evaluation.scoring import _configuration, SUPPORTED_TASKS
     task_name, _, _ = _configuration(result["experiment"]["task"])
     if task_name not in SUPPORTED_TASKS:
@@ -279,6 +292,22 @@ def validate_config(raw: dict) -> dict:
         if not isinstance(model.get("model"), str) or not model["model"].strip() or not model.get("base_url"):
             raise ValueError("model.model and model.base_url are required")
         _endpoint(model["base_url"], "model.base_url")
+    elif model["kind"] == "codex_responses":
+        if not isinstance(model.get("model"), str) or not model["model"].strip():
+            raise ValueError("model.model is required for codex_responses")
+        if not model.get("base_url"):
+            model["base_url"] = "https://chatgpt.com/backend-api/codex"
+        _endpoint(model["base_url"], "model.base_url")
+        auth_path = model.get("codex_auth_path")
+        if auth_path is not None:
+            if not isinstance(auth_path, str) or not auth_path.strip() or "\x00" in auth_path:
+                raise ValueError("model.codex_auth_path must be a non-empty path string")
+        effort = model.get("reasoning_effort")
+        if effort is not None:
+            if (not isinstance(effort, str)
+                    or effort.strip().lower() not in {"low", "medium", "high", "xhigh", "max", "ultra"}):
+                raise ValueError("model.reasoning_effort must be one of low, medium, high, xhigh, max, ultra")
+            model["reasoning_effort"] = effort.strip().lower()
     for key in ("urls", "token_envs"):
         if key in rt and (not isinstance(rt[key], dict) or any(agent not in ids for agent in rt[key])):
             raise ValueError(f"runtime.{key} must be an object keyed by configured agent IDs")
@@ -359,11 +388,48 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("observer.fresh_session_per_review must be boolean")
     if "max_review_tool_calls" in result["observer"]:
         _integer(result["observer"]["max_review_tool_calls"], "observer.max_review_tool_calls", minimum=1, maximum=500)
+    obs_model = result["observer"].get("model")
+    if obs_model is not None:
+        if not isinstance(obs_model, dict):
+            raise ValueError("observer.model must be an object")
+        allowed_obs_model_keys = {
+            "model", "reasoning_effort", "max_output_tokens", "timeout_s",
+            "codex_auto_compact_token_limit", "base_url", "api_key_env",
+            "codex_auth_path",
+        }
+        unknown = sorted(set(obs_model) - allowed_obs_model_keys)
+        if unknown:
+            raise ValueError(f"observer.model has unsupported keys: {', '.join(unknown)}")
+        if "model" in obs_model and (not isinstance(obs_model["model"], str) or not obs_model["model"].strip()):
+            raise ValueError("observer.model.model must be a non-empty string")
+        if "reasoning_effort" in obs_model and obs_model["reasoning_effort"] is not None:
+            eff = obs_model["reasoning_effort"]
+            if (not isinstance(eff, str)
+                    or eff.strip().lower() not in {"low", "medium", "high", "xhigh", "max", "ultra"}):
+                raise ValueError("observer.model.reasoning_effort must be one of low, medium, high, xhigh, max, ultra")
+            obs_model["reasoning_effort"] = eff.strip().lower()
+        if "max_output_tokens" in obs_model and obs_model["max_output_tokens"] is not None:
+            _integer(obs_model["max_output_tokens"], "observer.model.max_output_tokens")
+        if "timeout_s" in obs_model and obs_model["timeout_s"] is not None:
+            _number(obs_model["timeout_s"], "observer.model.timeout_s", maximum=3600)
+        if ("codex_auto_compact_token_limit" in obs_model
+                and obs_model["codex_auto_compact_token_limit"] is not None):
+            _integer(obs_model["codex_auto_compact_token_limit"],
+                     "observer.model.codex_auto_compact_token_limit",
+                     minimum=16384, maximum=500000)
+        if "base_url" in obs_model and obs_model["base_url"] is not None:
+            _endpoint(obs_model["base_url"], "observer.model.base_url")
+        if "api_key_env" in obs_model and obs_model["api_key_env"] is not None:
+            _environment_name(obs_model["api_key_env"], "observer.model.api_key_env")
+        if "codex_auth_path" in obs_model and obs_model["codex_auth_path"] is not None:
+            ap = obs_model["codex_auth_path"]
+            if not isinstance(ap, str) or not ap.strip() or "\x00" in ap:
+                raise ValueError("observer.model.codex_auth_path must be a non-empty path string")
     observer_context = result["observer"].get("context_chars")
     if observer_context is not None:
         _integer(observer_context, "observer.context_chars", minimum=4000)
     observer_context = result["observer"].get("context_chars", agents["context_chars"])
-    if model["kind"] == "chat_completions":
+    if model["kind"] in ("chat_completions", "codex_responses"):
         # A request necessarily carries more than the context budget; a byte
         # limit below the context budget can only fail at runtime, so reject it
         # during configuration instead of losing the Observer mid-run.
