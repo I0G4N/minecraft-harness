@@ -1011,7 +1011,7 @@ class PrctlGuardTests(unittest.TestCase):
         self.assertIn("bundled automatically on submit", lowered)
         self.assertIn("`process` is unavailable", lowered)
         self.assertIn("`globalThis`/`global`", prompt)
-        self.assertIn("default timeout is 180s", lowered)
+        self.assertIn("default timeout is 60s", lowered)
         self.assertIn("never rolls back the world save", lowered)
         self.assertIn("mc submit --file <path> [--timeout-ms N]", prompt)
         self.assertIn("mc status --execution-id <id>", prompt)

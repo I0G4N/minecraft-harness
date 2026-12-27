@@ -118,7 +118,7 @@ class Recorder:
         value.update(schema_version=1, run_id=self.run_id)
         return value
 
-    def read_events(self, after=0, limit=1000, *, exclude_kinds=None, exclude_actor=None):
+    def read_events(self, after=0, limit=1000, *, exclude_kinds=None, exclude_actor=None, actor_id=None, kind=None):
         if type(after) is not int or after < 0 or type(limit) is not int or limit < 1:
             raise ValueError('positive page size and nonnegative cursor required')
         clauses = ['event_seq>?']
@@ -126,6 +126,12 @@ class Recorder:
         if exclude_actor is not None:
             clauses.append('actor_id!=?')
             params.append(exclude_actor)
+        if actor_id is not None:
+            clauses.append('actor_id=?')
+            params.append(actor_id)
+        if kind is not None:
+            clauses.append('kind=?')
+            params.append(kind)
         if exclude_kinds:
             kinds = tuple(sorted(set(exclude_kinds)))
             clauses.append('kind NOT IN (' + ','.join('?' for _ in kinds) + ')')
@@ -363,6 +369,10 @@ class Recorder:
                 return copied
             return str(entry)[:max_chars]
 
+        def _is_priority_entry(entry):
+            msg = entry.get('message', '') if isinstance(entry, dict) else str(entry)
+            return isinstance(msg, str) and msg.startswith(('[chat]', '[game]', '[runtime]', '[bg]'))
+
         updated = None
         orig_logs = record.get('logs')
         if isinstance(orig_logs, list) and orig_logs and not record.get('logs_truncated_in_ledger'):
@@ -370,27 +380,37 @@ class Recorder:
             if len(raw_logs) > max_logs:
                 logs_ref = self.put_artifact(raw_logs)
                 short_hash = logs_ref['hash'][:12]
+                tail_priority = []
                 if len(orig_logs) > head + tail:
-                    omitted = len(orig_logs) - head - tail
+                    tail_slice = orig_logs[-tail:] if tail > 0 else []
+                    middle_slice = orig_logs[head:len(orig_logs) - tail] if tail > 0 else orig_logs[head:]
+                    tail_priority = [e for e in middle_slice if _is_priority_entry(e)]
+                    omitted = len(middle_slice) - len(tail_priority)
                     marker = {
                         'level': 'info',
                         'message': f'[ledger: {omitted} middle log entries offloaded to artifact {short_hash}]',
                     }
-                    preview = list(orig_logs[:head]) + [marker] + (list(orig_logs[-tail:]) if tail > 0 else [])
+                    preview = list(orig_logs[:head]) + ([marker] if omitted > 0 else []) + tail_priority + list(tail_slice)
                 else:
                     preview = list(orig_logs)
                 if len(encode_bytes(preview)) > max_logs:
+                    all_priority = [e for e in orig_logs if _is_priority_entry(e)]
                     for slice_n, max_chars in ((16, 1024), (4, 512)):
                         if len(orig_logs) > slice_n * 2:
-                            omitted = len(orig_logs) - slice_n * 2
+                            head_entries = orig_logs[:slice_n]
+                            tail_entries = orig_logs[-slice_n:]
+                            kept_ids = {id(e) for e in head_entries} | {id(e) for e in tail_entries}
+                            mid_priority = [truncate_entry(e, max_chars) for e in all_priority if id(e) not in kept_ids]
+                            omitted = len(orig_logs) - slice_n * 2 - len(mid_priority)
                             marker = {
                                 'level': 'info',
-                                'message': f'[ledger: {omitted} middle log entries offloaded to artifact {short_hash}]',
+                                'message': f'[ledger: {max(0, omitted)} middle log entries offloaded to artifact {short_hash}]',
                             }
                             preview = (
-                                [truncate_entry(e, max_chars) for e in orig_logs[:slice_n]]
-                                + [marker]
-                                + [truncate_entry(e, max_chars) for e in orig_logs[-slice_n:]]
+                                [truncate_entry(e, max_chars) for e in head_entries]
+                                + ([marker] if omitted > 0 else [])
+                                + mid_priority
+                                + [truncate_entry(e, max_chars) for e in tail_entries]
                             )
                         else:
                             marker = {
@@ -401,10 +421,11 @@ class Recorder:
                         if len(encode_bytes(preview)) <= max_logs:
                             break
                 if len(encode_bytes(preview)) > max_logs:
+                    kept_priority = [truncate_entry(e, 512) for e in all_priority[-16:]]
                     preview = [{
                         'level': 'info',
                         'message': f'[ledger: {len(orig_logs)} log entries offloaded to artifact {short_hash}]',
-                    }]
+                    }] + kept_priority
                 updated = dict(record) if updated is None else updated
                 updated['logs'] = preview
                 updated['logs_ref'] = logs_ref

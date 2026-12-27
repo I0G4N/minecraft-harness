@@ -8,7 +8,7 @@
     events: ['事件时间线', '按预设、参与者、类别与级别检索实验活动；支持 #序号 直达。'],
     programs: ['程序与后台任务', '追踪源码摘要、报错标签、提交回执与后台任务。'],
     chat: ['协作聊天', '阅读参与者协作过程、投递卫生，并区分服务端证据与客户端观察。'],
-    memory: ['记忆文件', '只读实时浏览团队共享与各 Agent 私有记忆，监控符号链接与 Pi 50KB 水位。'],
+    memory: ['记忆文件', '只读实时浏览团队共享与各 Agent 私有记忆，监控符号链接与 50KB 水位。'],
     evidence: ['证据与评估', '从可核验证据理解结果，区分十三步里程碑、成就与配方解锁。'],
     observer: ['Observer 审阅', '独立模型的证据审阅、矛盾告警、滚动笔记与基础设施观察。'],
     resources: ['资源与 LLM', '查看上下文锯齿、压缩健康、思考链分布、缓存与费用分账。'],
@@ -978,7 +978,7 @@
     const sbCnt = arr(s.split_brain).length;
     metric(sent, '脑裂与损坏检测', sbCnt + (s.any_corrupt ? ' · 乱码' : ''), '项异常', sbCnt === 0 && !s.any_corrupt ? '零重复孤岛文件 · 全部 UTF-8 完好' : '检测到脑裂或 NUL 异常，请核查');
     const piPct = s.pi_limit_bytes ? Math.round((s.max_file_bytes || 0) / s.pi_limit_bytes * 100) : 0;
-    metric(sent, '最大文件 / Pi 50KB', bytes(s.max_file_bytes), piPct + '%', piPct >= 80 ? '接近 Pi 50KB 截断线，建议关注压缩' : '远低于 Pi 50KB 读取上限（安全）');
+    metric(sent, '最大文件 / 50KB', bytes(s.max_file_bytes), piPct + '%', piPct >= 80 ? '接近 50KB 截断线，建议关注压缩' : '远低于 50KB 读取上限（安全）');
     metric(sent, 'Observer 滚动笔记', s.observer_single_file_ok ? '单文件正常' : number(s.observer_file_count) + ' 个文件', '', s.observer_cursor_seq != null ? '游标推进至事件 #' + s.observer_cursor_seq : '尚未读取游标标记');
 
     if ($('mem-total-badge')) $('mem-total-badge').textContent = number(s.total_files) + ' 文件 · ' + bytes(s.total_bytes);
@@ -1086,7 +1086,7 @@
 
     const piWrap = $('mem-pi-bar-wrap'); piWrap.hidden = false;
     const pct = Math.min(100, Math.round((f.pi_ratio || 0) * 100));
-    $('mem-pi-label').textContent = 'Pi 50KB 水位 ' + pct + '%';
+    $('mem-pi-label').textContent = '50KB 水位 ' + pct + '%';
     const fill = $('mem-pi-fill');
     fill.style.width = Math.max(2, pct) + '%';
     fill.className = 'progress-fill' + (pct >= 80 ? ' bad' : pct >= 50 ? ' warning' : '');

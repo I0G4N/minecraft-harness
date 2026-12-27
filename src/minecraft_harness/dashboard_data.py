@@ -1222,7 +1222,17 @@ def llm_health(run_dir, *, display_prices=None):
         is_pi_baseline = runner_runtime == 'pi'
         use_deepseek_fallback = is_pi_baseline or ('deepseek' in model_name)
 
+        def _parse_iso_dt(value):
+            if not isinstance(value, str) or not value:
+                return None
+            try:
+                return datetime.fromisoformat(value.replace('Z', '+00:00'))
+            except ValueError:
+                return None
+
         with _connection(root) as connection:
+            t0_ts_row = connection.execute('SELECT MIN(received_at) FROM events WHERE received_at IS NOT NULL').fetchone()
+            t0_dt = _parse_iso_dt(t0_ts_row[0]) if t0_ts_row and t0_ts_row[0] else None
             t0_row = connection.execute('SELECT MIN(monotonic_elapsed_ms) FROM events WHERE monotonic_elapsed_ms IS NOT NULL').fetchone()
             t0_ms = int(t0_row[0]) if t0_row and t0_row[0] is not None else 0
             st = _state(connection, ['active_wall_seconds'])
@@ -1244,7 +1254,8 @@ def llm_health(run_dir, *, display_prices=None):
                         lat_by_res[rid] = lat
 
             mu_rows = list(connection.execute(
-                "SELECT event_seq, actor_id, monotonic_elapsed_ms, "
+                "SELECT event_seq, actor_id, monotonic_elapsed_ms, received_at, "
+                "json_extract(payload_json, '$.purpose') AS purpose, "
                 "json_type(payload_json, '$.normalized_usage') AS nu_type, "
                 "json_type(payload_json, '$.normalized_usage.input_tokens') AS nu_in_type, "
                 "json_extract(payload_json, '$.normalized_usage.input_tokens') AS nu_in, "
@@ -1364,8 +1375,12 @@ def llm_health(run_dir, *, display_prices=None):
             else:
                 unpriced_calls += 1
 
-            ems = row['monotonic_elapsed_ms']
-            elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
+            row_dt = _parse_iso_dt(row['received_at'])
+            if t0_dt is not None and row_dt is not None:
+                elapsed_s = round(max(0.0, (row_dt - t0_dt).total_seconds()), 1)
+            else:
+                ems = row['monotonic_elapsed_ms']
+                elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
             lat_ms = lat_by_res.get(row['reservation_id'])
             if pt > 0:
                 saw_raw.append({
@@ -1373,8 +1388,9 @@ def llm_health(run_dir, *, display_prices=None):
                     'prompt_tokens': pt, 'cached_tokens': ca, 'output_tokens': ct, 'reasoning_tokens': rt,
                     'latency_ms': round(lat_ms, 1) if lat_ms is not None else None,
                 })
-                actor_prompt_seqs.setdefault(actor, []).append(row['event_seq'])
-                actor_prompt_pts.setdefault(actor, []).append(pt)
+                if row['purpose'] != 'context_compaction':
+                    actor_prompt_seqs.setdefault(actor, []).append(row['event_seq'])
+                    actor_prompt_pts.setdefault(actor, []).append(pt)
 
             ab = by_actor.setdefault(actor, {
                 'actor_id': actor, 'role': row['role'] or ('observer' if actor == 'observer' else 'player'),
@@ -1455,8 +1471,12 @@ def llm_health(run_dir, *, display_prices=None):
                 idx_after = bisect_right(seqs, row['event_seq'])
                 if idx_after < len(pts):
                     after_pt = pts[idx_after]
-            ems = row['monotonic_elapsed_ms']
-            elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
+            comp_dt = _parse_iso_dt(row['received_at'])
+            if t0_dt is not None and comp_dt is not None:
+                elapsed_s = round(max(0.0, (comp_dt - t0_dt).total_seconds()), 1)
+            else:
+                ems = row['monotonic_elapsed_ms']
+                elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
             compactions.append({
                 'event_seq': row['event_seq'], 'actor_id': actor, 'elapsed_s': elapsed_s,
                 'received_at': row['received_at'], 'reason': row['reason'],

@@ -679,7 +679,7 @@ test('softReset clears retained leftover timers and surfaces [runtime] notice wh
   await delay(40);
 
   const boom = await f.wait(base, (await f.submit(base, `
-    Promise.reject(new Error('synthetic_soft_reset'));
+    bot.emit('end');
     await bot.fake.wait(300);
     return 'survived';
   `, { timeout_ms: 4000 })).execution_id);
@@ -1040,7 +1040,7 @@ test('softReset with zero leftover timers still emits [runtime] reconnect notice
 
   const boom = await f.wait(base, (await f.submit(base, `
     globalThis.guardFlag = 'still-here';
-    Promise.reject(new Error('synthetic_soft_reset_clean'));
+    bot.emit('end');
     await bot.fake.wait(300);
     return 'survived';
   `, { timeout_ms: 4000 })).execution_id);

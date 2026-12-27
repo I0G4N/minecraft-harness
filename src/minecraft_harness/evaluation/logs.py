@@ -13,8 +13,8 @@ ADVANCEMENT = re.compile(r'^(?P<actor>\w{1,16}) has (?P<verb>made the advancemen
 DEATH = re.compile(
     r"^(?P<actor>\w{1,16}) (?P<detail>"
     r"died"
-    r"|was (?:slain|shot|blown up|killed(?: by)?|squashed|squished|impaled|poked|struck|pricked|stung|pummeled|fireballed|obliterated|skewered|roasted|doomed to fall|burnt to a crisp|frozen to death)"
-    r"|hit the ground|fell|drowned|went up in flames|went off with a bang|burned to death"
+    r"|was (?:slain|shot|blown up|killed(?: by)?|squashed|squished|impaled|poked|struck|pricked|stung|pummeled|fireballed|obliterated|skewered|roasted|doomed to fall|burnt to a crisp|burned to a crisp|frozen to death)"
+    r"|hit the ground|fell|drowned|went up in flames|went off with a bang|burned to death|blew up"
     r"|tried to swim in lava|starved to death|froze to death|suffocated"
     r"|experienced kinetic energy|discovered the floor"
     r"|walked into (?:fire|a cactus|(?:the )?danger zone due to)"
@@ -47,8 +47,8 @@ def death_cause(message):
         ('lava',('lava',)),('fall',('fell','hit the ground','doomed to fall','kinetic energy')),
         ('drowning',('drowned',)),
         ('combat',('fireballed by','fireballed')),
-        ('explosion',('blown up','intentional game design','went off with a bang')),
-        ('fire',('flames','burned','burnt to a crisp','fire')),
+        ('explosion',('blown up','blew up','intentional game design','went off with a bang')),
+        ('fire',('flames','burned','burnt to a crisp','burned to a crisp','fire')),
         ('starvation',('starved',)),('freezing',('froze','frozen to death')),('suffocation',('suffocated',)),
         ('lightning',('lightning',)),('magic',('magic','withered')),
         ('combat',('slain','shot','killed','impaled','poked','squashed','pummeled','stung','sonically','skewered'))):

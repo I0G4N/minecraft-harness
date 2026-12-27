@@ -518,7 +518,12 @@ def _dragon_payload(connection, origin, run_dir):
     """
     health, crystals = [], []
     server_crystals = _server_crystal_series(connection, run_dir, origin)
-    for row in connection.execute("SELECT event_seq, actor_id, received_at, payload_json FROM events WHERE kind='program_log' ORDER BY event_seq DESC LIMIT 5000"):
+    for row in connection.execute(
+        "SELECT event_seq, actor_id, received_at, payload_json FROM events "
+        "WHERE kind='program_log' AND ("
+        "LOWER(payload_json) LIKE '%dragon%' OR LOWER(payload_json) LIKE '%crystal%'"
+        ") ORDER BY event_seq ASC"
+    ):
         payload = _json(row["payload_json"]) or {}
         if not isinstance(payload, dict):
             continue

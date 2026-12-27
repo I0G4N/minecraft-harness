@@ -260,10 +260,19 @@ class WebTools:
             finally:
                 _WEB_DEADLINE.reset(token)
             if document.get("status") in {"unavailable", "oversize"}:
-                return document
-            return {"status": "ok", "backend": "deepseek-fetch", "source": url,
-                    "title": str(document.get("title", ""))[:1000],
-                    "content": str(document.get("content", ""))}
+                if (
+                    self.provider == "deepseek"
+                    and document.get("status") == "unavailable"
+                    and document.get("http_status") == 404
+                    and parsed.hostname.lower() in self.allowed_hosts
+                ):
+                    pass  # Fall back to allowlisted direct HTTPS fetch below.
+                else:
+                    return document
+            else:
+                return {"status": "ok", "backend": "deepseek-fetch", "source": url,
+                        "title": str(document.get("title", ""))[:1000],
+                        "content": str(document.get("content", ""))}
         if self._web_budget_exhausted():
             return {"status": "unavailable", "capability": "web_fetch",
                     "reason": "web call budget exhausted"}

@@ -100,6 +100,13 @@ class WorkspaceProvisioner:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, destination)
                 references.append({'path': ref_key, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+        pathfinder_lower = directory / 'mineflayer-pathfinder' / 'readme.md'
+        pathfinder_upper = directory / 'mineflayer-pathfinder' / 'README.md'
+        if pathfinder_lower.is_file() and not pathfinder_upper.exists():
+            try:
+                pathfinder_upper.symlink_to('readme.md')
+            except OSError:
+                pass
         references.sort(key=lambda item: item['path'])
         (directory / 'manifest.json').write_text(json.dumps(references, indent=2))
         return directory

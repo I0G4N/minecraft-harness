@@ -299,6 +299,8 @@ def validate_config(raw: dict) -> dict:
         if not model.get("base_url"):
             model["base_url"] = "https://chatgpt.com/backend-api/codex"
         _endpoint(model["base_url"], "model.base_url")
+        if "max_response_bytes" not in ((raw or {}).get("model") or {}) and model.get("max_response_bytes") == DEFAULTS["model"]["max_response_bytes"]:
+            model["max_response_bytes"] = 16 * 1024 ** 2
         auth_path = model.get("codex_auth_path")
         if auth_path is not None:
             if not isinstance(auth_path, str) or not auth_path.strip() or "\x00" in auth_path:

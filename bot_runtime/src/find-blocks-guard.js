@@ -76,9 +76,20 @@ export function installFindBlocksFix(bot) {
       }
     } catch { /* best-effort normalization */ }
   };
+  const onBlockUpdate = (oldBlock, newBlock) => {
+    try {
+      const point = newBlock?.position ?? oldBlock?.position;
+      if (!point) return;
+      const column = bot.world?.getColumnAt?.(point);
+      if (column && typeof column === 'object') {
+        normalizedColumns.delete(column);
+      }
+    } catch { /* best-effort invalidation */ }
+  };
   const hasEmitter = typeof bot.on === 'function' && typeof bot.removeListener === 'function';
   if (hasEmitter) {
     bot.on('chunkColumnLoad', onChunkLoad);
+    bot.on('blockUpdate', onBlockUpdate);
   }
 
   const originalFindBlocks = typeof bot.findBlocks === 'function' ? bot.findBlocks : null;
@@ -94,6 +105,7 @@ export function installFindBlocksFix(bot) {
   return () => {
     if (hasEmitter) {
       try { bot.removeListener('chunkColumnLoad', onChunkLoad); } catch { /* ignore */ }
+      try { bot.removeListener('blockUpdate', onBlockUpdate); } catch { /* ignore */ }
     }
     if (wrappedFindBlocks && bot.findBlocks === wrappedFindBlocks) {
       bot.findBlocks = originalFindBlocks;

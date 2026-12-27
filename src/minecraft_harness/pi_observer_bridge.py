@@ -405,7 +405,7 @@ class PiObserverBridge:
     # -- validation -----------------------------------------------------
     def _validate(self, tool: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if tool == "records_read":
-            self._require_keys(arguments, {"after", "limit", "view"})
+            self._require_keys(arguments, {"after", "limit", "view", "actor_id", "kind"})
             after = self._optional_int(arguments, "after", default=0, minimum=0)
             limit = self._optional_int(arguments, "limit", default=50,
                                        minimum=1, maximum=MAX_RECORDS_LIMIT)
@@ -415,6 +415,16 @@ class PiObserverBridge:
                 if not isinstance(view, str) or view not in {"all", "digest"}:
                     raise ObserverBridgeError("view must be 'all' or 'digest'")
                 params["view"] = view
+            if "actor_id" in arguments and arguments.get("actor_id") is not None:
+                actor_id = arguments.get("actor_id")
+                if not isinstance(actor_id, str) or not actor_id.strip() or len(actor_id) > 64:
+                    raise ObserverBridgeError("actor_id must be a non-empty string")
+                params["actor_id"] = actor_id.strip()
+            if "kind" in arguments and arguments.get("kind") is not None:
+                kind = arguments.get("kind")
+                if not isinstance(kind, str) or not kind.strip() or len(kind) > 64:
+                    raise ObserverBridgeError("kind must be a non-empty string")
+                params["kind"] = kind.strip()
             return _RPC_METHODS[tool], params
         if tool == "evidence_read":
             self._require_keys(arguments, {"hash", "offset", "limit"})

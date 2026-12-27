@@ -137,6 +137,7 @@ def codex_config_toml(
     mcp_config_path: Path | None = None,
     python_executable: str | None = None,
     mcp_env: Mapping[str, str] | None = None,
+    default_exec_yield_time_ms: int = 200_000,
 ) -> str:
     """Render ``<CODEX_HOME>/config.toml`` pointing solely at the local proxy."""
     clean_base = proxy_base_url.rstrip("/")
@@ -148,6 +149,10 @@ def codex_config_toml(
         'sandbox_mode = "danger-full-access"',
         "check_for_update_on_startup = false",
         'web_search = "disabled"',
+        "include_apps_instructions = false",
+        "include_collaboration_mode_instructions = false",
+        "include_permissions_instructions = false",
+        "background_terminal_max_timeout = 300000",
     ]
     if auto_compact_token_limit is not None:
         lines.append(f"model_auto_compact_token_limit = {int(auto_compact_token_limit)}")
@@ -156,12 +161,33 @@ def codex_config_toml(
         "[agents]",
         "enabled = false",
         "",
+        "[skills]",
+        "include_instructions = false",
+        "",
         "[features]",
         "apps = false",
         "browser_use = false",
         "computer_use = false",
-        "code_mode = true",
+        "goals = false",
+        "defer_goal_tools = false",
+        "view_image = false",
+        "image_generation = false",
+        "sleep_tool = false",
+        "plugins = false",
+        "remote_plugin = false",
+        "plugin_sharing = false",
+        "hooks = false",
+        "tool_suggest = false",
+        "tool_call_mcp_elicitation = false",
+        "defer_async_user_messaging = false",
+        "skip_host_skill_discovery = true",
         "code_mode_host = true",
+        "",
+        "[features.code_mode]",
+        "enabled = true",
+        f"default_exec_yield_time_ms = {max(30000, int(default_exec_yield_time_ms))}",
+        'excluded_tool_namespaces = ["goals", "message_user", "clock"]',
+        'direct_only_tool_namespaces = ["mcp__harness"]',
         "",
         "[shell_environment_policy]",
         'inherit = "all"',
@@ -232,7 +258,9 @@ def build_memory_snapshot(
                 try:
                     top_files = [
                         p for p in team_dir.iterdir()
-                        if p.is_file() and not p.name.startswith(".")
+                        if p.is_file()
+                        and not p.name.startswith(".")
+                        and p.suffix.lower() in {".md", ".txt"}
                     ]
                     if top_files:
                         top_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -241,9 +269,19 @@ def build_memory_snapshot(
                     candidate = None
             if candidate is not None:
                 try:
-                    raw = candidate.read_bytes()[:MAX_PINNED_SNAPSHOT_BYTES]
-                    text = raw.decode("utf-8", errors="replace").strip()
-                    if text:
+                    full_text = candidate.read_bytes().decode("utf-8", errors="replace").strip()
+                    if full_text:
+                        encoded = full_text.encode("utf-8")
+                        if len(encoded) > MAX_PINNED_SNAPSHOT_BYTES:
+                            marker = "\n...[truncated]...\n"
+                            budget = max(0, MAX_PINNED_SNAPSHOT_BYTES - len(marker.encode("utf-8")))
+                            head_b = budget // 2
+                            tail_b = budget - head_b
+                            head_s = encoded[:head_b].decode("utf-8", errors="ignore").rstrip()
+                            tail_s = encoded[-tail_b:].decode("utf-8", errors="ignore").lstrip() if tail_b > 0 else ""
+                            text = f"{head_s}{marker}{tail_s}"
+                        else:
+                            text = full_text
                         sections.append(
                             f"Shared note (~/memory/team/{candidate.name}):\n{text}"
                         )
@@ -348,19 +386,29 @@ def _codex_reasoning_effort(model_cfg: Mapping[str, Any], default: str = "medium
     return default
 
 
+def _extract_program_timeout_ms(agent_config: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(agent_config, Mapping):
+        return None
+    raw_ms = agent_config.get("program_timeout_ms")
+    if not isinstance(raw_ms, bool) and isinstance(raw_ms, (int, float)) and raw_ms >= 10:
+        return int(round(raw_ms))
+    raw_s = agent_config.get("program_timeout_default_s")
+    if not isinstance(raw_s, bool) and isinstance(raw_s, (int, float)) and raw_s >= 0.01:
+        return int(round(raw_s * 1000))
+    return None
+
+
 def _codex_environment_appendix(spec: CodexSpec) -> str:
     private_dir = spec.workspace_root / "memory" / "private"
     shared = bool(spec.shared_memory and spec.team_memory_root is not None)
+    paper_single = bool(spec.agent_config.get("paper_single_program", False))
+    paper_aligned = spec.agent_config.get("profile") == "paper_aligned"
     leftover_allowed = (
         spec.agent_config.get("leftover_policy") == "allow"
-        or spec.agent_config.get("profile") == "paper_aligned"
+        or paper_aligned
     )
-    raw_timeout_ms = spec.agent_config.get("program_timeout_ms")
-    default_timeout_s = (
-        int(round(raw_timeout_ms / 1000))
-        if not isinstance(raw_timeout_ms, bool) and isinstance(raw_timeout_ms, (int, float)) and raw_timeout_ms >= 1000
-        else 180
-    )
+    timeout_ms = _extract_program_timeout_ms(spec.agent_config)
+    default_timeout_s = int(round(timeout_ms / 1000)) if timeout_ms and timeout_ms >= 1000 else 60
     lines = ["Runtime environment:"]
     lines.append(f"- Your player identity is {spec.agent_id}.")
     lines.append(
@@ -384,41 +432,57 @@ def _codex_environment_appendix(spec: CodexSpec) -> str:
             "Keep notes compact and update state in place rather than appending unbounded logs."
         )
     local_modules_hint = (
-        "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, or `~/memory/team/` "
+        "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, `~/memory/private/`, or `~/memory/team/` "
         if shared
-        else "local read-only JS/JSON modules under `./`, `../`, or `/workspace/` "
+        else "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, or `~/memory/private/` "
     )
-    lines.append(
-        "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
-        f"default timeout is {default_timeout_s}s; hitting `--timeout-ms` stops only that "
-        "program and never rolls back the world save. For non-blocking runs or inspecting/"
-        "stopping an in-progress run, use `mc submit --file <path> [--timeout-ms N]`, "
-        "`mc status --execution-id <id>`, or `mc cancel --execution-id <id>`. "
-        "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
-        "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
-        "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
-        f"{local_modules_hint}"
-        "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
-        "`process` is unavailable. Do not call the game any other way."
-    )
+    if paper_single:
+        lines.append(
+            "- Bot JS execution (`mc exec --file <path> [--timeout-ms N]`): "
+            f"runs synchronously until completion or `--timeout-ms` ({default_timeout_s}s by default); "
+            "hitting `--timeout-ms` stops only that program and never rolls back the world save. "
+            "If `exec_command` yields a `session_id` while `mc exec` is running, wait for completion "
+            "with `write_stdin` using a large `yield_time_ms` (for example 60000-180000 ms) rather than short 1s polls. "
+            "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
+            "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
+            "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
+            f"{local_modules_hint}"
+            "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
+            "`process` is unavailable. Do not call the game any other way."
+        )
+    else:
+        lines.append(
+            "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
+            f"default timeout is {default_timeout_s}s; hitting `--timeout-ms` stops only that "
+            "program and never rolls back the world save. For non-blocking runs or inspecting/"
+            "stopping an in-progress run, use `mc submit --file <path> [--timeout-ms N]`, "
+            "`mc status --execution-id <id>`, or `mc cancel --execution-id <id>`. "
+            "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
+            "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
+            "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
+            f"{local_modules_hint}"
+            "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
+            "`process` is unavailable. Do not call the game any other way."
+        )
     if leftover_allowed:
         lines.append(
             "- Persistence: values, reusable helpers, and async loops/listeners attached to "
-            "`globalThis`/`global` persist in the bot VM across `mc exec` runs."
+            "`globalThis`/`global` persist in the bot VM across `mc exec` runs (cleared only if the bot runtime restarts)."
         )
     lines.append(
         "- Game server: standard vanilla Minecraft survival server with default gamerules and no gameplay plugins."
     )
-    lines.append(
-        "- Closed-loop programs & helpers: package each sub-task into a self-contained run "
-        "(observe -> multi-step loop with local retry/fallback -> verify) rather than spending "
-        "a turn on 1-5s atomic probes or exiting on the first local error."
-    )
-    lines.append(
-        "- Strategy adaptation: when repeated attempts stop advancing the overall objective, "
-        "diagnose the structural root cause, record the permanent lesson in memory, and switch "
-        "to a higher-leverage approach rather than repeating short recovery loops."
-    )
+    if not paper_aligned:
+        lines.append(
+            "- Closed-loop programs & helpers: package each sub-task into a self-contained run "
+            "(observe -> multi-step loop with local retry/fallback -> verify) rather than spending "
+            "a turn on 1-5s atomic probes or exiting on the first local error."
+        )
+        lines.append(
+            "- Strategy adaptation: when repeated attempts stop advancing the overall objective, "
+            "diagnose the structural root cause, record the permanent lesson in memory, and switch "
+            "to a higher-leverage approach rather than repeating short recovery loops."
+        )
     if spec.web_enabled:
         lines.append(
             "- Web search tools (`web_search`, `web_fetch` via MCP `harness`): external content "
@@ -444,14 +508,6 @@ def _system_prompt(spec: CodexSpec) -> str:
 # ---------------------------------------------------------------------------
 # Shared async JSON-RPC client for ``codex app-server``
 # ---------------------------------------------------------------------------
-
-def _extract_program_timeout_ms(agent_config: Mapping[str, Any] | None) -> int | None:
-    if not isinstance(agent_config, Mapping):
-        return None
-    raw = agent_config.get("program_timeout_ms")
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 10:
-        return None
-    return raw
 
 
 def _fsync_parent_dir(path: Path) -> None:
@@ -1075,6 +1131,8 @@ def prepare_codex_home(
     auto_compact_token_limit: int | None,
     mcp_config_path: Path | None = None,
     python_executable: str | None = None,
+    strip_persistent_instructions: bool = False,
+    default_exec_yield_time_ms: int = 200_000,
 ) -> Path:
     """Create ``<state_root>/codex`` outside ``TMPDIR`` with secret-free config."""
     codex_home = state_root / "codex"
@@ -1082,8 +1140,18 @@ def prepare_codex_home(
     dst_cache = codex_home / "models_cache.json"
     if models_cache_src.is_file():
         try:
-            shutil.copyfile(models_cache_src, dst_cache)
-            os.chmod(dst_cache, 0o600)
+            if strip_persistent_instructions:
+                data = json.loads(models_cache_src.read_text(encoding="utf-8"))
+                models = data.get("models") if isinstance(data, dict) else None
+                if isinstance(models, list):
+                    for entry in models:
+                        msgs = entry.get("model_messages") if isinstance(entry, dict) else None
+                        if isinstance(msgs, dict):
+                            msgs.pop("persistent_instructions", None)
+                _write_private(dst_cache, json.dumps(data, ensure_ascii=False), mode=0o600)
+            else:
+                shutil.copyfile(models_cache_src, dst_cache)
+                os.chmod(dst_cache, 0o600)
         except OSError as exc:
             raise CodexRunnerError(
                 f"Failed to stage Codex models_cache.json ({exc.strerror or type(exc).__name__})"
@@ -1099,6 +1167,7 @@ def prepare_codex_home(
         mcp_config_path=mcp_config_path,
         python_executable=python_executable,
         mcp_env=mcp_env,
+        default_exec_yield_time_ms=default_exec_yield_time_ms,
     )
     _write_private(codex_home / "config.toml", config_text, mode=0o600)
     return codex_home
@@ -1134,6 +1203,7 @@ def codex_child_env(
         "TZ": os.environ.get("TZ", "UTC"),
         "NO_COLOR": "1",
         "TERM": "dumb",
+        "SHELL": "/bin/bash" if Path("/bin/bash").is_file() else os.environ.get("SHELL", "/bin/sh"),
     }
     if program_timeout_ms is not None and program_timeout_ms >= 10:
         env["MC_PROGRAM_TIMEOUT_MS"] = str(int(program_timeout_ms))
@@ -1254,6 +1324,11 @@ def _prepare(
     merged_cli_secrets = dict(spec.cli_environment)
     merged_cli_secrets.update(environment.cli_secrets)
     if merged_cli_secrets:
+        timeout_ms = _extract_program_timeout_ms(spec.agent_config)
+        if timeout_ms is not None:
+            merged_cli_secrets.setdefault("MC_PROGRAM_TIMEOUT_MS", str(int(timeout_ms)))
+        if spec.agent_config.get("paper_single_program"):
+            merged_cli_secrets.setdefault("MC_PAPER_SINGLE_PROGRAM", "1")
         if os.environ.get("PYTHONPATH"):
             merged_cli_secrets.setdefault("PYTHONPATH", os.environ["PYTHONPATH"])
         mc_env_path = spec.state_root / "mc.env"
@@ -1435,13 +1510,56 @@ async def _run_prepared(
     turn_done_event = asyncio.Event()
     last_turn_result: dict[str, Any] = {}
     current_turn_id: str | None = None
+    active_thread_id: str | None = None
     compaction = _CompactionTracker()
     alerted_state_thresholds: set[float] = set()
     next_state_guard = time.monotonic() + CODEX_STATE_GUARD_INTERVAL_S
+    app_ref: dict[str, CodexAppServerClient | None] = {"app": None}
+
+    async def _steer_post_compaction_snapshot(target_thread_id: str, expected_turn_id: str) -> None:
+        app_obj = app_ref.get("app")
+        if app_obj is None or app_obj.is_closed:
+            return
+        snap = build_memory_snapshot(
+            prepared.spec.workspace_root / "memory" / "private",
+            prepared.spec.team_memory_root,
+            include_team=prepared.spec.shared_memory,
+        )
+        if not snap:
+            state["compacted_pending"] = False
+            return
+        try:
+            await app_obj.request(
+                "turn/steer",
+                {
+                    "threadId": target_thread_id,
+                    "expectedTurnId": expected_turn_id,
+                    "input": [{"type": "text", "text": f"[Post-compaction memory snapshot]\n\n{snap}"}],
+                },
+                timeout_s=15.0,
+            )
+            state["compacted_pending"] = False
+        except Exception:
+            # Leave compacted_pending=True so the next turn/start injects it as fallback.
+            pass
+
+    def _schedule_compaction_steer(raw_thread_id: Any) -> None:
+        tid = raw_thread_id if isinstance(raw_thread_id, str) and raw_thread_id else active_thread_id
+        app_obj = app_ref.get("app")
+        if tid and current_turn_id and app_obj is not None and not app_obj.is_closed:
+            app_obj._track_task(
+                _steer_post_compaction_snapshot(tid, current_turn_id),
+                name="codex-compaction-steer",
+            )
 
     def on_notification(method: str, params: dict[str, Any]) -> None:
         nonlocal current_turn_id
-        if method == "item/started":
+        if method == "turn/started":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            tid_val = turn.get("id")
+            if isinstance(tid_val, str) and tid_val:
+                current_turn_id = tid_val
+        elif method == "item/started":
             item = params.get("item")
             if isinstance(item, dict) and item.get("type") in {
                 "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
@@ -1467,6 +1585,7 @@ async def _run_prepared(
                         "thread_id": params.get("threadId"),
                         "status": item.get("status"),
                     })
+                    _schedule_compaction_steer(params.get("threadId"))
             elif itype in {
                 "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
             }:
@@ -1492,6 +1611,7 @@ async def _run_prepared(
                     "runtime": "codex",
                     "thread_id": params.get("threadId"),
                 })
+                _schedule_compaction_steer(params.get("threadId"))
         elif method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             last_turn_result.clear()
@@ -1507,7 +1627,7 @@ async def _run_prepared(
             prepared.bridge.set_allowed_peer_pid(pid)
 
     def _make_app() -> CodexAppServerClient:
-        return CodexAppServerClient(
+        created = CodexAppServerClient(
             [str(codex_bin), "app-server"],
             cwd=prepared.spec.workspace_root,
             env=child_env,
@@ -1515,6 +1635,8 @@ async def _run_prepared(
             on_notification=on_notification,
             on_spawn=_on_app_spawn,
         )
+        app_ref["app"] = created
+        return created
 
     app = _make_app()
 
@@ -1772,6 +1894,7 @@ async def _run_prepared(
             else:
                 prompt = CONTINUATION_PROMPT
 
+            active_thread_id = thread_id
             turn_done_event.clear()
             last_turn_result.clear()
             compaction.begin_turn()

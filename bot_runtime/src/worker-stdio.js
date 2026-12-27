@@ -7,15 +7,13 @@ import { MAX_IPC_FRAME_BYTES } from './limits.js';
 // non-JSON output to stderr so a viewer log cannot corrupt the control channel.
 const protocolWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = (chunk, encoding, callback) => {
-  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
-  if (text.trimStart().startsWith('{')) return protocolWrite(chunk, encoding, callback);
   return process.stderr.write(chunk, encoding, callback);
 };
 process.connected = true;
 process.send = (message, callback) => {
   const encoded = JSON.stringify(message);
   if (Buffer.byteLength(encoded) > MAX_IPC_FRAME_BYTES) { callback?.(new Error('Worker frame too large')); return false; }
-  return process.stdout.write(encoded + '\n', error => callback?.(error));
+  return protocolWrite(encoded + '\n', error => callback?.(error));
 };
 const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', line => {

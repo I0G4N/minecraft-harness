@@ -860,20 +860,6 @@ if [ "$MODE" = prepare ]; then
   exit 0
 fi
 
-preflight
-stack_up
-wait_world
-wait_server_ready
-prepare_world_marker
-preflight_world
-wait_bot_health
-
-if [ "${PAPER_SUPERVISOR_CONTAINER:-0}" = "1" ]; then
-  start_container_supervisor
-  exit 0
-fi
-
-SITE_PACKAGES="$(find_site_packages)"
 FG_CLEANED=0
 fg_cleanup() {
   local rc="${1:-$?}"
@@ -892,7 +878,7 @@ fg_cleanup() {
     fi
     "$CTR_BIN" stop --time 30 "$SERVER_CONTAINER" >/dev/null 2>&1 || true
   fi
-  if { [ "$rc" = "130" ] || [ "$rc" = "143" ]; } && [ "${PAPER_BACKUP_ON_TERM:-0}" != "1" ]; then
+  if { [ "$rc" = "130" ] || [ "$rc" = "143" ]; } && [ "${PAPER_BACKUP_ON_TERM:-${MC_BACKUP_ON_TERM:-0}}" != "1" ]; then
     echo "WORLD_ARCHIVE skipped_on_signal rc=$rc"
   else
     local stamp archive world_root
@@ -915,6 +901,26 @@ fg_cleanup() {
   echo "DONE $(date -u +%FT%TZ)"
   exit "$rc"
 }
+
+if [ "${PAPER_SUPERVISOR_CONTAINER:-0}" != "1" ]; then
+  trap 'fg_cleanup 130' INT
+  trap 'fg_cleanup 143' TERM
+fi
+
+preflight
+stack_up
+wait_world
+wait_server_ready
+prepare_world_marker
+preflight_world
+wait_bot_health
+
+if [ "${PAPER_SUPERVISOR_CONTAINER:-0}" = "1" ]; then
+  start_container_supervisor
+  exit 0
+fi
+
+SITE_PACKAGES="$(find_site_packages)"
 
 {
   trap 'fg_cleanup $?' EXIT

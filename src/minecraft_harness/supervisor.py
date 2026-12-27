@@ -1151,7 +1151,11 @@ class Supervisor:
                 max_request_bytes=self.config["model"].get("max_request_bytes"),
             )
             agents = self.config["agents"]["ids"]
-            self.gateway = ExecutionGateway(self.config["runtime"], self.recorder, agents, self.run_dir)
+            gateway_runtime_cfg = {
+                **self.config["runtime"],
+                "paper_single_program": bool(self.config["agents"].get("paper_single_program", False)),
+            }
+            self.gateway = ExecutionGateway(gateway_runtime_cfg, self.recorder, agents, self.run_dir)
             engine = self._container_engine()
             self._resolved_container_engine = engine
             server = ServerControl(self.config["server"], self.recorder, engine=engine)

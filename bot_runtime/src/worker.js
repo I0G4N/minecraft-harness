@@ -65,6 +65,7 @@ function readOnlyFs(fs) {
 }
 const leftoverScopes = new Set();
 const pendingChat = [];
+const pendingGame = [];
 const pendingBackgroundLogs = [];
 let pendingBackgroundLogsDropped = 0;
 const MAX_BACKGROUND_LOG_MESSAGES = 16;
@@ -102,10 +103,21 @@ const MAX_CHAT_DELIVERY_BYTES = Math.max(
       || DEFAULT_MAX_CHAT_DELIVERY_BYTES,
   ),
 );
+const DEFAULT_MAX_GAME_DELIVERY_MESSAGES = 12;
+const MAX_GAME_DELIVERY_MESSAGES = Math.max(
+  1,
+  Math.min(
+    50,
+    Number(config.maxGameDeliveryMessages ?? process.env.MAX_GAME_DELIVERY_MESSAGES ?? DEFAULT_MAX_GAME_DELIVERY_MESSAGES)
+      || DEFAULT_MAX_GAME_DELIVERY_MESSAGES,
+  ),
+);
 let pendingChatDropped = 0;
+let pendingGameDropped = 0;
 function enqueuePendingChat(entry) {
   const receivedAt = new Date().toISOString();
-  const last = pendingChat.length > 0 ? pendingChat[pendingChat.length - 1] : null;
+  const targetQueue = entry.system ? pendingGame : pendingChat;
+  const last = targetQueue.length > 0 ? targetQueue[targetQueue.length - 1] : null;
   if (
     last &&
     Boolean(last.system) === Boolean(entry.system) &&
@@ -116,28 +128,28 @@ function enqueuePendingChat(entry) {
     last.received_at = receivedAt;
     return;
   }
-  pendingChat.push({ ...entry, count: 1, received_at: receivedAt });
-  while (pendingChat.length > 100) {
-    const removed = pendingChat.shift();
-    pendingChatDropped += removed?.count || 1;
+  targetQueue.push({ ...entry, count: 1, received_at: receivedAt });
+  while (targetQueue.length > 100) {
+    const removed = targetQueue.shift();
+    if (entry.system) pendingGameDropped += removed?.count || 1;
+    else pendingChatDropped += removed?.count || 1;
   }
 }
-function drainPendingChat(logLine) {
-  if (config.chatDelivery !== 'program_output' || (!pendingChat.length && !pendingChatDropped)) return;
-  const drained = pendingChat.splice(0);
-  let omitted = pendingChatDropped;
-  pendingChatDropped = 0;
+function drainPendingRing(queue, initialDropped, maxCount, maxBytes, prefixTag, omittedLabel, logLine) {
+  if (!queue.length && !initialDropped) return;
+  const drained = queue.splice(0);
+  let omitted = initialDropped;
   const kept = [];
   let usedBytes = 0;
   for (let i = drained.length - 1; i >= 0; i -= 1) {
     const item = drained[i];
     const suffix = item.count > 1 ? ' (x' + item.count + ')' : '';
     const line = item.system
-      ? '[game] ' + item.message + suffix
-      : '[chat] ' + item.username + ': ' + item.message + suffix;
+      ? prefixTag + item.message + suffix
+      : prefixTag + item.username + ': ' + item.message + suffix;
     const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-    const fitsCount = kept.length < MAX_CHAT_DELIVERY_MESSAGES;
-    const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= MAX_CHAT_DELIVERY_BYTES);
+    const fitsCount = kept.length < maxCount;
+    const fitsBytes = kept.length === 0 || (usedBytes + lineBytes <= maxBytes);
     if (fitsCount && fitsBytes) {
       kept.push(line);
       usedBytes += lineBytes;
@@ -146,13 +158,23 @@ function drainPendingChat(logLine) {
     }
   }
   if (omitted > 0) {
-    logLine('[chat] (... ' + omitted + ' earlier teammate message(s) omitted)');
+    logLine(prefixTag + '(... ' + omitted + ' earlier ' + omittedLabel + ' omitted)');
   }
   for (let i = kept.length - 1; i >= 0; i -= 1) {
     logLine(kept[i]);
   }
 }
+function drainPendingChat(logLine) {
+  if (config.chatDelivery !== 'program_output') return;
+  const chatDropped = pendingChatDropped;
+  const gameDropped = pendingGameDropped;
+  pendingChatDropped = 0;
+  pendingGameDropped = 0;
+  drainPendingRing(pendingChat, chatDropped, MAX_CHAT_DELIVERY_MESSAGES, MAX_CHAT_DELIVERY_BYTES, '[chat] ', 'teammate message(s)', logLine);
+  drainPendingRing(pendingGame, gameDropped, MAX_GAME_DELIVERY_MESSAGES, MAX_CHAT_DELIVERY_BYTES, '[game] ', 'game notice(s)', logLine);
+}
 const scopes = new AsyncLocalStorage();
+const bgCallbackFlag = new AsyncLocalStorage();
 let pendingSends = 0;
 const send = (message) => {
   if (!process.connected) return;
@@ -543,17 +565,24 @@ function instrumentEmitter(target) {
       if (!scope) return original.call(this, event, listener);
       const wrapped = (...args) => scopes.run(scope, () => {
         if (scope.closed) return undefined;
-        const isBackground = Boolean(scope.completed && leftoverScopes.has(scope));
-        if (!isBackground) return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
-        inBackgroundCallback += 1;
-        try {
-          return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
-        } catch (err) {
-          recordBackgroundLog(`[listener:${String(event)} error] ${safeString(err?.message ?? err).slice(0, 200)}`);
-          return undefined;
-        } finally {
-          inBackgroundCallback -= 1;
+        const isBackground = Boolean(scope.completed && (leftoverScopes.has(scope) || leftoverPolicy));
+        if (scope.completed && leftoverPolicy && !leftoverScopes.has(scope)) retainLeftover(scope);
+        if (!isBackground) {
+          try {
+            return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
+          } catch (err) {
+            emitScopedLogLine(scope, 'error', `[listener:${String(event)} error] ${safeString(err?.message ?? err).slice(0, 240)}`);
+            return undefined;
+          }
         }
+        return bgCallbackFlag.run(true, () => {
+          try {
+            return trackPromise(scope, listener.apply(this, args.map(wrapEventArg)));
+          } catch (err) {
+            recordBackgroundLog(`[listener:${String(event)} error] ${safeString(err?.message ?? err).slice(0, 200)}`);
+            return undefined;
+          }
+        });
       });
       // Register once explicitly to avoid registering wrapper internals twice.
       if (method.includes('Once') || method === 'once') {
@@ -1021,6 +1050,9 @@ function makeAgentFacingBot(getReal) {
         const target = String(username ?? '').replace(/[\r\n\t\x00-\x1f\x7f\u00a7]+/g, '').trim();
         const text = String(message ?? '').replace(/[\r\n\t\x00-\x1f\x7f\u00a7]+/g, ' ').trim();
         if (!target || !text) return;
+        if (target.length > 16) {
+          throw new TypeError(`whisper target username exceeds 16 chars (got ${target.length}); signature is bot.whisper(username, message)`);
+        }
         const maxMsg = Math.max(16, MAX_OUTGOING_CHAT_CHARS - target.length - 8);
         if (text.length > maxMsg) {
           const clipped = text.slice(0, maxMsg - 3) + '...';
@@ -1569,6 +1601,8 @@ async function performSoftReset(reason, detail) {
   //    scopes make instrumented methods throw.
   let clearedTimers = 0;
   let clearedListeners = 0;
+  digOwner = null;
+  digOwnerToken = null;
   for (const leftover of [...leftoverScopes]) {
     clearedTimers += leftover.timers.size;
     clearedListeners += leftover.listeners.length;
@@ -2256,6 +2290,7 @@ function makeFakeBot() {
   fake.setControlState = (name, value) => { fake.controlState[name] = value; };
   fake.pathfinder = { setGoal: () => {}, goto: async () => {}, isMoving: () => false };
   fake.chat = (message) => send({ type: 'fake_chat_broadcast', username: fake.username, message: String(message).slice(0, 4096) });
+  fake.whisper = () => {};
   fake.targetDigBlock = null;
   let fakeDigReject = null;
   const fakeNoop = () => {};
@@ -2336,10 +2371,30 @@ const timerAPI = {};
 function maybeReclaimLeftoverScope(scope) {
   if (!scope || scope === currentScope || scope.closed) return;
   if (!leftoverScopes.has(scope)) return;
-  if (!scope.actions.size && !scope.timers.size && !scope.listeners.length && (!scope.abortControllers || !scope.abortControllers.size)) {
-    scope.closed = true;
-    leftoverScopes.delete(scope);
+  const isEmpty = (s) => (
+    !s.actions.size
+    && !s.timers.size
+    && !s.listeners.length
+    && (!s.abortControllers || !s.abortControllers.size)
+  );
+  if (!isEmpty(scope)) return;
+  if (leftoverPolicy) {
+    // Never mark scope.closed = true on transient emptiness under Paper §4:
+    // async daemons waiting on microtasks after `await sleep(...)` or
+    // `await bot.*` resume with the same AsyncLocalStorage scope.
+    if (scope._reclaimPending) return;
+    scope._reclaimPending = true;
+    const imm = setImmediate(() => {
+      scope._reclaimPending = false;
+      if (scope !== currentScope && !scope.closed && isEmpty(scope)) {
+        leftoverScopes.delete(scope);
+      }
+    });
+    imm.unref?.();
+    return;
   }
+  scope.closed = true;
+  leftoverScopes.delete(scope);
 }
 for (const [name, start, stop] of [
   ['setTimeout', setTimeout, clearTimeout], ['setInterval', setInterval, clearInterval],
@@ -2348,6 +2403,7 @@ for (const [name, start, stop] of [
   timerAPI[name] = (callback, ...args) => {
     const scope = scopes.getStore();
     if (!scope || scope.closed) throw new Error('Timers require an active execution');
+    if (scope.completed && leftoverPolicy && !leftoverScopes.has(scope)) retainLeftover(scope);
     let handle;
     handle = start((...values) => scopes.run(scope, () => {
       if (name !== 'setInterval') {
@@ -2355,20 +2411,24 @@ for (const [name, start, stop] of [
         timerOwners.delete(handle);
       }
       if (scope.closed) return;
-      const isBackground = Boolean(scope.completed && leftoverScopes.has(scope));
+      const isBackground = Boolean(scope.completed && (leftoverScopes.has(scope) || leftoverPolicy));
       if (!isBackground) {
-        trackPromise(scope, callback(...values));
+        try {
+          trackPromise(scope, callback(...values));
+        } catch (err) {
+          emitScopedLogLine(scope, 'error', `[timer error] ${safeString(err?.message ?? err).slice(0, 240)}`);
+        }
         return;
       }
-      inBackgroundCallback += 1;
-      try {
-        trackPromise(scope, callback(...values));
-      } catch (err) {
-        recordBackgroundLog(`[timer error] ${safeString(err?.message ?? err).slice(0, 200)}`);
-      } finally {
-        inBackgroundCallback -= 1;
-        maybeReclaimLeftoverScope(scope);
-      }
+      bgCallbackFlag.run(true, () => {
+        try {
+          trackPromise(scope, callback(...values));
+        } catch (err) {
+          recordBackgroundLog(`[timer error] ${safeString(err?.message ?? err).slice(0, 200)}`);
+        } finally {
+          maybeReclaimLeftoverScope(scope);
+        }
+      });
     }), ...args);
     scope.timers.set(handle, stop);
     timerOwners.set(handle, scope);
@@ -2404,7 +2464,7 @@ const nodeGlobals = {
   btoa,
   crypto: globalThis.crypto,
 };
-const context = vm.createContext({ ...nodeGlobals, ...timerAPI, globals: Object.create(null) });
+const context = vm.createContext({ ...nodeGlobals, ...timerAPI, console: scopedLogger(), globals: Object.create(null) });
 context.global = context;
 if (config.paperSingleProgram !== true) {
   // Legacy non-paperSingleProgram mode exposes `jobs` and `isCancelled` on the
@@ -2432,26 +2492,20 @@ function resetSyncSpinGuard() {
 const mcWindowCheck = () => {
   const active = scopes.getStore();
   if (!active) return;
-  if (active.cancelled && config.paperSingleProgram === true) {
+  const isBgCallback = Boolean(bgCallbackFlag.getStore());
+  if (active.cancelled && config.paperSingleProgram === true && !isBgCallback) {
     const error = new Error('Cancelled by caller');
     error.name = 'CancelledError';
     error.code = 'ERR_EXECUTION_CANCELLED';
     throw error;
   }
-  if (active.aborted && config.paperSingleProgram === true && !inBackgroundCallback) {
+  if (active.aborted && config.paperSingleProgram === true && !isBgCallback) {
     const error = new Error('Program exceeded its deadline inside a loop');
     error.name = 'TimeoutError';
     error.code = 'ERR_EXECUTION_DEADLINE';
     throw error;
   }
-  if (!currentScope || active !== currentScope || active.aborted) return;
   const now = performance.now();
-  if (active.checkDeadline && now > active.checkDeadline) {
-    const error = new Error('Program exceeded its deadline inside a loop');
-    error.name = 'TimeoutError';
-    error.code = 'ERR_EXECUTION_DEADLINE';
-    throw error;
-  }
   if (maxSyncBlockMs > 0) {
     if (!syncSpinResetQueued) {
       syncSpinStartMs = now;
@@ -2467,6 +2521,13 @@ const mcWindowCheck = () => {
       error.code = 'ERR_SYNC_EVENT_LOOP_BLOCK';
       throw error;
     }
+  }
+  if (!currentScope || active !== currentScope || active.aborted) return;
+  if (active.checkDeadline && now > active.checkDeadline) {
+    const error = new Error('Program exceeded its deadline inside a loop');
+    error.name = 'TimeoutError';
+    error.code = 'ERR_EXECUTION_DEADLINE';
+    throw error;
   }
 };
 let pendingInvoke = null;
@@ -2595,8 +2656,11 @@ function wrapTimersPromises(mod) {
 }
 
 function retainLeftover(scope) {
+  if (!scope || scope.closed) return;
   if (!scope.actions.size && !scope.timers.size && !scope.listeners.length && (!scope.abortControllers || !scope.abortControllers.size)) {
-    scope.closed = true;
+    if (!leftoverPolicy) {
+      scope.closed = true;
+    }
     leftoverScopes.delete(scope);
     return;
   }
@@ -2653,7 +2717,7 @@ async function execute(message) {
       if (caught && (caught.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || caught.code === 'ERR_EXECUTION_DEADLINE')) {
         timedOut = true;
         error = { name: 'TimeoutError', message: caught.message || 'Program exceeded its deadline' };
-        if (config.paperSingleProgram === true && leftoverPolicy) {
+        if (!scope.aborted && config.paperSingleProgram === true && leftoverPolicy) {
           stoppedMotion = stopScopeMotion(scope);
           if (scope.actions.size > 0 || scope.timers.size > 0) {
             pendingRuntimeNotices.push(
@@ -2728,7 +2792,9 @@ function drainTailNotices(scope, { skipRuntimeNotices = false } = {}) {
 function completeScope(scope, result, error, timedOut, options = {}) {
   if (scope.completed) return;
   flushRepeatedLog(scope);
-  drainTailNotices(scope, { skipRuntimeNotices: timedOut });
+  if (!options.skipTailNotices) {
+    drainTailNotices(scope, { skipRuntimeNotices: timedOut });
+  }
   scope.completed = true;
   if (currentScope === scope) currentScope = null;
   const unfinishedActions = scope.actions.size;
@@ -2779,8 +2845,10 @@ function abortExecution(executionId) {
   }
   const scope = currentScope;
   flushRepeatedLog(scope);
+  drainTailNotices(scope, { skipRuntimeNotices: true });
+  let motion = null;
   if (config.paperSingleProgram === true && leftoverPolicy) {
-    stopScopeMotion(scope);
+    motion = stopScopeMotion(scope);
     if (scope.actions.size > 0 || scope.timers.size > 0) {
       pendingRuntimeNotices.push(
         `[runtime] Previous execution timed out with ${scope.actions.size} pending action(s) and ${scope.timers.size} timer(s) still active; its movement controls were stopped, while unguarded async callbacks may continue.`
@@ -2791,8 +2859,27 @@ function abortExecution(executionId) {
   scope.aborted = true;
   scope.completed = true;
   currentScope = null;
+  const afterSnapshot = safeSnapshot();
+  const summary = {
+    logs_suppressed: scope.logsSuppressed,
+    logs_truncated: scope.logsTruncated,
+    log_bytes: scope.logBytes,
+    timers_cleared: 0,
+    listeners_removed: 0,
+    unfinished_actions: scope.actions.size,
+    movement_controls_stopped: motion?.controlsStopped ?? 0,
+    pathfinder_goal_stopped: Boolean(motion?.goalStopped),
+    digging_stopped: Boolean(motion?.diggingStopped),
+    leftover_retained: Boolean(leftoverPolicy),
+  };
   retainLeftover(scope);
-  send({ type: 'abort_ack', execution_id: executionId });
+  send({
+    type: 'abort_ack',
+    execution_id: executionId,
+    before: scope.before ?? null,
+    after: afterSnapshot,
+    cleanup: summary,
+  });
   drainPendingExecutions();
   return true;
 }
@@ -2828,7 +2915,7 @@ process.on('message', (message) => {
       if (config.paperSingleProgram === true && leftoverPolicy) {
         const motion = stopScopeMotion(scope);
         scope.aborted = true;
-        completeScope(scope, null, { name: 'CancelledError', message: 'Cancelled by caller' }, false, { forceNeedsReset: false, resetReason: 'cancelled', motion });
+        completeScope(scope, null, { name: 'CancelledError', message: 'Cancelled by caller' }, false, { forceNeedsReset: false, resetReason: 'cancelled', motion, skipTailNotices: true });
         drainPendingExecutions();
       }
     }
@@ -2854,7 +2941,19 @@ process.on('message', (message) => {
 // IPC loss remains a hard exit: the worker must not outlive its session.
 process.on('disconnect', () => process.exit(0));
 
-process.on('uncaughtException', error => handleAsyncFatal(error, 'UNCAUGHT_EXCEPTION'));
+process.on('uncaughtException', error => {
+  const activeScope = scopes.getStore();
+  if (activeScope && softResetEnabled) {
+    const msg = `[uncaught error] ${safeString(error?.message ?? error).slice(0, 240)}`;
+    if (activeScope.completed || activeScope.closed) {
+      recordBackgroundLog(msg);
+    } else {
+      emitScopedLogLine(activeScope, 'error', msg);
+    }
+    return;
+  }
+  handleAsyncFatal(error, 'UNCAUGHT_EXCEPTION');
+});
 let ignoredPathfinderRejections = 0;
 process.on('unhandledRejection', error => {
   // Detached async loops stopped by mcWindowCheck() after timeout/cancel reject
@@ -2874,6 +2973,16 @@ process.on('unhandledRejection', error => {
         message: String(error?.message ?? error).slice(0, 240),
         count: ignoredPathfinderRejections,
       }) + '\n');
+    }
+    return;
+  }
+  const activeScope = scopes.getStore();
+  if (activeScope && softResetEnabled) {
+    const msg = `[unhandled async error] ${safeString(error?.message ?? error).slice(0, 240)}`;
+    if (activeScope.completed || activeScope.closed) {
+      recordBackgroundLog(msg);
+    } else {
+      emitScopedLogLine(activeScope, 'error', msg);
     }
     return;
   }

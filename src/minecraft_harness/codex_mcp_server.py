@@ -63,6 +63,14 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                     "enum": ["digest", "all"],
                     "description": "Record filter view: 'digest' (default) or 'all'.",
                 },
+                "actor_id": {
+                    "type": "string",
+                    "description": "Optional exact actor_id filter (e.g. 'player1'..'player4').",
+                },
+                "kind": {
+                    "type": "string",
+                    "description": "Optional exact event kind filter (e.g. 'execution_finished', 'bot_death', 'bot_chat').",
+                },
             },
             "additionalProperties": False,
         },

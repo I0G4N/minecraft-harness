@@ -104,7 +104,11 @@ class ExecutionGateway:
         self.auto_spawn = not config.get("url") and not config.get("urls")
         self.url = config.get("url")
         self.token = os.environ.get(config.get("token_env", "MC_RUNTIME_TOKEN"))
-        self.client = httpx.AsyncClient(timeout=httpx.Timeout(config.get("request_timeout_s", 10), connect=5), trust_env=False)
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(config.get("request_timeout_s", 10), connect=5),
+            limits=httpx.Limits(keepalive_expiry=1.0),
+            trust_env=False,
+        )
         self.locks = {agent: asyncio.Lock() for agent in agent_ids}
         self.event_locks = {agent: asyncio.Lock() for agent in agent_ids}
         self.node_cursors = {agent: 0 for agent in agent_ids}
@@ -601,15 +605,20 @@ class ExecutionGateway:
         if ack.get("acked_cursor", -1) < cursor:
             raise RuntimeReliabilityError("runtime failed to acknowledge committed cursor")
 
-    async def submit(self, agent_id, source, timeout_ms=60000, request_id=None):
+    async def submit(self, agent_id, source, timeout_ms=60000, request_id=None, *, nonblocking_admission=False):
         if agent_id not in self.locks:
             raise PermissionError("unknown agent")
         expected_epoch = self.world_epoch
-        await self.admission.wait()
+        if nonblocking_admission:
+            if not self.admission.is_set() or agent_id in self.control_paused:
+                return {"status": "rejected", "error": "session paused; observe before deciding again", "world_epoch": self.world_epoch}
+        else:
+            await self.admission.wait()
         if not isinstance(source, str) or len(source.encode()) > 524288:
             raise ValueError("program must be a string of at most 512 KiB")
-        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 10 <= timeout_ms <= self.config["program_timeout_max_s"] * 1000:
-            raise ValueError("program timeout must be an integer from 10 ms through the configured maximum")
+        max_timeout_ms = self.config["program_timeout_max_s"] * 1000
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 10 <= timeout_ms <= max_timeout_ms:
+            raise ValueError(f"program timeout must be an integer from 10 ms through {max_timeout_ms} ms")
         request_id = request_id or uuid.uuid4().hex
         self._submission_has_chat[(agent_id, request_id)] = bool(_BOT_CHAT_RE.search(source))
         self._submission_has_chat.move_to_end((agent_id, request_id))
@@ -617,7 +626,11 @@ class ExecutionGateway:
             self._submission_has_chat.popitem(last=False)
         digest = hashlib.sha256(json.dumps([source, timeout_ms], ensure_ascii=False).encode()).hexdigest()
         async with self.locks[agent_id]:
-            await self.admission.wait()
+            if nonblocking_admission:
+                if not self.admission.is_set() or agent_id in self.control_paused:
+                    return {"status": "rejected", "error": "session paused; observe before deciding again", "world_epoch": self.world_epoch}
+            else:
+                await self.admission.wait()
             if self.world_epoch != expected_epoch:
                 return {"status": "invalidated", "error": "world changed; observe and replan", "world_epoch": self.world_epoch}
             previous = await self._record("submission", agent_id, request_id, digest=digest)
@@ -769,7 +782,10 @@ class ExecutionGateway:
                 raise RuntimeReliabilityError("runtime execution identity mismatch")
             if record.get("status") in TERMINAL:
                 record = await self._record("compact_execution_record", record)
-            if record.get("request_id"):
+            if record.get("request_id") and (
+                record.get("status") in TERMINAL
+                or (cached or {}).get("status") != record.get("status")
+            ):
                 await self._record("update_submission", agent_id, record["request_id"], record)
             self._observe_runtime_epoch(agent_id, record.get('session_id'), record.get('runtime_epoch'))
             return await self._observe_finished(agent_id, record)
@@ -788,7 +804,13 @@ class ExecutionGateway:
             return await self._observe_finished(agent_id, cached)
         session = self.sessions.get(agent_id)
         query = "?" + urlencode({"session_id": (cached or {}).get("session_id") or session["session_id"]}) if session else ""
-        result = await self._request("POST", f"/v1/sessions/{agent_id}/programs/{execution_id}/cancel{query}", {}, agent_id)
+        result = await self._request(
+            "POST",
+            f"/v1/sessions/{agent_id}/programs/{execution_id}/cancel{query}",
+            {},
+            agent_id,
+            timeout=max(self.config.get("request_timeout_s", 10), 30),
+        )
         if result.get("status") in TERMINAL:
             result = await self._record("compact_execution_record", result)
         if result.get("request_id"):

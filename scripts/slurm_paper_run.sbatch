@@ -296,14 +296,22 @@ export PYTHONUNBUFFERED=1
 
 if [ -n "${MC_COMPOSE_FILE:-}" ]; then
   export PAPER_COMPOSE_FILE="$MC_COMPOSE_FILE"
-elif [ -z "${PAPER_COMPOSE_FILE:-}" ] && [ -f "${REPO_DIR}/infra/compose.${MC_PROJECT}.yaml" ]; then
-  export PAPER_COMPOSE_FILE="${REPO_DIR}/infra/compose.${MC_PROJECT}.yaml"
+elif [ -z "${PAPER_COMPOSE_FILE:-}" ]; then
+  if [ -f "$(dirname -- "$MC_RUN_DIR")/deploy/compose.yaml" ]; then
+    export PAPER_COMPOSE_FILE="$(dirname -- "$MC_RUN_DIR")/deploy/compose.yaml"
+  elif [ -f "${REPO_DIR}/infra/compose.${MC_PROJECT}.yaml" ]; then
+    export PAPER_COMPOSE_FILE="${REPO_DIR}/infra/compose.${MC_PROJECT}.yaml"
+  fi
 fi
 
 if [ -n "${MC_STACK_ENV:-}" ]; then
   export PAPER_ENV_FILE="$MC_STACK_ENV"
-elif [ -z "${PAPER_ENV_FILE:-}" ] && [ -f "/ssd_data1/users/${USER}/local-configs/mc-harness.${MC_PROJECT}.env" ]; then
-  export PAPER_ENV_FILE="/ssd_data1/users/${USER}/local-configs/mc-harness.${MC_PROJECT}.env"
+elif [ -z "${PAPER_ENV_FILE:-}" ]; then
+  if [ -f "$(dirname -- "$MC_RUN_DIR")/deploy/.env" ]; then
+    export PAPER_ENV_FILE="$(dirname -- "$MC_RUN_DIR")/deploy/.env"
+  elif [ -f "/ssd_data1/users/${USER}/local-configs/mc-harness.${MC_PROJECT}.env" ]; then
+    export PAPER_ENV_FILE="/ssd_data1/users/${USER}/local-configs/mc-harness.${MC_PROJECT}.env"
+  fi
 fi
 
 if [ -n "${PAPER_ENV_FILE:-}" ] && [ -f "${PAPER_ENV_FILE}" ]; then
@@ -427,9 +435,13 @@ run_resume_mode() {
     fi
   fi
 
+  local run_base_dir
+  run_base_dir="$(dirname -- "$MC_RUN_DIR")"
   local compose_file="${PAPER_COMPOSE_FILE:-}"
   if [ -z "$compose_file" ]; then
-    if [ -f "${REPO_DIR}/infra/compose.${stack_project}.yaml" ]; then
+    if [ -f "${run_base_dir}/deploy/compose.yaml" ]; then
+      compose_file="${run_base_dir}/deploy/compose.yaml"
+    elif [ -f "${REPO_DIR}/infra/compose.${stack_project}.yaml" ]; then
       compose_file="${REPO_DIR}/infra/compose.${stack_project}.yaml"
     else
       compose_file="${REPO_DIR}/infra/compose.paper.yaml"
@@ -443,6 +455,7 @@ run_resume_mode() {
   local stack_env="${PAPER_ENV_FILE:-}"
   if [ -z "$stack_env" ]; then
     for candidate in \
+      "${run_base_dir}/deploy/.env" \
       "/ssd_data1/users/${USER}/local-configs/mc-harness.${stack_project}.env" \
       "${REPO_DIR}/infra/.env.${stack_project}"; do
       if [ -f "$candidate" ]; then
@@ -655,6 +668,13 @@ fi
 echo "[INFO] $(date -u +%FT%TZ) Slurm job step finished (rc=${RC}, shutdown_requested=${SHUTDOWN_REQUESTED})"
 if [ "$SHUTDOWN_REQUESTED" -eq 1 ]; then
   echo "[INFO] To continue on the next 24h Slurm cpu slice, re-submit with the same MC_RUN_DIR:"
-  echo "[INFO]   sbatch --export=ALL,MC_RUN_DIR=${MC_RUN_DIR} ${REPO_DIR}/scripts/slurm_paper_run.sbatch"
+  local resume_exports="ALL,MC_RUN_DIR=${MC_RUN_DIR}"
+  if [ -n "${PAPER_COMPOSE_FILE:-}" ]; then
+    resume_exports="${resume_exports},MC_COMPOSE_FILE=${PAPER_COMPOSE_FILE}"
+  fi
+  if [ -n "${PAPER_ENV_FILE:-}" ]; then
+    resume_exports="${resume_exports},MC_STACK_ENV=${PAPER_ENV_FILE}"
+  fi
+  echo "[INFO]   sbatch --export=${resume_exports} ${REPO_DIR}/scripts/slurm_paper_run.sbatch"
 fi
 exit "$RC"

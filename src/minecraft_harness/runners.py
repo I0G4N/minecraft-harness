@@ -148,9 +148,15 @@ def resolve_runner_egress(config):
             and runtime.get("runner_runtime", "python") in {"pi", "codex"}):
         return _RUNNER_EGRESS_MODEL_ONLY
     return _RUNNER_EGRESS_BRIDGE
-_PI_CLI_ENVIRONMENT_KEYS = ("MC_RUNTIME_URL", "MC_AGENT_ID", "MC_AGENT_TOKEN",
-                            "MC_SUBMISSION_AUTHORITY", "MC_RUNTIME_SOCKET")
-_PI_CLI_PUBLIC_ENVIRONMENT_KEYS = ("MC_RUNTIME_URL", "MC_AGENT_ID", "MC_RUNTIME_SOCKET")
+_PI_CLI_ENVIRONMENT_KEYS = (
+    "MC_RUNTIME_URL", "MC_AGENT_ID", "MC_AGENT_TOKEN",
+    "MC_SUBMISSION_AUTHORITY", "MC_RUNTIME_SOCKET",
+    "MC_PROGRAM_TIMEOUT_MS", "MC_PAPER_SINGLE_PROGRAM",
+)
+_PI_CLI_PUBLIC_ENVIRONMENT_KEYS = (
+    "MC_RUNTIME_URL", "MC_AGENT_ID", "MC_RUNTIME_SOCKET",
+    "MC_PROGRAM_TIMEOUT_MS", "MC_PAPER_SINGLE_PROGRAM",
+)
 _SENSITIVE_CLI_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "AUTHORITY")
 
 # Role-scoped ledger event allowlists enforced by ServiceHub on recorder.append.
@@ -1008,11 +1014,24 @@ class ServiceHub:
         after = params.get("after", 0)
         limit = params.get("limit", 50)
         view = params.get("view", "all")
+        actor_id = params.get("actor_id")
+        kind = params.get("kind")
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Records cursor must be nonnegative, limit between 1 and 100")
         if view not in ("all", "digest"):
             raise ValueError("Records view must be 'all' or 'digest'")
-        return await asyncio.to_thread(self._observer_records_page, after, limit, view=view)
+        if actor_id is not None and (not isinstance(actor_id, str) or not actor_id.strip() or len(actor_id) > 64):
+            raise ValueError("actor_id filter must be a non-empty string")
+        if kind is not None and (not isinstance(kind, str) or not kind.strip() or len(kind) > 64):
+            raise ValueError("kind filter must be a non-empty string")
+        return await asyncio.to_thread(
+            self._observer_records_page,
+            after,
+            limit,
+            view=view,
+            actor_id=actor_id.strip() if isinstance(actor_id, str) else None,
+            kind=kind.strip() if isinstance(kind, str) else None,
+        )
 
     def _configured_player_ids(self) -> set[str]:
         agents_cfg = self.config.get("agents") or {}
@@ -1025,7 +1044,7 @@ class ServiceHub:
             count = 0
         return {f"player{i}" for i in range(1, max(0, count) + 1)}
 
-    def _observer_records_page(self, after, limit, *, view="all"):
+    def _observer_records_page(self, after, limit, *, view="all", actor_id=None, kind=None):
         artifacts = self._observer_artifacts()
         latest = int(self.recorder.latest_event_seq())
         player_ids = self._configured_player_ids() if view == "digest" else set()
@@ -1037,6 +1056,8 @@ class ServiceHub:
                     limit=fetch_limit,
                     exclude_kinds=_OBSERVER_DIGEST_EXCLUDED_KINDS,
                     exclude_actor=_OBSERVER_AGENT_ID,
+                    actor_id=actor_id,
+                    kind=kind,
                 )
             except TypeError:
                 raw_events = self.recorder.read_events(after=after, limit=min(fetch_limit * 20, 1000))
@@ -1045,10 +1066,26 @@ class ServiceHub:
                     if isinstance(ev, dict)
                     and ev.get("actor_id") != _OBSERVER_AGENT_ID
                     and ev.get("kind") not in _OBSERVER_DIGEST_EXCLUDED_KINDS
+                    and (actor_id is None or ev.get("actor_id") == actor_id)
+                    and (kind is None or ev.get("kind") == kind)
                 ][:fetch_limit]
         else:
             fetch_limit = limit
-            events = self.recorder.read_events(after=after, limit=limit)
+            try:
+                events = self.recorder.read_events(
+                    after=after,
+                    limit=limit,
+                    actor_id=actor_id,
+                    kind=kind,
+                )
+            except TypeError:
+                raw_events = self.recorder.read_events(after=after, limit=min(limit * 20, 1000))
+                events = [
+                    ev for ev in raw_events
+                    if isinstance(ev, dict)
+                    and (actor_id is None or ev.get("actor_id") == actor_id)
+                    and (kind is None or ev.get("kind") == kind)
+                ][:limit]
         selected, size, cursor = [], 0, int(after)
         consumed_all = True
         for event in events:
@@ -1259,11 +1296,15 @@ class ServiceHub:
                 raise ValueError("Evidence reference must be a viewed event sequence or an "
                                  "owned artifact hash")
         seen = self._observer_seen_many(sequences) if sequences else set()
+        missing_events = [value for kind, value in parsed if kind == "event" and value not in seen]
+        if missing_events:
+            raise PermissionError(
+                f"Evidence event(s) not read by this observer: {missing_events[:10]} "
+                "(cite event_seq values returned in records, not next_cursor)"
+            )
         normalized = []
         for kind, value in parsed:
             if kind == "event":
-                if value not in seen:
-                    raise PermissionError("Evidence event was not read by this observer")
                 normalized.append(value)
             else:
                 if not artifacts.owned(_OBSERVER_AGENT_ID, value):
@@ -2761,8 +2802,12 @@ class RunnerManager:
                     environment[key] = value
         if not environment:
             return environment
-        environment["MC_RUNTIME_SOCKET"] = (
-            "/run/mc-broker/socket" if container else str(self._pi_host_broker_socket()))
+        if container:
+            environment["MC_RUNTIME_SOCKET"] = "/run/mc-broker/socket"
+        elif supplied.get("MC_RUNTIME_SOCKET"):
+            environment["MC_RUNTIME_SOCKET"] = str(self._pi_host_broker_socket())
+        else:
+            environment.pop("MC_RUNTIME_SOCKET", None)
         return environment
 
     def _pi_cli_public_environment(self, agent) -> dict[str, str]:
@@ -3448,7 +3493,7 @@ class RunnerManager:
         await asyncio.to_thread(self._ensure_frozen_source)
         state = self.states[agent]
         spec_path = self.runners_dir / f"{agent}.json"
-        if self._agent_runtime(agent) == "pi":
+        if self._agent_runtime(agent) in {"pi", "codex"}:
             await asyncio.to_thread(self._ensure_pi_roots, agent)
         spec = self._runner_spec(agent)
         await asyncio.to_thread(atomic_json, spec_path, spec)

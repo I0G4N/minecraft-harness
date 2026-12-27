@@ -84,9 +84,24 @@ class SubmissionBroker:
         self.url = f"http://{host}:{port}"
 
     def environment(self, agent):
-        result = {"MC_RUNTIME_URL": self.url, "MC_AGENT_ID": agent, "MC_AGENT_TOKEN": self.tokens[agent], "MC_SUBMISSION_AUTHORITY": "durable_gateway"}
+        config = getattr(self.gateway, "config", None) or {}
+        result = {
+            "MC_RUNTIME_URL": self.url,
+            "MC_AGENT_ID": agent,
+            "MC_AGENT_TOKEN": self.tokens[agent],
+            "MC_SUBMISSION_AUTHORITY": "durable_gateway",
+        }
+        default_timeout_s = config.get("program_timeout_default_s")
+        if (
+            not isinstance(default_timeout_s, bool)
+            and isinstance(default_timeout_s, (int, float))
+            and default_timeout_s >= 0.01
+        ):
+            result["MC_PROGRAM_TIMEOUT_MS"] = str(int(round(default_timeout_s * 1000)))
+        if config.get("paper_single_program"):
+            result["MC_PAPER_SINGLE_PROGRAM"] = "1"
         if self.socket_path:
-            result["MC_RUNTIME_SOCKET"] = self.gateway.config.get("cli_broker_socket_advertise", str(self.socket_path))
+            result["MC_RUNTIME_SOCKET"] = config.get("cli_broker_socket_advertise", str(self.socket_path))
         return result
 
     async def close(self):
@@ -193,7 +208,13 @@ class SubmissionBroker:
                     # Shield submit() across HTTP timeout so an admitted POST always
                     # finishes persisting its execution_id instead of becoming an orphan.
                     submit_task = asyncio.create_task(
-                        self.gateway.submit(agent, body.get("source"), body.get("timeout_ms", 60000), body["request_id"])
+                        self.gateway.submit(
+                            agent,
+                            body.get("source"),
+                            body.get("timeout_ms", 60000),
+                            body["request_id"],
+                            nonblocking_admission=True,
+                        )
                     )
                     self._in_flight_submits.add(submit_task)
                     def _release_submit(done_task):
@@ -205,21 +226,31 @@ class SubmissionBroker:
                                 pass
                     submit_task.add_done_callback(_release_submit)
                     result = await asyncio.shield(submit_task)
+                    if result.get("status") == "rejected" and "paused" in str(result.get("error", "")):
+                        await self.reply(writer, 409, {"error": result.get("error", "session paused")})
+                        return
                     code = 202
                 elif method == "GET" and len(route) == 2 and route[0] == "programs":
                     result = await self.gateway.status(agent, route[1])
                 elif method == "POST" and len(route) == 3 and route[0] == "programs" and route[2] == "cancel":
                     result = await self.gateway.cancel(agent, route[1])
                 elif method == "GET" and route == ["jobs"]:
+                    if not session.get("background_jobs", True):
+                        await self.reply(writer, 404, {"error": "background jobs disabled"})
+                        return
                     result = await self.gateway.jobs(agent)
                 elif method == "POST" and len(route) == 3 and route[0] == "jobs" and route[2] == "cancel":
+                    if not session.get("background_jobs", True):
+                        await self.reply(writer, 404, {"error": "background jobs disabled"})
+                        return
                     result = await self.gateway.cancel_job(agent, route[1])
                 else:
                     await self.reply(writer, 404, {"error": "route not found"})
                     return
             await self.reply(writer, code, result)
-        except (ValueError, UnicodeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-            await self.reply(writer, 400, {"error": "invalid request"})
+        except (ValueError, UnicodeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+            detail = str(exc).replace("\r", " ").replace("\n", " ").strip()[:300] or "invalid request"
+            await self.reply(writer, 400, {"error": detail})
         except asyncio.CancelledError:
             raise
         except TimeoutError:

@@ -57,8 +57,8 @@ class ProgramCliTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 0.6)
 
     async def test_default_wait_ms_scales_with_timeout_ms_and_httpx_read_timeout(self):
-        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=60000, wait_ms=None)), 65000)
-        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=180000, wait_ms=None)), 185000)
+        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=60000, wait_ms=None)), 90000)
+        self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=180000, wait_ms=None)), 210000)
         self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="exec", timeout_ms=180000, wait_ms=12000)), 12000)
         self.assertEqual(_resolve_wait_ms(argparse.Namespace(command="submit", timeout_ms=180000, wait_ms=None)), 0)
 
@@ -217,7 +217,7 @@ class RenderProgramTextTests(unittest.TestCase):
             "output_truncated": True,
             "cleanup": {"logs_truncated": 3, "logs_suppressed": 12},
         })
-        self.assertIn("[truncated: program return value exceeded size limit]", text)
+        self.assertIn("[truncated: program return value truncated or contained omitted accessors/cycles]", text)
         self.assertIn("[truncated: program logs exceeded limit (3 message(s))]", text)
         self.assertIn("[truncated: program logs suppressed (12 message(s))]", text)
 
@@ -226,6 +226,7 @@ class RenderProgramTextTests(unittest.TestCase):
             "status": "running",
             "execution_id": "exec-12345",
             "wait_expired": True,
+            "_explicit_wait": True,
         })
         self.assertIn("Status: running", text)
         self.assertIn("exec-12345", text)
@@ -319,7 +320,7 @@ class RenderProgramTextTests(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MC_PROGRAM_TIMEOUT_MS", None)
-            self.assertEqual(_default_timeout_ms(), 180000)
+            self.assertEqual(_default_timeout_ms(), 60000)
             with tempfile.TemporaryDirectory() as directory:
                 source = Path(directory) / "action.js"
                 source.write_text("return 1")
@@ -329,14 +330,14 @@ class RenderProgramTextTests(unittest.TestCase):
                      patch("sys.stdout", stdout):
                     rc = main(["--url", "http://runtime.test", "--agent", "alice", "--token-env", "TEST_PLAYER_TOKEN", "exec", "--file", str(source)])
                 self.assertEqual(rc, 0)
-                self.assertEqual(captured_timeouts[-1], 180000)
+                self.assertEqual(captured_timeouts[-1], 60000)
 
         with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "90000"}, clear=False):
             self.assertEqual(_default_timeout_ms(), 90000)
         with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "abc"}, clear=False):
-            self.assertEqual(_default_timeout_ms(), 180000)
+            self.assertEqual(_default_timeout_ms(), 60000)
         with patch.dict(os.environ, {"MC_PROGRAM_TIMEOUT_MS": "0"}, clear=False):
-            self.assertEqual(_default_timeout_ms(), 180000)
+            self.assertEqual(_default_timeout_ms(), 60000)
 
     def test_bundle_local_requires_handles_relative_json_cycles_and_blocks_escape(self):
         from minecraft_harness.program_cli import bundle_local_requires

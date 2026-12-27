@@ -330,7 +330,11 @@ class Session {
         this.event('program_log', { level: message.level, message: message.message }, record.execution_id, 'agent_claim');
       } else if (message.type === 'abort_ack') {
         const entry = this.aborting.get(message.execution_id);
-        if (entry) { clearTimeout(entry.timer); this.aborting.delete(message.execution_id); entry.resolve?.(); }
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.aborting.delete(message.execution_id);
+          entry.resolve?.(message);
+        }
       } else if (message.type === 'completed' && this.current?.record.execution_id === message.execution_id) {
         const status = this.current.cancelRequested ? 'cancelled' : message.timed_out ? 'timed_out' : message.error ? 'failed' : 'succeeded';
         // A completion that announces an in-process client reset must open the
@@ -540,15 +544,15 @@ class Session {
             active.timer = setTimeout(() => {
               if (this.config.leftoverPolicy === 'allow') {
                 const previous = this.aborting.get(record.execution_id);
-                if (previous) { clearTimeout(previous.timer); previous.resolve?.(); }
+                if (previous) { clearTimeout(previous.timer); previous.resolve?.(null); }
                 let resolveAbort;
                 const done = new Promise(resolve => { resolveAbort = resolve; });
-                const clearAbort = () => {
+                const clearAbort = (ack = null) => {
                   const entry = this.aborting.get(record.execution_id);
                   if (entry && entry.timer === graceTimer) {
                     clearTimeout(entry.timer);
                     this.aborting.delete(record.execution_id);
-                    entry.resolve?.();
+                    entry.resolve?.(ack);
                   }
                 };
                 const graceTimer = setTimeout(() => {
@@ -559,28 +563,42 @@ class Session {
                       execution_id: record.execution_id,
                       abort_grace_ms: this.config.abortGraceMs,
                     }, record.execution_id);
-                    this.killWorker('abort_grace_timeout').catch(() => {}).finally(clearAbort);
+                    this.killWorker('abort_grace_timeout').catch(() => {}).finally(() => clearAbort(null));
                   } else {
-                    clearAbort();
+                    clearAbort(null);
                   }
                 }, this.config.abortGraceMs);
                 graceTimer.unref?.();
                 this.aborting.set(record.execution_id, { active, timer: graceTimer, done, resolve: resolveAbort });
                 try {
                   if (!active.child.connected) {
-                    this.killWorker('abort_worker_disconnected').catch(() => {}).finally(clearAbort);
+                    this.killWorker('abort_worker_disconnected').catch(() => {}).finally(() => clearAbort(null));
                   } else {
                     active.child.send({ type: 'abort_execution', execution_id: record.execution_id }, error => {
                       if (error) {
-                        this.killWorker('abort_dispatch_error').catch(() => {}).finally(clearAbort);
+                        this.killWorker('abort_dispatch_error').catch(() => {}).finally(() => clearAbort(null));
                       }
                     });
                   }
                 } catch {
-                  this.killWorker('abort_dispatch_error').catch(() => {}).finally(clearAbort);
+                  this.killWorker('abort_dispatch_error').catch(() => {}).finally(() => clearAbort(null));
                 }
-                this.finish(active, 'timed_out', {
-                  error: { name: 'TimeoutError', message: `Program exceeded ${record.timeout_ms} ms` }, reset_reason: 'timeout' }, false).catch(() => {});
+                // Wait up to abortGraceMs for abort_ack (or worker completion)
+                // before finishing so flushed logs, tail notices, and
+                // before/after/cleanup snapshots are not dropped.
+                done.then(ack => {
+                  if (active.finishing) return;
+                  const meta = ack && typeof ack === 'object' ? {
+                    before: ack.before ?? null,
+                    after: ack.after ?? null,
+                    cleanup: ack.cleanup ?? null,
+                  } : {};
+                  this.finish(active, 'timed_out', {
+                    ...meta,
+                    error: { name: 'TimeoutError', message: `Program exceeded ${record.timeout_ms} ms` },
+                    reset_reason: 'timeout',
+                  }, false).catch(() => {});
+                }).catch(() => {});
               } else {
                 this.finish(active, 'timed_out', {
                   error: { name: 'TimeoutError', message: `Program exceeded ${record.timeout_ms} ms` }, reset_reason: 'timeout' }, true).catch(() => {});
@@ -806,7 +824,7 @@ async function readBody(request) {
 
 export async function start(options = {}) {
   const sourceHash = createHash('sha256');
-  for (const name of readdirSync(new URL('.', import.meta.url)).filter(name => name.endsWith('.js')).sort()) sourceHash.update(name).update(readFileSync(new URL(name, import.meta.url)));
+  for (const name of readdirSync(new URL('.', import.meta.url)).filter(name => /\.(?:js|mjs|cjs)$/.test(name)).sort()) sourceHash.update(name).update(readFileSync(new URL(name, import.meta.url)));
   const sourceDigest = sourceHash.digest('hex');
   const config = { instanceId: options.instanceId ?? process.env.RUNTIME_INSTANCE_ID ?? randomUUID(), mode: options.mode ?? process.env.MODE ?? 'minecraft',
     bind: options.bind ?? process.env.BIND ?? '127.0.0.1', port: Number(options.port ?? process.env.PORT ?? 3001),
@@ -993,9 +1011,9 @@ export async function start(options = {}) {
   });
   server.requestTimeout = 30000;
   server.headersTimeout = 10000;
-  server.keepAliveTimeout = 2000;
+  server.keepAliveTimeout = 15000;
   server.timeout = Math.max(config.startupTimeoutMs, config.parentWatchdogMs + 20000, 60000) + 15000;
-  server.maxRequestsPerSocket = 1000;
+  server.maxRequestsPerSocket = 10000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.port, config.bind, resolve); });
   async function closeRuntime() {
     if (closePromise) return closePromise;

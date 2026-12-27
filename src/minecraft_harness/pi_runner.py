@@ -164,7 +164,8 @@ INITIAL_PROMPT = (
     "in your notes."
 )
 RESUME_PROMPT = (
-    "Resume the same task after a restart. First re-read your notes and verify the actual "
+    "Resume the same task after a restart. The bot runtime restarted, so in-memory "
+    "`globalThis` state was reset. First re-read your notes and verify the actual "
     "current state; do not replay any action whose outcome is uncertain. Then continue "
     "toward the objective."
 )
@@ -686,32 +687,53 @@ def _pi_environment_appendix(spec: PiSpec) -> str:
         ])
 
     local_modules_hint = (
-        "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, or `~/memory/team/` "
+        "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, `~/memory/private/`, or `~/memory/team/` "
         if shared
-        else "local read-only JS/JSON modules under `./`, `../`, or `/workspace/` "
+        else "local read-only JS/JSON modules under `./`, `../`, `/workspace/`, or `~/memory/private/` "
     )
+    paper_single = bool(spec.agent_config.get("paper_single_program", False)) if isinstance(spec.agent_config, dict) else False
     raw_timeout_ms = spec.agent_config.get("program_timeout_ms") if isinstance(spec.agent_config, dict) else None
+    raw_timeout_s = spec.agent_config.get("program_timeout_default_s") if isinstance(spec.agent_config, dict) else None
     if (
         not isinstance(raw_timeout_ms, bool)
         and isinstance(raw_timeout_ms, (int, float))
         and raw_timeout_ms >= 1000
     ):
         default_timeout_s = int(round(raw_timeout_ms / 1000))
+    elif (
+        not isinstance(raw_timeout_s, bool)
+        and isinstance(raw_timeout_s, (int, float))
+        and raw_timeout_s >= 1
+    ):
+        default_timeout_s = int(round(raw_timeout_s))
     else:
-        default_timeout_s = 180
-    lines.append(
-        "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
-        f"default timeout is {default_timeout_s}s; hitting `--timeout-ms` stops only that "
-        "program and never rolls back the world save. For non-blocking runs or inspecting/"
-        "stopping an in-progress run, use `mc submit --file <path> [--timeout-ms N]`, "
-        "`mc status --execution-id <id>`, or `mc cancel --execution-id <id>`. "
-        "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
-        "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
-        "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
-        f"{local_modules_hint}"
-        "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
-        "`process` is unavailable. Do not call the game any other way."
-    )
+        default_timeout_s = 60
+    if paper_single:
+        lines.append(
+            "- Bot JS execution (`mc exec --file <path> [--timeout-ms N]`): "
+            f"runs synchronously until completion or `--timeout-ms` ({default_timeout_s}s by default); "
+            "hitting `--timeout-ms` stops only that program and never rolls back the world save. "
+            "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
+            "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
+            "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
+            f"{local_modules_hint}"
+            "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
+            "`process` is unavailable. Do not call the game any other way."
+        )
+    else:
+        lines.append(
+            "- Bot JS execution (`mc exec --file <path> [--timeout-ms N] [--wait-ms N]`): "
+            f"default timeout is {default_timeout_s}s; hitting `--timeout-ms` stops only that "
+            "program and never rolls back the world save. For non-blocking runs or inspecting/"
+            "stopping an in-progress run, use `mc submit --file <path> [--timeout-ms N]`, "
+            "`mc status --execution-id <id>`, or `mc cancel --execution-id <id>`. "
+            "Each file runs as `(async function(bot, require, console, globalThis) { ... })`—"
+            "do not redeclare `bot`, `require`, `console`, or `globalThis`. `require()` loads "
+            "Node.js built-ins, installed Mineflayer packages (including subpaths), and "
+            f"{local_modules_hint}"
+            "(bundled automatically on submit); `fs` cannot write files in the bot runtime, and "
+            "`process` is unavailable. Do not call the game any other way."
+        )
 
     if leftover_allowed:
         lines.append(

@@ -339,6 +339,7 @@ def _prepare(
         auto_compact_token_limit=spec.codex_auto_compact_token_limit,
         mcp_config_path=mcp_config_path,
         python_executable=sys.executable,
+        strip_persistent_instructions=True,
     )
 
     system_prompt = _observer_system_prompt(spec)
@@ -434,7 +435,6 @@ async def _run_prepared(
         tmp_dir=prepared.tmp_dir,
         codex_package_dir=prepared.spec.codex_package_dir,
         proxy_key=prepared.proxy_key,
-        program_timeout_ms=_extract_program_timeout_ms(prepared.spec.agent_config),
     )
 
     turn_done_event = asyncio.Event()
@@ -1151,7 +1151,7 @@ async def _run_prepared(
                         except asyncio.TimeoutError:
                             pass
                         nudge_status = "failed"
-                    if stop_event.is_set() or nudge_status == "interrupted":
+                    if stop_event.is_set() or (nudge_status == "interrupted" and not state.get("review_cap_aborted")):
                         break
                     if nudge_status == "app_closed":
                         new_tid, restart_err = await _restart_app(current_thread_id, "app_exited_mid_nudge")
@@ -1166,7 +1166,9 @@ async def _run_prepared(
                         if breaker_err is not None:
                             return_value = breaker_err
                             break
-                        if nudge_status == "failed":
+                        if nudge_status == "interrupted" and state.get("review_cap_aborted"):
+                            failures = 0
+                        elif nudge_status == "failed":
                             failures += 1
                             if prepared.proxy.fatal_upstream_error or failures > max_failures:
                                 return_value = {
@@ -1185,11 +1187,11 @@ async def _run_prepared(
             state["pending_new_events"] = 0
             state["reviews"] = int(state.get("reviews", 0)) + 1
 
+        return_value["turns"] = state["turns"]
+        return_value["reviews"] = state["reviews"]
+        return_value["reports"] = state["reports"]
         if stop_event.is_set():
             return_value["reason"] = "budget_stop" if state.get("budget_stopped") else "signal"
-            return_value["turns"] = state["turns"]
-            return_value["reviews"] = state["reviews"]
-            return_value["reports"] = state["reports"]
         elif return_value.get("status") == "stopped" and state["reviews"] >= prepared.spec.max_reviews:
             return_value = {
                 "agent_id": prepared.spec.agent_id,

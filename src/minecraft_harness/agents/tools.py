@@ -178,7 +178,11 @@ class WorkspaceTools:
                 not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}", shell_container)):
             raise ValueError("shell_container must name one isolated coding container")
         self.shell_env = dict(shell_env or {})
-        allowed = {"MC_RUNTIME_URL", "MC_AGENT_ID", "MC_AGENT_TOKEN", "MC_SUBMISSION_AUTHORITY", "MC_RUNTIME_SOCKET"}
+        allowed = {
+            "MC_RUNTIME_URL", "MC_AGENT_ID", "MC_AGENT_TOKEN",
+            "MC_SUBMISSION_AUTHORITY", "MC_RUNTIME_SOCKET",
+            "MC_PROGRAM_TIMEOUT_MS", "MC_PAPER_SINGLE_PROGRAM",
+        }
         if (set(self.shell_env) - allowed or any(not isinstance(value, str) or len(value) > 4096
                 or "\x00" in value or "\n" in value or "\r" in value for value in self.shell_env.values())):
             raise ValueError("Only bounded player submission-broker environment keys are permitted")

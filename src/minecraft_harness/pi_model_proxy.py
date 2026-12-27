@@ -1371,6 +1371,7 @@ class PiModelProxy:
         with self._lock:
             self.consecutive_upstream_errors = 0
             self.last_upstream_status = None
+            self.fatal_upstream_error = False
             self.consecutive_proxy_errors = 0
             self.last_proxy_error = None
 
@@ -2061,9 +2062,16 @@ class PiModelProxy:
                                 upstream_error_excerpt = payload.decode(
                                     "utf-8", errors="replace")[:400]
                                 response_document = None
+                                err_headers = {
+                                    "content-type": content_type or "application/json",
+                                    "connection": "close",
+                                }
+                                for hk, hv in response.headers.items():
+                                    lk = hk.lower()
+                                    if lk == "retry-after" or lk.startswith("x-codex-"):
+                                        err_headers[lk] = hv
                                 handler._send_raw(response.status_code,
-                                                  {"content-type": content_type or "application/json",
-                                                   "connection": "close"},
+                                                  err_headers,
                                                   payload or json.dumps({
                                                       "error": {"message": "upstream model error",
                                                                 "type": "upstream_error"}}).encode())
@@ -2670,7 +2678,7 @@ class PiModelForwarder:
                 access_token, account_id = self._codex_auth.get_credentials()
             except Exception as exc:
                 is_transient = bool(getattr(exc, "transient", False))
-                handler._send_json(503 if is_transient else 502, {
+                handler._send_json(503 if is_transient else 401, {
                     "error": {"message": (
                         "codex oauth refresh temporarily unavailable"
                         if is_transient else "codex oauth credentials unavailable"
@@ -2725,10 +2733,15 @@ class PiModelForwarder:
                                     payload.extend(
                                         chunk[:self.max_response_bytes - len(payload)])
                             response_started = True
-                            handler._send_raw(
-                                response.status_code,
-                                {"content-type": content_type or "application/json",
-                                 "content-length": str(len(payload))}, bytes(payload))
+                            err_headers = {
+                                "content-type": content_type or "application/json",
+                                "content-length": str(len(payload)),
+                            }
+                            for hk, hv in response.headers.items():
+                                lk = hk.lower()
+                                if lk == "retry-after" or lk.startswith("x-codex-"):
+                                    err_headers[lk] = hv
+                            handler._send_raw(response.status_code, err_headers, bytes(payload))
                             return
                         if (
                             "text/event-stream" in content_type.lower()

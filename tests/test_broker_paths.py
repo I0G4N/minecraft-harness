@@ -44,7 +44,7 @@ class BrokerSocketPathTests(unittest.IsolatedAsyncioTestCase):
             'session_id': 'sess-1',
         }
 
-        async def slow_submit(agent, source, timeout_ms, request_id):
+        async def slow_submit(agent, source, timeout_ms, request_id, *, nonblocking_admission=False):
             nonlocal cancelled
             try:
                 await asyncio.sleep(0.15)
