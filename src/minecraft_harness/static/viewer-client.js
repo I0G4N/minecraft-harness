@@ -494,9 +494,12 @@
       '/mc-textures/gui/sprites/hud/food_full.png',
       '/mc-textures/gui/sprites/hud/food_half.png', true);
 
+    const ctxLimit = typeof hud.compaction_trigger_tokens === 'number' && hud.compaction_trigger_tokens > 0
+      ? hud.compaction_trigger_tokens
+      : 112000;
     const xpPct = typeof hud.xpProgress === 'number'
       ? Math.round(Math.max(0, Math.min(1, hud.xpProgress)) * 100)
-      : (typeof hud.ctx_tokens === 'number' ? Math.min(100, Math.round((hud.ctx_tokens / 112000) * 100)) : 0);
+      : (typeof hud.ctx_tokens === 'number' ? Math.min(100, Math.round((hud.ctx_tokens / ctxLimit) * 100)) : 0);
     $('mc-xp-fill').style.width = xpPct + '%';
     $('mc-xp-lvl').textContent = typeof hud.xpLevel === 'number' && hud.xpLevel > 0 ? String(hud.xpLevel) : '';
 

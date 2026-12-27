@@ -1178,6 +1178,34 @@ def _percentile(sorted_vals, p):
     return sorted_vals[idx]
 
 
+def _compaction_trigger_from_manifest(manifest):
+    cfg = manifest.get('config', {}) if isinstance(manifest, dict) else {}
+    cfg_rt = cfg.get('runtime', {}) if isinstance(cfg.get('runtime'), dict) else {}
+    cfg_model = cfg.get('model', {}) if isinstance(cfg.get('model'), dict) else {}
+    ee = manifest.get('effective_environment', {}) if isinstance(manifest, dict) else {}
+    runner_runtime = str(
+        (manifest.get('runner_runtime') if isinstance(manifest, dict) else None)
+        or cfg_rt.get('runner_runtime')
+        or 'python'
+    ).lower()
+    model_name = str(cfg_model.get('model') or '').lower()
+    if runner_runtime == 'codex':
+        raw_trigger = (
+            ee.get('codex_auto_compact_token_limit')
+            or cfg_rt.get('codex_auto_compact_token_limit')
+            or cfg.get('codex_auto_compact_token_limit')
+        )
+        trigger_tokens = int(raw_trigger) if raw_trigger is not None else None
+    else:
+        raw_trigger = (
+            ee.get('pi_compaction_trigger_tokens')
+            or cfg_rt.get('pi_compaction_trigger_tokens')
+            or cfg.get('pi_compaction_trigger_tokens')
+        )
+        trigger_tokens = int(raw_trigger) if raw_trigger is not None else (112000 if runner_runtime == 'pi' else None)
+    return runner_runtime, model_name, trigger_tokens
+
+
 def llm_health(run_dir, *, display_prices=None):
     """Read-only LLM thinking, compaction sawtooth, cache & workspace telemetry."""
     rates = normalize_display_prices(display_prices)
@@ -1190,30 +1218,7 @@ def llm_health(run_dir, *, display_prices=None):
             manifest = _json(_small_file(root, 'manifest.json', 4 * 1024 * 1024).decode('utf-8'), {})
         except (ValueError, OSError):
             pass
-        cfg = manifest.get('config', {}) if isinstance(manifest, dict) else {}
-        cfg_rt = cfg.get('runtime', {}) if isinstance(cfg.get('runtime'), dict) else {}
-        cfg_model = cfg.get('model', {}) if isinstance(cfg.get('model'), dict) else {}
-        ee = manifest.get('effective_environment', {}) if isinstance(manifest, dict) else {}
-        runner_runtime = str(
-            (manifest.get('runner_runtime') if isinstance(manifest, dict) else None)
-            or cfg_rt.get('runner_runtime')
-            or 'python'
-        ).lower()
-        model_name = str(cfg_model.get('model') or '').lower()
-        if runner_runtime == 'codex':
-            raw_trigger = (
-                ee.get('codex_auto_compact_token_limit')
-                or cfg_rt.get('codex_auto_compact_token_limit')
-                or cfg.get('codex_auto_compact_token_limit')
-            )
-            trigger_tokens = int(raw_trigger) if raw_trigger is not None else None
-        else:
-            raw_trigger = (
-                ee.get('pi_compaction_trigger_tokens')
-                or cfg_rt.get('pi_compaction_trigger_tokens')
-                or cfg.get('pi_compaction_trigger_tokens')
-            )
-            trigger_tokens = int(raw_trigger) if raw_trigger is not None else (112000 if runner_runtime == 'pi' else None)
+        runner_runtime, model_name, trigger_tokens = _compaction_trigger_from_manifest(manifest)
         is_pi_baseline = runner_runtime == 'pi'
         use_deepseek_fallback = is_pi_baseline or ('deepseek' in model_name)
 
@@ -1612,6 +1617,12 @@ def live_hud(run_dir):
     """Per-player live HUD & full slot-by-slot inventory from latest execution_finished receipts."""
     def compute():
         root = Path(run_dir).resolve()
+        manifest = {}
+        try:
+            manifest = _json(_small_file(root, 'manifest.json', 4 * 1024 * 1024).decode('utf-8'), {})
+        except (ValueError, OSError):
+            pass
+        _runner_runtime, _model_name, trigger_tokens = _compaction_trigger_from_manifest(manifest)
         actors = [a for a in _memory_actors(root) if a != 'observer']
         if not actors:
             actors = ['player1', 'player2', 'player3', 'player4']
@@ -1661,7 +1672,8 @@ def live_hud(run_dir):
                 if not row:
                     players[actor] = {
                         'actor_id': actor, 'available': False, 'deaths': deaths_map.get(actor, 0),
-                        'ctx_tokens': ctx_tokens, 'latest_chat': latest_chat, 'running_script': running_script,
+                        'ctx_tokens': ctx_tokens, 'compaction_trigger_tokens': trigger_tokens,
+                        'latest_chat': latest_chat, 'running_script': running_script,
                     }
                     continue
                 p = _json(row['payload_json'], {})
@@ -1696,6 +1708,7 @@ def live_hud(run_dir):
                     'held_slot': 36,
                     'deaths': deaths_map.get(actor, 0),
                     'ctx_tokens': ctx_tokens,
+                    'compaction_trigger_tokens': trigger_tokens,
                     'latest_chat': latest_chat,
                     'running_script': running_script,
                 }

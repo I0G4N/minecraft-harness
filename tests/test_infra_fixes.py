@@ -329,6 +329,20 @@ class InfraFixesSyncTests(unittest.TestCase):
         self.assertEqual(lh["known_cost_usd"], 0.0)
         self.assertEqual(lh["cache_stats"]["total_input_tokens"], 200000)
 
+        from minecraft_harness.dashboard_data import live_hud
+        hud = live_hud(run_dir)
+        self.assertEqual(hud["players"]["player1"]["compaction_trigger_tokens"], 280000)
+
+    def test_config_defaults_and_codex_storage_caps(self):
+        from minecraft_harness.config import load_config
+        defaults = validate_config({})
+        self.assertEqual(defaults["supervision"]["quota_pause_cooldown_s"], 120.0)
+        with self.assertRaises(ValueError):
+            validate_config({"supervision": {"quota_pause_cooldown_s": -1}})
+        codex_cfg = load_config(ROOT / "configs" / "minecraft-paper-codex-gpt62-sol.yaml")
+        self.assertEqual(codex_cfg["storage"]["max_artifact_bytes"], 274877906944)
+        self.assertEqual(codex_cfg["storage"]["max_run_bytes"], 549755813888)
+
     def test_report_usage_add_prefers_normalized_usage(self):
         u = _Usage()
         u.add({

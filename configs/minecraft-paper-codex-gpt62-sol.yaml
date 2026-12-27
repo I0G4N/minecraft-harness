@@ -116,8 +116,8 @@ web:
   - minecraft.fandom.com
   - www.minecraft.net
 storage:
-  max_artifact_bytes: 34359738368
-  max_run_bytes: 107374182400
+  max_artifact_bytes: 274877906944
+  max_run_bytes: 549755813888
   min_free_disk_bytes: 2147483648
   pi_session_max_bytes: 2000000000
   pi_session_rotation_limit: 3

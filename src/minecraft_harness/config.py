@@ -89,7 +89,8 @@ DEFAULTS = {
                     # A single agent's model/infrastructure fault is an
                     # experimental event, not a reason to discard the run. The
                     # Observer is likewise allowed to degrade in place.
-                    "agent_failure_policy": "isolate", "observer_failure_policy": "degrade"},
+                    "agent_failure_policy": "isolate", "observer_failure_policy": "degrade",
+                    "quota_pause_cooldown_s": 120.0},
     "observer": {"mode": "rules", "interval_s": 60, "allow_infra_requests": True},
     "workspace": {"provision": False, "image": "minecraft-harness-workspace:local", "network": "none",
                   "docs_dir": None},
@@ -373,6 +374,7 @@ def validate_config(raw: dict) -> dict:
     _integer(supervision["max_recoveries"], "supervision.max_recoveries", minimum=0, maximum=1000)
     _number(supervision["recovery_base_s"], "supervision.recovery_base_s", inclusive=True, maximum=3600)
     _number(supervision["recovery_max_s"], "supervision.recovery_max_s", minimum=supervision["recovery_base_s"], inclusive=True, maximum=3600)
+    _number(supervision["quota_pause_cooldown_s"], "supervision.quota_pause_cooldown_s", minimum=0, inclusive=True, maximum=86400)
     if supervision.get("agent_failure_policy") not in {"isolate", "fail_run"}:
         raise ValueError("supervision.agent_failure_policy must be 'isolate' or 'fail_run'")
     if supervision.get("observer_failure_policy") not in {"degrade", "fail_run"}:
