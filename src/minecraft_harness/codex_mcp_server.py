@@ -21,6 +21,22 @@ import httpx
 
 PROTOCOL_VERSION = "2024-11-05"
 
+_EVIDENCE_REF_ITEM_SCHEMA: dict[str, Any] = {
+    "oneOf": [
+        {"type": "integer", "minimum": 0},
+        {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        {
+            "type": "object",
+            "properties": {
+                "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            },
+            "minProperties": 1,
+            "additionalProperties": False,
+        },
+    ],
+}
+
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "records_read": {
         "name": "records_read",
@@ -100,7 +116,8 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                             "evidence_refs": {
                                 "type": "array",
                                 "minItems": 1,
-                                "items": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string"}]},
+                                "maxItems": 20,
+                                "items": _EVIDENCE_REF_ITEM_SCHEMA,
                             },
                         },
                         "required": ["claim", "evidence_refs"],
@@ -129,7 +146,8 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                             "evidence_refs": {
                                 "type": "array",
                                 "minItems": 1,
-                                "items": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string"}]},
+                                "maxItems": 20,
+                                "items": _EVIDENCE_REF_ITEM_SCHEMA,
                             },
                         },
                         "required": ["status", "claim", "evidence_refs"],
@@ -161,7 +179,8 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "evidence_refs": {
                     "type": "array",
                     "minItems": 1,
-                    "items": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string"}]},
+                    "maxItems": 20,
+                    "items": _EVIDENCE_REF_ITEM_SCHEMA,
                 },
             },
             "required": ["kind", "reason", "evidence_refs"],
@@ -365,7 +384,13 @@ def serve_stdio(config: dict[str, Any]) -> int:
                     continue
                 if not isinstance(args, dict):
                     args = {}
-                result = _call_bridge(client, token, name, args)
+                try:
+                    result = _call_bridge(client, token, name, args)
+                except Exception as exc:
+                    result = {
+                        "content": [{"type": "text", "text": f"internal tool error: {type(exc).__name__}"}],
+                        "isError": True,
+                    }
                 _send({"jsonrpc": "2.0", "id": req_id, "result": result})
             else:
                 _send({

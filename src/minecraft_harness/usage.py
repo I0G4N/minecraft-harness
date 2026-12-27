@@ -92,21 +92,66 @@ def normalize_usage(raw):
     visible_output = out - reasoning if out is not None and reasoning is not None and reasoning_included is True else out if reasoning_included is False else None
     input_total = inp + cached if inp is not None and cached is not None and cache_included is False else inp if cache_included is not False and not (cached is not None and cache_included is None) else None
     output_total = out + reasoning if out is not None and reasoning is not None and reasoning_included is False else out if reasoning_included is not False and not (reasoning is not None and reasoning_included is None) else None
-    cache_creation=token(raw.get('cache_creation_input_tokens'))
-    if (not normalized and 'cache_creation_input_tokens' in raw and cache_creation!=0) or raw.get('unsupported_cache_creation'):
+    cache_creation = token(raw.get('cache_creation_input_tokens'))
+    cache_write_present = False
+    cache_write_invalid = False
+    cache_write_nonzero = False
+    raw_cache_write_details = input_details.get('cache_write_tokens_details') if not normalized else raw.get('cache_write_tokens_details')
+    cache_write_details = None
+    if isinstance(raw_cache_write_details, dict):
+        sanitized_details = {}
+        for k, v in raw_cache_write_details.items():
+            if not isinstance(k, str):
+                continue
+            tv = token(v)
+            if tv is None:
+                cache_write_invalid = True
+            else:
+                sanitized_details[k] = tv
+                if tv != 0:
+                    cache_write_nonzero = True
+        cache_write_details = sanitized_details
+    elif raw_cache_write_details is not None:
+        cache_write_invalid = True
+    if not normalized:
+        top_cc_present = 'cache_creation_input_tokens' in raw
+        top_cc = token(raw.get('cache_creation_input_tokens')) if top_cc_present else None
+        detail_cw_present = 'cache_write_tokens' in input_details
+        detail_cw = token(input_details.get('cache_write_tokens')) if detail_cw_present else None
+        cache_write_present = top_cc_present or detail_cw_present
+        if top_cc_present and top_cc is None:
+            cache_write_invalid = True
+        if detail_cw_present and detail_cw is None:
+            cache_write_invalid = True
+        if top_cc_present and detail_cw_present and top_cc is not None and detail_cw is not None and top_cc != detail_cw:
+            cache_write_invalid = True
+            if 'cache_creation_alias_conflict' not in warnings:
+                warnings.append('cache_creation_alias_conflict')
+        if top_cc is not None:
+            cache_creation = top_cc
+        elif detail_cw is not None:
+            cache_creation = detail_cw
+        if cache_creation is not None and cache_creation != 0:
+            cache_write_nonzero = True
+    if (not normalized and (cache_write_nonzero or cache_write_invalid or (cache_write_present and cache_creation is None))) or raw.get('unsupported_cache_creation'):
         # Cache writes can have a separate price and provider-specific total
         # semantics. Never silently price them as ordinary/cache-read input.
+        # Zero cache_write_tokens / cache_creation_input_tokens carries no
+        # write charge and leaves valid totals intact.
         input_total=noncached=None
         if 'cache_creation_semantics_unknown' not in warnings: warnings.append('cache_creation_semantics_unknown')
     cost = raw.get('cost_usd')
     cost = cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0 else None
-    return {'usage_version': USAGE_VERSION, 'input_tokens': input_total, 'output_tokens': output_total,
-            'reported_input_tokens': inp, 'reported_output_tokens': out,
-            'cached_input_tokens': cached, 'noncached_input_tokens': noncached,
-            'cache_creation_input_tokens':cache_creation,'unsupported_cache_creation':input_total is None and 'cache_creation_semantics_unknown' in warnings,
-            'reasoning_tokens': reasoning, 'visible_output_tokens': visible_output,
-            'cached_input_included': cache_included, 'reasoning_included_in_output': reasoning_included,
-            'total_tokens': _first(raw, 'total_tokens'), 'cost_usd': cost, 'warnings': warnings}
+    result = {'usage_version': USAGE_VERSION, 'input_tokens': input_total, 'output_tokens': output_total,
+              'reported_input_tokens': inp, 'reported_output_tokens': out,
+              'cached_input_tokens': cached, 'noncached_input_tokens': noncached,
+              'cache_creation_input_tokens':cache_creation,'unsupported_cache_creation':input_total is None and 'cache_creation_semantics_unknown' in warnings,
+              'reasoning_tokens': reasoning, 'visible_output_tokens': visible_output,
+              'cached_input_included': cache_included, 'reasoning_included_in_output': reasoning_included,
+              'total_tokens': _first(raw, 'total_tokens'), 'cost_usd': cost, 'warnings': warnings}
+    if cache_write_details is not None:
+        result['cache_write_tokens_details'] = cache_write_details
+    return result
 
 
 def estimate_cost(raw, rates):

@@ -24,14 +24,22 @@ from typing import Any
 
 from .agents.prompts import observer_prompt, paper_observer_prompt
 from .codex_runner import (
+    CODEX_STATE_GUARD_INTERVAL_S,
+    CODEX_THREAD_RESUME_TIMEOUT_S,
     CODEX_THREAD_TIMEOUT_S,
     DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
+    DEFAULT_CODEX_RESTART_LIMIT,
+    DEFAULT_CODEX_STATE_MAX_BYTES,
     CodexAppServerClient,
     CodexRunnerError,
+    _CompactionTracker,
     _codex_reasoning_effort,
+    _extract_program_timeout_ms,
+    _is_tool_item_error,
     _load_spec_dict,
     _project_tool_item,
     _sha256_text,
+    apply_codex_state_retention,
     codex_child_env,
     prepare_codex_home,
 )
@@ -43,6 +51,8 @@ from .pi_observer_bridge import (
 )
 from .pi_observer_runner import (
     MISSING_REPORT_NUDGE_PROMPT,
+    PI_OBSERVER_NUDGE_TOOL_LIMIT,
+    PI_OBSERVER_POST_REPORT_TOOL_LIMIT,
     _load_cursors,
     _save_cursors,
 )
@@ -98,6 +108,8 @@ class CodexObserverSpec:
     team_memory_root: Path | None = None
     shared_memory: bool = False
     web_enabled: bool = False
+    pi_session_max_bytes: int = DEFAULT_CODEX_STATE_MAX_BYTES
+    pi_session_rotation_limit: int = 3
 
 
 def load_spec(environment: PiEnvironment) -> CodexObserverSpec:
@@ -145,6 +157,8 @@ def load_spec(environment: PiEnvironment) -> CodexObserverSpec:
         team_memory_root=_absolute_path(team_raw, "team_memory_root") if isinstance(team_raw, str) and team_raw.strip() else None,
         shared_memory=bool(data.get("shared_memory", False)),
         web_enabled=bool(data.get("web_enabled", False)),
+        pi_session_max_bytes=max(1024, int(data.get("pi_session_max_bytes", DEFAULT_CODEX_STATE_MAX_BYTES))),
+        pi_session_rotation_limit=max(0, int(data.get("pi_session_rotation_limit", 3))),
     )
 
 
@@ -251,8 +265,25 @@ def _prepare(
         team_readonly=True,
     )
 
+    def _record_budget_event(payload: dict[str, Any]) -> None:
+        event_kind = str(payload.get("event", "pi_artifact_retention"))
+        body = {key: value for key, value in payload.items() if key != "event"}
+        try:
+            rpc_client.call_sync(
+                "recorder.append",
+                {
+                    "kind": event_kind,
+                    "payload": {"runtime": "codex-observer", **body},
+                    "kwargs": {"actor_id": spec.agent_id},
+                },
+            )
+        except Exception:
+            pass
+
     artifact_budget = ArtifactBudget(
         max_bytes=spec.pi_artifact_max_bytes,
+        event=_record_budget_event,
+        state_path=spec.state_root / "pi-artifact-budget.json",
         rpc_client=rpc_client,
         agent_id=spec.agent_id,
     )
@@ -272,7 +303,7 @@ def _prepare(
     proxy_v1_url = proxy.start()
     proxy_base = proxy_v1_url.rsplit("/v1", 1)[0] + "/backend-api/codex"
 
-    ipc_sock = make_pi_ipc_socket_path(spec.state_root, "obs")
+    ipc_sock = make_pi_ipc_socket_path("obs", fallback_dir=spec.state_root)
     bridge = PiObserverBridge(
         rpc_client,
         agent_id=spec.agent_id,
@@ -334,7 +365,7 @@ def _prepare(
         codex_home=codex_home,
         home_dir=home_dir,
         tmp_dir=tmp_dir,
-        cursor_path=spec.state_root / "observer_cursor.json",
+        cursor_path=spec.state_root / "observer-cursor.json",
         log_path=spec.state_root / "codex-observer-app-server.log",
         system_prompt=system_prompt,
         prompt_sha256=prompt_sha256,
@@ -351,7 +382,11 @@ async def _run_prepared(
     early_stop: threading.Event,
     real_stdout: Any,
 ) -> int:
-    event_cursor, read_cursor = _load_cursors(prepared.cursor_path)
+    cursor_load_path = prepared.cursor_path
+    legacy_cursor_path = prepared.spec.state_root / "observer_cursor.json"
+    if not cursor_load_path.exists() and legacy_cursor_path.exists():
+        cursor_load_path = legacy_cursor_path
+    event_cursor, read_cursor = _load_cursors(cursor_load_path)
     state: dict[str, Any] = {
         "status": "running",
         "turns": 0,
@@ -360,9 +395,13 @@ async def _run_prepared(
         "reports": 0,
         "event_cursor": event_cursor,
         "read_cursor": read_cursor,
+        "pending_new_events": 0,
         "review_tool_calls": 0,
+        "post_report_tool_calls": 0,
         "review_report_landed": False,
         "review_records_read_count": 0,
+        "review_cap_aborted": False,
+        "nudged_this_review": False,
         "stop_requested": False,
         "budget_stopped": False,
         "signal_stopped": False,
@@ -395,22 +434,29 @@ async def _run_prepared(
         tmp_dir=prepared.tmp_dir,
         codex_package_dir=prepared.spec.codex_package_dir,
         proxy_key=prepared.proxy_key,
+        program_timeout_ms=_extract_program_timeout_ms(prepared.spec.agent_config),
     )
 
     turn_done_event = asyncio.Event()
     last_turn_result: dict[str, Any] = {}
     current_thread_id: str | None = None
     current_turn_id: str | None = None
+    compaction = _CompactionTracker()
+    alerted_state_thresholds: set[float] = set()
+    next_state_guard = time.monotonic() + CODEX_STATE_GUARD_INTERVAL_S
     app_ref: dict[str, CodexAppServerClient | None] = {"app": None}
 
     def _interrupt_active() -> None:
-        app = app_ref.get("app")
-        if app is not None and current_thread_id and current_turn_id:
-            asyncio.create_task(app.request(
-                "turn/interrupt",
-                {"threadId": current_thread_id, "turnId": current_turn_id},
-                timeout_s=PI_ABORT_GRACE_SECONDS,
-            ))
+        app_obj = app_ref.get("app")
+        if app_obj is not None and not app_obj.is_closed and current_thread_id and current_turn_id:
+            app_obj._track_task(
+                app_obj.request(
+                    "turn/interrupt",
+                    {"threadId": current_thread_id, "turnId": current_turn_id},
+                    timeout_s=PI_ABORT_GRACE_SECONDS,
+                ),
+                name="codex-observer-interrupt",
+            )
 
     def on_notification(method: str, params: dict[str, Any]) -> None:
         nonlocal current_turn_id
@@ -432,27 +478,29 @@ async def _run_prepared(
                 return
             itype = item.get("type")
             if itype == "contextCompaction":
-                prepared.append_event("context_compacted", {
-                    "runtime": "codex-observer",
-                    "thread_id": params.get("threadId"),
-                })
+                if compaction.record_item_compaction(item):
+                    prepared.append_event("context_compacted", {
+                        "runtime": "codex-observer",
+                        "item_id": item.get("id"),
+                        "thread_id": params.get("threadId"),
+                        "status": item.get("status"),
+                    })
                 return
             if itype not in {
                 "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
             }:
                 return
+            already_reported = bool(state.get("review_report_landed"))
             state["review_tool_calls"] = int(state.get("review_tool_calls", 0)) + 1
+            if already_reported:
+                state["post_report_tool_calls"] = int(state.get("post_report_tool_calls", 0)) + 1
             tool_name, meta, out_text = _project_tool_item(item)
             out_ref = (
                 prepared.put_artifact_text(out_text[:MAX_TOOL_RESULT_ARTIFACT_BYTES], kind="tool_result")
                 if out_text
                 else None
             )
-            is_error = bool(
-                item.get("status") == "failed"
-                or (itype == "commandExecution" and item.get("exitCode") not in (None, 0))
-                or (itype == "mcpToolCall" and item.get("error") is not None)
-            )
+            is_error = _is_tool_item_error(item)
             prepared.append_event("tool_result", {
                 "runtime": "codex-observer",
                 "tool": tool_name,
@@ -475,23 +523,53 @@ async def _run_prepared(
                                 if isinstance(txt, str):
                                     parsed = json.loads(txt)
                                     if isinstance(parsed, dict):
-                                        if isinstance(parsed.get("next_cursor"), int):
-                                            state["read_cursor"] = max(int(state["read_cursor"]), parsed["next_cursor"])
-                                        if isinstance(parsed.get("latest_event_seq"), int):
-                                            state["event_cursor"] = max(int(state["event_cursor"]), parsed["latest_event_seq"])
+                                        next_cursor = parsed.get("next_cursor")
+                                        if type(next_cursor) is int:
+                                            cur_read = int(state["read_cursor"])
+                                            cur_event = int(state["event_cursor"])
+                                            new_read = max(cur_read, next_cursor)
+                                            new_event = max(cur_event, next_cursor)
+                                            if new_read != cur_read or new_event != cur_event:
+                                                state["read_cursor"] = new_read
+                                                state["event_cursor"] = new_event
+                                                _save_cursors(prepared.cursor_path, new_event, new_read)
                                         ev_list = parsed.get("events")
                                         if isinstance(ev_list, list):
                                             state["review_records_read_count"] += len(ev_list)
-                                        _save_cursors(prepared.cursor_path, int(state["event_cursor"]), int(state["read_cursor"]))
                     except Exception:
                         pass
-            if state["review_tool_calls"] >= prepared.spec.max_review_tool_calls:
-                _interrupt_active()
+            if not state.get("review_cap_aborted"):
+                report_now = bool(state.get("review_report_landed"))
+                tool_calls = int(state.get("review_tool_calls", 0))
+                post_calls = int(state.get("post_report_tool_calls", 0))
+                nudged = bool(state.get("nudged_this_review"))
+                cap_reason = None
+                if report_now and post_calls >= PI_OBSERVER_POST_REPORT_TOOL_LIMIT:
+                    cap_reason = "post_report_tool_cap"
+                elif not report_now:
+                    limit = (
+                        PI_OBSERVER_NUDGE_TOOL_LIMIT
+                        if nudged
+                        else prepared.spec.max_review_tool_calls
+                    )
+                    if tool_calls >= limit:
+                        cap_reason = "nudge_tool_cap" if nudged else "max_review_tool_calls"
+                if cap_reason is not None:
+                    state["review_cap_aborted"] = True
+                    prepared.append_event("observer_review_bounded", {
+                        "runtime": "codex-observer",
+                        "review": int(state.get("reviews", 0)) + 1,
+                        "reason": cap_reason,
+                        "tool_calls": tool_calls,
+                        "post_report_tool_calls": post_calls,
+                    })
+                    _interrupt_active()
         elif method == "thread/compacted":
-            prepared.append_event("context_compacted", {
-                "runtime": "codex-observer",
-                "thread_id": params.get("threadId"),
-            })
+            if compaction.record_thread_compacted():
+                prepared.append_event("context_compacted", {
+                    "runtime": "codex-observer",
+                    "thread_id": params.get("threadId"),
+                })
         elif method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             last_turn_result.clear()
@@ -501,13 +579,21 @@ async def _run_prepared(
                 current_turn_id = tid_val
             turn_done_event.set()
 
-    app = CodexAppServerClient(
-        [str(codex_bin), "app-server"],
-        cwd=prepared.spec.workspace_root,
-        env=child_env,
-        log_path=prepared.log_path,
-        on_notification=on_notification,
-    )
+    def _on_app_spawn(pid: int) -> None:
+        state["pi_pid"] = pid
+        prepared.bridge.set_allowed_peer_pid(pid)
+
+    def _make_app() -> CodexAppServerClient:
+        return CodexAppServerClient(
+            [str(codex_bin), "app-server"],
+            cwd=prepared.spec.workspace_root,
+            env=child_env,
+            log_path=prepared.log_path,
+            on_notification=on_notification,
+            on_spawn=_on_app_spawn,
+        )
+
+    app = _make_app()
     app_ref["app"] = app
 
     heartbeat_task: asyncio.Task[None] | None = None
@@ -535,6 +621,15 @@ async def _run_prepared(
                 stop_event.set()
                 return
 
+    max_failures = int(prepared.spec.agent_config.get("max_model_failures") or 20)
+    retry_base = float(prepared.spec.agent_config.get("retry_base_s") or 2.0)
+    retry_max = float(prepared.spec.agent_config.get("retry_max_s") or 60.0)
+    max_app_restarts = max(
+        0,
+        int(prepared.spec.agent_config.get("max_codex_restarts") or DEFAULT_CODEX_RESTART_LIMIT),
+    )
+    app_restarts = 0
+
     async def _start_thread() -> str:
         res = await app.request(
             "thread/start",
@@ -553,10 +648,202 @@ async def _run_prepared(
             raise CodexObserverError("observer thread/start returned no thread id")
         return tid
 
+    async def _resume_or_start_thread(saved_tid: str | None) -> str:
+        if saved_tid and not prepared.spec.fresh_session_per_review and not app.is_closed:
+            try:
+                res = await app.request(
+                    "thread/resume",
+                    {
+                        "threadId": saved_tid,
+                        "model": prepared.model_id,
+                        "modelProvider": "harness",
+                        "cwd": str(prepared.spec.workspace_root),
+                        "approvalPolicy": "never",
+                        "sandbox": "danger-full-access",
+                        "developerInstructions": prepared.system_prompt,
+                    },
+                    timeout_s=CODEX_THREAD_RESUME_TIMEOUT_S,
+                )
+                tid = (res.get("thread") or {}).get("id") or saved_tid
+                return str(tid)
+            except Exception as exc:
+                prepared.append_event("codex_thread_resume_failed", {
+                    "runtime": "codex-observer",
+                    "thread_id": saved_tid,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:300],
+                    "fallback": "thread/start",
+                })
+        return await _start_thread()
+
+    async def _restart_app(saved_tid: str | None, cause: str) -> tuple[str | None, dict[str, Any] | None]:
+        nonlocal app, app_restarts
+        if prepared.proxy.fatal_upstream_error:
+            return None, {
+                "agent_id": prepared.spec.agent_id,
+                "status": "model_failed",
+                "reason": "codex_observer_fatal_upstream_error",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "runtime": "codex-observer",
+            }
+        prev_exit_code = app.exit_code
+        prev_exit_reason = app.last_exit_reason or cause
+        app_ref["app"] = None
+        await app.stop()
+        app_restarts += 1
+        if app_restarts > max_app_restarts:
+            prepared.append_event("codex_app_restarted", {
+                "runtime": "codex-observer",
+                "restart": app_restarts,
+                "max_restarts": max_app_restarts,
+                "exit_code": prev_exit_code,
+                "exit_reason": prev_exit_reason,
+                "status": "exhausted",
+            })
+            return None, {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "codex_observer_restart_exhausted",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "runtime": "codex-observer",
+            }
+        delay = min(30.0, 1.0 * (2 ** min(app_restarts - 1, 4)))
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            return None, None
+        except asyncio.TimeoutError:
+            pass
+        app = _make_app()
+        app_ref["app"] = app
+        try:
+            await app.start()
+            new_tid = await _resume_or_start_thread(saved_tid)
+        except Exception as exc:
+            prepared.append_event("codex_app_restarted", {
+                "runtime": "codex-observer",
+                "restart": app_restarts,
+                "max_restarts": max_app_restarts,
+                "exit_code": prev_exit_code,
+                "exit_reason": prev_exit_reason,
+                "status": "failed",
+                "error": type(exc).__name__,
+            })
+            return None, {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "codex_observer_restart_failed",
+                "error": type(exc).__name__,
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "runtime": "codex-observer",
+            }
+        prepared.append_event("codex_app_restarted", {
+            "runtime": "codex-observer",
+            "restart": app_restarts,
+            "max_restarts": max_app_restarts,
+            "exit_code": prev_exit_code,
+            "exit_reason": prev_exit_reason,
+            "thread_id": new_tid,
+            "status": "ok",
+        })
+        return new_tid, None
+
+    async def _check_circuit_breakers() -> dict[str, Any] | None:
+        if prepared.proxy.denials > 0:
+            return {
+                "agent_id": prepared.spec.agent_id,
+                "status": "budget_exhausted",
+                "reason": "budget_denied",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "budget_denials": prepared.proxy.denials,
+                "runtime": "codex-observer",
+            }
+        if (
+            prepared.proxy.fatal_upstream_error
+            or prepared.proxy.consecutive_upstream_errors >= max_failures
+        ):
+            prepared.append_event("agent_error", {
+                "runtime": "codex-observer",
+                "error": "codex_observer_upstream_errors",
+                "upstream_errors": prepared.proxy.upstream_errors,
+                "last_upstream_status": prepared.proxy.last_upstream_status,
+                "fatal": bool(prepared.proxy.fatal_upstream_error),
+            })
+            return {
+                "agent_id": prepared.spec.agent_id,
+                "status": "model_failed",
+                "reason": "codex_observer_upstream_errors",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "upstream_errors": prepared.proxy.upstream_errors,
+                "runtime": "codex-observer",
+            }
+        raw_cpe = getattr(prepared.proxy, "consecutive_proxy_errors", 0)
+        consecutive_proxy_errors = raw_cpe if type(raw_cpe) is int else 0
+        if consecutive_proxy_errors >= max_failures:
+            prepared.append_event("agent_error", {
+                "runtime": "codex-observer",
+                "error": "codex_observer_proxy_errors",
+                "proxy_errors": int(getattr(prepared.proxy, "proxy_errors", 0) or 0),
+                "consecutive_proxy_errors": consecutive_proxy_errors,
+                "last_proxy_error": getattr(prepared.proxy, "last_proxy_error", None),
+            })
+            return {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "codex_observer_proxy_errors",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "runtime": "codex-observer",
+            }
+        if (
+            compaction.consecutive_failed_compactions >= max_failures
+            or compaction.consecutive_compaction_turns >= max_failures
+        ):
+            prepared.append_event("agent_error", {
+                "runtime": "codex-observer",
+                "error": "codex_observer_compaction_loop",
+                "consecutive_failed_compactions": compaction.consecutive_failed_compactions,
+                "consecutive_compaction_turns": compaction.consecutive_compaction_turns,
+            })
+            return {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "codex_observer_compaction_loop",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "runtime": "codex-observer",
+            }
+        raw_cue = getattr(prepared.proxy, "consecutive_upstream_errors", 0)
+        consecutive_upstream_errors = raw_cue if type(raw_cue) is int else 0
+        fault_streak = max(
+            consecutive_proxy_errors,
+            consecutive_upstream_errors,
+            compaction.consecutive_failed_compactions,
+        )
+        if fault_streak > 0:
+            delay = min(15.0, 0.5 * (2 ** min(fault_streak - 1, 5)))
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+        return None
+
     async def _run_turn(thread_id: str, prompt: str) -> str:
         nonlocal current_turn_id
         turn_done_event.clear()
         last_turn_result.clear()
+        compaction.begin_turn()
         res = await app.request(
             "turn/start",
             {
@@ -570,8 +857,9 @@ async def _run_prepared(
         current_turn_id = turn_obj.get("id")
         stop_wait = asyncio.create_task(stop_event.wait())
         turn_wait = asyncio.create_task(turn_done_event.wait())
+        app_closed_wait = asyncio.create_task(app.closed_event.wait())
         _done, pending = await asyncio.wait(
-            {stop_wait, turn_wait},
+            {stop_wait, turn_wait, app_closed_wait},
             return_when=asyncio.FIRST_COMPLETED,
         )
         for t in pending:
@@ -580,10 +868,13 @@ async def _run_prepared(
         if stop_event.is_set() and not turn_done_event.is_set():
             _interrupt_active()
             return "interrupted"
+        if not turn_done_event.is_set() and app.closed_event.is_set():
+            return "app_closed"
         state["turns"] = int(state.get("turns", 0)) + 1
         state["rounds"] = state["turns"]
         status = str(last_turn_result.get("status") or "completed")
         err = last_turn_result.get("error")
+        compaction.end_turn(status)
         prepared.append_event("agent_turn", {
             "runtime": "codex-observer",
             "turn": state["turns"],
@@ -596,20 +887,27 @@ async def _run_prepared(
 
     try:
         await app.start()
-        state["pi_pid"] = app.pid
-        prepared.bridge.set_allowed_peer_pid(app.pid)
         heartbeat_task = asyncio.create_task(
             _heartbeat_loop(
                 prepared.client,
                 state,
                 prepared.spec.heartbeat_s,
                 artifact_budget=prepared.artifact_budget,
+                runtime="codex-observer",
             ),
             name="codex-observer-heartbeat",
         )
         budget_task = asyncio.create_task(_budget_watch(), name="codex-observer-budget")
 
         current_thread_id = await _start_thread()
+        apply_codex_state_retention(
+            prepared.codex_home,
+            max_bytes=prepared.spec.pi_session_max_bytes,
+            active_thread_id=current_thread_id,
+            is_observer=True,
+            event_fn=prepared.append_event,
+            alerted_thresholds=alerted_state_thresholds,
+        )
         prepared.append_event("agent_started", {
             "runtime": "codex-observer",
             "model": prepared.model_id,
@@ -617,10 +915,64 @@ async def _run_prepared(
             "thread_id": current_thread_id,
         })
 
-        max_failures = int(prepared.spec.agent_config.get("max_model_failures") or 20)
         failures = 0
 
+        async def _ensure_thread_for_review() -> tuple[bool, dict[str, Any] | None]:
+            nonlocal current_thread_id, failures
+            for _attempt in range(max_failures + 1):
+                if stop_event.is_set():
+                    return False, None
+                if app.is_closed:
+                    new_tid, restart_err = await _restart_app(current_thread_id, "closed_before_review")
+                    if restart_err is not None:
+                        return False, restart_err
+                    if stop_event.is_set() or new_tid is None:
+                        return False, None
+                    current_thread_id = new_tid
+                    return True, None
+                try:
+                    current_thread_id = await _start_thread()
+                    return True, None
+                except Exception as exc:
+                    if app.is_closed:
+                        continue
+                    failures += 1
+                    prepared.append_event("observer_review_session_reset_failed", {
+                        "runtime": "codex-observer",
+                        "review": int(state["reviews"]) + 1,
+                        "error": type(exc).__name__,
+                    })
+                    if prepared.proxy.fatal_upstream_error or failures > max_failures:
+                        return False, {
+                            "agent_id": prepared.spec.agent_id,
+                            "status": "infra_failed",
+                            "reason": "codex_observer_thread_start_failed",
+                            "error": type(exc).__name__,
+                            "turns": state["turns"],
+                            "reviews": state["reviews"],
+                            "reports": state["reports"],
+                            "runtime": "codex-observer",
+                        }
+                    delay = min(retry_max, retry_base * (2 ** min(failures - 1, 6)))
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
+            return False, None
+
         while state["reviews"] < prepared.spec.max_reviews and not stop_event.is_set():
+            now_mono = time.monotonic()
+            if now_mono >= next_state_guard:
+                next_state_guard = now_mono + CODEX_STATE_GUARD_INTERVAL_S
+                apply_codex_state_retention(
+                    prepared.codex_home,
+                    max_bytes=prepared.spec.pi_session_max_bytes,
+                    active_thread_id=current_thread_id,
+                    is_observer=True,
+                    event_fn=prepared.append_event,
+                    alerted_thresholds=alerted_state_thresholds,
+                )
+
             if state["reviews"] > 0:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=prepared.spec.interval_s)
@@ -637,20 +989,38 @@ async def _run_prepared(
                     if isinstance(peek, dict) and type(peek.get("new_events_count")) is int:
                         if peek["new_events_count"] <= 0:
                             continue
+                        state["pending_new_events"] = int(state.get("pending_new_events", 0)) + peek["new_events_count"]
                 except Exception:
                     pass
 
                 if prepared.spec.fresh_session_per_review:
-                    current_thread_id = await _start_thread()
+                    ok, start_err = await _ensure_thread_for_review()
+                    if start_err is not None:
+                        return_value = start_err
+                        break
+                    if not ok or stop_event.is_set():
+                        break
                     prepared.append_event("observer_review_session_reset", {
                         "runtime": "codex-observer",
                         "review": int(state["reviews"]) + 1,
                         "read_cursor": int(state["read_cursor"]),
                     })
 
+            if app.is_closed:
+                new_tid, restart_err = await _restart_app(current_thread_id, "closed_before_turn")
+                if restart_err is not None:
+                    return_value = restart_err
+                    break
+                if stop_event.is_set() or new_tid is None:
+                    break
+                current_thread_id = new_tid
+
             state["review_tool_calls"] = 0
+            state["post_report_tool_calls"] = 0
             state["review_report_landed"] = False
             state["review_records_read_count"] = 0
+            state["review_cap_aborted"] = False
+            state["nudged_this_review"] = False
             is_first = state["reviews"] == 0
             prompt = _review_prompt(
                 int(state["read_cursor"]),
@@ -661,6 +1031,15 @@ async def _run_prepared(
             try:
                 status = await _run_turn(current_thread_id, prompt)
             except Exception as exc:
+                if app.is_closed:
+                    new_tid, restart_err = await _restart_app(current_thread_id, "closed_on_turn_start")
+                    if restart_err is not None:
+                        return_value = restart_err
+                        break
+                    if stop_event.is_set() or new_tid is None:
+                        break
+                    current_thread_id = new_tid
+                    continue
                 failures += 1
                 if prepared.proxy.fatal_upstream_error or failures > max_failures:
                     return_value = {
@@ -674,9 +1053,31 @@ async def _run_prepared(
                         "runtime": "codex-observer",
                     }
                     break
+                delay = min(retry_max, retry_base * (2 ** min(failures - 1, 6)))
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
                 continue
             if stop_event.is_set() or status == "interrupted":
                 break
+            if status == "app_closed":
+                new_tid, restart_err = await _restart_app(current_thread_id, "app_exited_mid_turn")
+                if restart_err is not None:
+                    return_value = restart_err
+                    break
+                if stop_event.is_set() or new_tid is None:
+                    break
+                current_thread_id = new_tid
+                continue
+
+            breaker_err = await _check_circuit_breakers()
+            if breaker_err is not None:
+                return_value = breaker_err
+                break
+            if stop_event.is_set():
+                break
+
             if status == "failed":
                 failures += 1
                 if prepared.proxy.fatal_upstream_error or failures > max_failures:
@@ -690,23 +1091,96 @@ async def _run_prepared(
                         "runtime": "codex-observer",
                     }
                     break
+                delay = min(retry_max, retry_base * (2 ** min(failures - 1, 6)))
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
             else:
                 failures = 0
 
-            if (
-                not state["review_report_landed"]
-                and not stop_event.is_set()
-                and state["review_records_read_count"] > 0
-            ):
-                prepared.append_event("observer_review_missing_report", {
-                    "runtime": "codex-observer",
-                    "review": int(state["reviews"]) + 1,
-                    "through_cursor": int(state["event_cursor"]),
-                })
-                try:
-                    await _run_turn(current_thread_id, MISSING_REPORT_NUDGE_PROMPT)
-                except Exception:
-                    pass
+            if not state["review_report_landed"] and not stop_event.is_set():
+                has_new_evidence = (
+                    int(state.get("review_records_read_count", 0)) > 0
+                    or int(state.get("pending_new_events", 0)) > 0
+                )
+                if not has_new_evidence:
+                    try:
+                        peek = await prepared.client.call(
+                            "observer.peek_updates",
+                            {"after": int(state["event_cursor"]), "limit": 1000},
+                            timeout_s=30.0,
+                        )
+                        if isinstance(peek, dict) and type(peek.get("new_events_count")) is int:
+                            has_new_evidence = peek["new_events_count"] > 0
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                if has_new_evidence:
+                    prepared.append_event("observer_review_missing_report", {
+                        "runtime": "codex-observer",
+                        "review": int(state["reviews"]) + 1,
+                        "through_cursor": int(state["event_cursor"]),
+                    })
+                    state["nudged_this_review"] = True
+                    state["review_tool_calls"] = 0
+                    state["post_report_tool_calls"] = 0
+                    state["review_cap_aborted"] = False
+                    try:
+                        nudge_status = await _run_turn(current_thread_id, MISSING_REPORT_NUDGE_PROMPT)
+                    except Exception as exc:
+                        failures += 1
+                        if prepared.proxy.fatal_upstream_error or failures > max_failures:
+                            return_value = {
+                                "agent_id": prepared.spec.agent_id,
+                                "status": "infra_failed",
+                                "reason": "codex_observer_nudge_error",
+                                "error": type(exc).__name__,
+                                "turns": state["turns"],
+                                "reviews": state["reviews"],
+                                "reports": state["reports"],
+                                "runtime": "codex-observer",
+                            }
+                            break
+                        delay = min(retry_max, retry_base * (2 ** min(failures - 1, 6)))
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                        except asyncio.TimeoutError:
+                            pass
+                        nudge_status = "failed"
+                    if stop_event.is_set() or nudge_status == "interrupted":
+                        break
+                    if nudge_status == "app_closed":
+                        new_tid, restart_err = await _restart_app(current_thread_id, "app_exited_mid_nudge")
+                        if restart_err is not None:
+                            return_value = restart_err
+                            break
+                        if stop_event.is_set() or new_tid is None:
+                            break
+                        current_thread_id = new_tid
+                    else:
+                        breaker_err = await _check_circuit_breakers()
+                        if breaker_err is not None:
+                            return_value = breaker_err
+                            break
+                        if nudge_status == "failed":
+                            failures += 1
+                            if prepared.proxy.fatal_upstream_error or failures > max_failures:
+                                return_value = {
+                                    "agent_id": prepared.spec.agent_id,
+                                    "status": "model_failed",
+                                    "reason": "codex_observer_nudge_failed",
+                                    "turns": state["turns"],
+                                    "reviews": state["reviews"],
+                                    "reports": state["reports"],
+                                    "runtime": "codex-observer",
+                                }
+                                break
+                        else:
+                            failures = 0
+
+            state["pending_new_events"] = 0
             state["reviews"] = int(state.get("reviews", 0)) + 1
 
         if stop_event.is_set():
@@ -714,6 +1188,26 @@ async def _run_prepared(
             return_value["turns"] = state["turns"]
             return_value["reviews"] = state["reviews"]
             return_value["reports"] = state["reports"]
+        elif return_value.get("status") == "stopped" and state["reviews"] >= prepared.spec.max_reviews:
+            return_value = {
+                "agent_id": prepared.spec.agent_id,
+                "status": "turns_exhausted",
+                "reason": "max_reviews",
+                "turns": state["turns"],
+                "reviews": state["reviews"],
+                "reports": state["reports"],
+                "runtime": "codex-observer",
+            }
+
+        return_value.setdefault("event_cursor", int(state["event_cursor"]))
+        return_value.setdefault("read_cursor", int(state["read_cursor"]))
+        snapshot = prepared.artifact_budget.snapshot()
+        return_value.setdefault("artifact_bytes", snapshot["used_bytes"])
+        return_value.setdefault("artifact_limit_bytes", snapshot["limit_bytes"])
+        return_value.setdefault("artifact_retained_count", snapshot["retained_count"])
+        return_value.setdefault("artifact_metadata_bytes", snapshot["metadata_bytes"])
+        return_value.setdefault("artifact_pressure", bool(snapshot["pressure_recorded"]))
+        return_value.setdefault("artifact_budget_state", snapshot["state"])
 
         prepared.append_event("agent_stopped", {
             "runtime": "codex-observer",
@@ -731,6 +1225,10 @@ async def _run_prepared(
         )
         return 0
     finally:
+        try:
+            _save_cursors(prepared.cursor_path, int(state["event_cursor"]), int(state["read_cursor"]))
+        except Exception:
+            pass
         for task in (heartbeat_task, budget_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -745,6 +1243,8 @@ def main(argv: list[str] | None = None) -> int:
     """Process entry point: ``python -m minecraft_harness.codex_observer_runner``."""
     _ = argv
     real_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+    # Only the final JSON fallback may ever reach stdout.
+    sys.stdout = sys.stderr
     rpc_client: RpcClient | None = None
     prepared: PreparedCodexObserver | None = None
     early_stop = threading.Event()

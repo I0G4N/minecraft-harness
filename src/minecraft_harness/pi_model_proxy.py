@@ -51,7 +51,13 @@ UNKNOWN_USAGE = {"prompt_tokens": None, "completion_tokens": None, "total_tokens
 # A provider that returns an HTTP error before producing a completion has not
 # generated billable output. Settle zero (rather than the admission-time
 # worst-case reservation) so a retry loop cannot drain the budget as "unknown".
-ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+ZERO_USAGE = {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+    "prompt_tokens_details": {"cached_tokens": 0},
+    "completion_tokens_details": {"reasoning_tokens": 0},
+}
 # The pause gate can stay closed for hours. A proxy handler that waits forever
 # keeps a disconnected Pi request alive and can spend a model call after resume;
 # bound the wait and abort the attempt instead.
@@ -185,6 +191,66 @@ _CODEX_FORWARDED_HEADERS = frozenset({
 })
 MODEL_FORWARDER_MAX_REQUEST_BYTES = 4_000_000
 MODEL_FORWARDER_MAX_RESPONSE_BYTES = 2_000_000
+CODEX_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+CODEX_MAX_RESPONSE_BYTES_CEILING = 64 * 1024 * 1024
+
+_FATAL_RESPONSE_ERROR_CODES = frozenset({
+    "invalid_api_key",
+    "authentication_error",
+    "invalid_authentication",
+    "model_not_found",
+    "insufficient_permissions",
+    "permission_denied",
+    "account_deactivated",
+    "refresh_token_reused",
+    "invalid_grant",
+})
+
+
+def _read_http_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> tuple[bytes | None, int]:
+    """Read a bounded POST request body supporting Content-Length and chunked encoding."""
+    transfer_encoding = str(handler.headers.get("transfer-encoding", "")).lower()
+    if "chunked" in transfer_encoding:
+        buf = bytearray()
+        while True:
+            size_line = handler.rfile.readline(4096)
+            if not size_line:
+                return None, 400
+            token = size_line.split(b";", 1)[0].strip()
+            try:
+                chunk_len = int(token, 16)
+            except ValueError:
+                return None, 400
+            if chunk_len < 0:
+                return None, 400
+            if chunk_len == 0:
+                # Consume optional trailer headers until empty line.
+                for _ in range(64):
+                    trailer = handler.rfile.readline(4096)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                if not buf:
+                    return None, 413
+                return bytes(buf), 200
+            if len(buf) + chunk_len > max_bytes:
+                return None, 413
+            data = handler.rfile.read(chunk_len)
+            if len(data) != chunk_len:
+                return None, 400
+            buf.extend(data)
+            crlf = handler.rfile.readline(4)
+            if crlf not in (b"\r\n", b"\n"):
+                return None, 400
+    try:
+        length = int(handler.headers.get("content-length", "0"))
+    except (TypeError, ValueError):
+        length = 0
+    if length <= 0 or length > max_bytes:
+        return None, 413
+    raw = handler.rfile.read(length)
+    if len(raw) != length:
+        return None, 400
+    return raw, 200
 
 
 class ProxyInfraError(RuntimeError):
@@ -819,11 +885,16 @@ class _ResponsesSSECapture:
         self.done = False
         self.failed = False
         self.error_message: str | None = None
+        self.error_code: str | None = None
+        self.incomplete_details: dict[str, Any] | None = None
         self._content: list[str] = []
         self._content_chars = 0
+        self._had_text_deltas = False
         self._reasoning: list[str] = []
         self._reasoning_chars = 0
+        self._had_reasoning_deltas = False
         self._tool_calls: list[dict[str, Any]] = []
+        self._seen_tool_call_ids: set[str] = set()
         self._tool_call_chars = 0
 
     def _append_content(self, text: str) -> None:
@@ -849,6 +920,10 @@ class _ResponsesSSECapture:
                 self.truncated = True
 
     def _append_tool_call(self, item: dict[str, Any]) -> None:
+        call_id = item.get("call_id") or item.get("id")
+        if isinstance(call_id, str) and call_id:
+            if call_id in self._seen_tool_call_ids:
+                return
         if len(self._tool_calls) >= MAX_CAPTURE_SERVER_ENTRIES:
             self.truncated = True
             return
@@ -857,7 +932,7 @@ class _ResponsesSSECapture:
             args = item.get("arguments")
             args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
             entry = {
-                "id": item.get("call_id") or item.get("id"),
+                "id": call_id,
                 "type": "function",
                 "function": {"name": item.get("name"), "arguments": args_str},
             }
@@ -865,7 +940,7 @@ class _ResponsesSSECapture:
             raw_input = item.get("input")
             inp_str = raw_input if isinstance(raw_input, str) else json.dumps(raw_input, ensure_ascii=False, default=str)
             entry = {
-                "id": item.get("call_id") or item.get("id"),
+                "id": call_id,
                 "type": "custom",
                 "function": {"name": item.get("name"), "arguments": inp_str},
             }
@@ -878,6 +953,8 @@ class _ResponsesSSECapture:
         if self._tool_call_chars + encoded_len > MAX_CAPTURE_CHARS:
             self.truncated = True
             return
+        if isinstance(call_id, str) and call_id:
+            self._seen_tool_call_ids.add(call_id)
         self._tool_calls.append(entry)
         self._tool_call_chars += encoded_len
 
@@ -885,15 +962,15 @@ class _ResponsesSSECapture:
         if not isinstance(item, dict):
             return
         item_type = item.get("type")
-        if item_type in {"function_call", "custom_tool_call"}:
+        if not backfill_text and item_type in {"function_call", "custom_tool_call"}:
             self._append_tool_call(item)
-        elif backfill_text and item_type == "message" and self._content_chars == 0:
+        elif backfill_text and item_type == "message" and not self._had_text_deltas:
             for part in item.get("content") or []:
                 if isinstance(part, dict) and part.get("type") in {"output_text", "text"}:
                     text = part.get("text")
                     if isinstance(text, str):
                         self._append_content(text)
-        elif backfill_text and item_type == "reasoning" and self._reasoning_chars == 0:
+        elif backfill_text and item_type == "reasoning" and not self._had_reasoning_deltas:
             for part in (item.get("summary") or []) + (item.get("content") or []):
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     self._append_reasoning(part["text"])
@@ -914,15 +991,17 @@ class _ResponsesSSECapture:
         ev_type = record.get("type") or event_name or ""
         if ev_type == "response.output_text.delta":
             delta = record.get("delta")
-            if isinstance(delta, str):
+            if isinstance(delta, str) and delta:
+                self._had_text_deltas = True
                 self._append_content(delta)
         elif ev_type in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
             delta = record.get("delta")
-            if isinstance(delta, str):
+            if isinstance(delta, str) and delta:
+                self._had_reasoning_deltas = True
                 self._append_reasoning(delta)
         elif ev_type == "response.output_item.done":
             self._record_output_item(record.get("item"), backfill_text=False)
-        elif ev_type in {"response.completed", "response.done"}:
+        elif ev_type in {"response.completed", "response.done", "response.incomplete"}:
             self.done = True
             resp = record.get("response") if isinstance(record.get("response"), dict) else record
             if isinstance(resp.get("usage"), dict):
@@ -936,17 +1015,27 @@ class _ResponsesSSECapture:
             status = resp.get("status")
             if isinstance(status, str) and status:
                 self.finish_reason = status
+            elif ev_type == "response.incomplete":
+                self.finish_reason = "incomplete"
+            inc_details = resp.get("incomplete_details")
+            if isinstance(inc_details, dict):
+                self.incomplete_details = dict(inc_details)
             outputs = resp.get("output")
             if isinstance(outputs, list):
-                if not self._tool_calls:
-                    for item in outputs:
-                        self._record_output_item(item, backfill_text=False)
+                for item in outputs:
+                    self._record_output_item(item, backfill_text=False)
                 for item in outputs:
                     self._record_output_item(item, backfill_text=True)
         elif ev_type in {"response.failed", "error"}:
             self.failed = True
             resp = record.get("response") if isinstance(record.get("response"), dict) else record
             err = resp.get("error") if isinstance(resp.get("error"), dict) else record.get("error")
+            if isinstance(err, dict):
+                raw_code = err.get("code") or err.get("type")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    self.error_code = raw_code.strip().lower()[:100]
+            elif isinstance(record.get("code"), str) and record["code"].strip():
+                self.error_code = record["code"].strip().lower()[:100]
             if isinstance(err, dict) and isinstance(err.get("message"), str):
                 self.error_message = err["message"][:400]
             elif isinstance(record.get("message"), str):
@@ -1008,6 +1097,8 @@ class _ResponsesSSECapture:
         }
         if self._reasoning:
             result["reasoning_content"] = "".join(self._reasoning)[:MAX_CAPTURE_CHARS]
+        if self.incomplete_details is not None:
+            result["incomplete_details"] = dict(self.incomplete_details)
         return result
 
 
@@ -1089,6 +1180,15 @@ class PiModelProxy:
             self.timeout_s = max(1.0, float(timeout))
         except (TypeError, ValueError):
             self.timeout_s = DEFAULT_TIMEOUT_S
+        default_resp_cap = CODEX_MAX_RESPONSE_BYTES if self.is_codex else MAX_RESPONSE_ARTIFACT_BYTES
+        ceiling_resp_cap = CODEX_MAX_RESPONSE_BYTES_CEILING if self.is_codex else MAX_RESPONSE_ARTIFACT_BYTES
+        try:
+            self.max_response_bytes = max(
+                1024,
+                min(int(model.get("max_response_bytes") or default_resp_cap), ceiling_resp_cap),
+            )
+        except (TypeError, ValueError):
+            self.max_response_bytes = default_resp_cap
         self.api_key_env = model.get("api_key_env")
         self.upstream_api_key = (
             str(upstream_api_key) if isinstance(upstream_api_key, str) and upstream_api_key
@@ -1254,10 +1354,12 @@ class PiModelProxy:
         with self._lock:
             self.denials += 1
 
-    def _note_upstream_error(self, status: int | None = None) -> None:
+    def _note_upstream_error(self, status: int | None = None, *, fatal: bool = False) -> None:
         with self._lock:
             self.upstream_errors += 1
             self.consecutive_upstream_errors += 1
+            if fatal:
+                self.fatal_upstream_error = True
             if status is not None:
                 self.last_upstream_status = status
                 # Authentication/authorization and malformed-request errors
@@ -1390,15 +1492,12 @@ class PiModelProxy:
             return
         if not self._authenticate_client(handler):
             return
-        try:
-            length = int(handler.headers.get("content-length", "0"))
-        except (TypeError, ValueError):
-            length = 0
-        if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
-            handler._send_json(413, {"error": {"message": "request body size is invalid",
-                                               "type": "invalid_request_error"}})
+        raw, read_status = _read_http_request_body(handler, MAX_REQUEST_BODY_BYTES)
+        if raw is None:
+            handler._send_json(read_status, {"error": {
+                "message": "request body size is invalid" if read_status == 413 else "malformed request body",
+                "type": "invalid_request_error"}})
             return
-        raw = handler.rfile.read(length)
         try:
             body = json.loads(raw)
         except (UnicodeDecodeError, ValueError):
@@ -1588,7 +1687,7 @@ class PiModelProxy:
 
         turn = self._next_turn()
         started = time.monotonic()
-        usage: dict[str, Any] = dict(ZERO_USAGE)
+        usage: dict[str, Any] = copy.deepcopy(ZERO_USAGE)
         response_document: dict[str, Any] | None = None
         sent = False
         client_gone = False
@@ -1645,7 +1744,7 @@ class PiModelProxy:
                             upstream_error_status = response.status_code
                             # No completion was produced; do not charge the
                             # worst-case reservation for the failed attempt.
-                            usage = dict(ZERO_USAGE)
+                            usage = copy.deepcopy(ZERO_USAGE)
                             payload = b""
                             for chunk in response.iter_bytes():
                                 if len(payload) < 256 * 1024:
@@ -1730,7 +1829,7 @@ class PiModelProxy:
             #    settle conservative UNKNOWN_USAGE (except explicit HTTP >= 400
             #    which already set ZERO_USAGE).
             if not sent:
-                settle_usage = dict(ZERO_USAGE)
+                settle_usage = copy.deepcopy(ZERO_USAGE)
             elif client_gone:
                 settle_usage = dict(UNKNOWN_USAGE)
             else:
@@ -1862,7 +1961,7 @@ class PiModelProxy:
 
         turn = self._next_turn()
         started = time.monotonic()
-        usage: dict[str, Any] = dict(ZERO_USAGE)
+        usage: dict[str, Any] = copy.deepcopy(ZERO_USAGE)
         response_document: dict[str, Any] | None = None
         sent = False
         client_gone = False
@@ -1899,12 +1998,16 @@ class PiModelProxy:
                 try:
                     access_token, account_id = self._codex_auth.get_credentials()
                 except Exception as exc:
-                    self._note_upstream_error(401)
-                    upstream_error_status = 401
+                    is_transient = bool(getattr(exc, "transient", False))
+                    self._note_upstream_error(503 if is_transient else 401)
+                    upstream_error_status = 503 if is_transient else 401
                     upstream_error_excerpt = str(exc)[:300]
-                    handler._send_json(502, {
-                        "error": {"message": "codex oauth credentials unavailable",
-                                  "type": "authentication_error"}})
+                    handler._send_json(503 if is_transient else 502, {
+                        "error": {"message": (
+                            "codex oauth refresh temporarily unavailable"
+                            if is_transient else "codex oauth credentials unavailable"
+                        ),
+                                  "type": "service_unavailable" if is_transient else "authentication_error"}})
                     return
                 headers["authorization"] = "Bearer " + access_token
                 headers["chatgpt-account-id"] = account_id
@@ -1933,12 +2036,24 @@ class PiModelProxy:
                                     headers["authorization"] = "Bearer " + new_tok
                                     headers["chatgpt-account-id"] = new_acct
                                     continue
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    if getattr(exc, "transient", False):
+                                        self._note_upstream_error(503)
+                                        upstream_error_status = 503
+                                        upstream_error_excerpt = str(exc)[:300]
+                                        usage = copy.deepcopy(ZERO_USAGE)
+                                        response_document = None
+                                        handler._send_json(503, {
+                                            "error": {
+                                                "message": "codex oauth refresh temporarily unavailable",
+                                                "type": "service_unavailable",
+                                            }
+                                        })
+                                        return
                             if response.status_code >= 400:
                                 self._note_upstream_error(response.status_code)
                                 upstream_error_status = response.status_code
-                                usage = dict(ZERO_USAGE)
+                                usage = copy.deepcopy(ZERO_USAGE)
                                 payload = b""
                                 for chunk in response.iter_bytes():
                                     if len(payload) < 256 * 1024:
@@ -1976,7 +2091,12 @@ class PiModelProxy:
                                         "upstream Responses SSE stream ended before response.completed")
                                     self._note_upstream_error(None)
                                 if capture.failed:
-                                    self._note_upstream_error(None)
+                                    handler._end_stream()
+                                    is_fatal = bool(
+                                        capture.error_code
+                                        and capture.error_code in _FATAL_RESPONSE_ERROR_CODES
+                                    )
+                                    self._note_upstream_error(None, fatal=is_fatal)
                                     stream_error = RuntimeError(
                                         capture.error_message or "upstream response failed")
                                     usage = capture.usage or dict(UNKNOWN_USAGE)
@@ -1993,9 +2113,23 @@ class PiModelProxy:
                                     self._note_upstream_success()
                             else:
                                 payload = bytearray()
+                                too_large = False
                                 for chunk in response.iter_bytes():
-                                    if len(payload) < MAX_RESPONSE_ARTIFACT_BYTES:
-                                        payload.extend(chunk[:MAX_RESPONSE_ARTIFACT_BYTES - len(payload)])
+                                    if len(payload) + len(chunk) > self.max_response_bytes:
+                                        too_large = True
+                                        break
+                                    payload.extend(chunk)
+                                if too_large:
+                                    self._note_upstream_error(None)
+                                    upstream_error_status = 502
+                                    upstream_error_excerpt = "upstream model response exceeded size limit"
+                                    usage = dict(UNKNOWN_USAGE)
+                                    response_document = None
+                                    response_started = True
+                                    handler._send_json(502, {
+                                        "error": {"message": "upstream model response exceeded size limit",
+                                                  "type": "upstream_error"}})
+                                    return
                                 parsed = None
                                 try:
                                     parsed = json.loads(bytes(payload))
@@ -2007,7 +2141,11 @@ class PiModelProxy:
                                     capture.feed(raw_bytes)
                                     capture.finish()
                                     if capture.failed:
-                                        self._note_upstream_error(None)
+                                        is_fatal = bool(
+                                            capture.error_code
+                                            and capture.error_code in _FATAL_RESPONSE_ERROR_CODES
+                                        )
+                                        self._note_upstream_error(None, fatal=is_fatal)
                                         stream_error = RuntimeError(
                                             capture.error_message or "upstream response failed")
                                         usage = capture.usage or dict(UNKNOWN_USAGE)
@@ -2031,7 +2169,7 @@ class PiModelProxy:
                                     self._note_upstream_success()
                                 response_started = True
                                 handler._send_raw(200, {"content-type": content_type or "application/json",
-                                                        "content-length": str(len(payload))},
+                                                        "content-length": str(len(raw_bytes))},
                                                   raw_bytes)
                             return
             except ProxyInfraError:
@@ -2052,7 +2190,7 @@ class PiModelProxy:
         finally:
             latency_ms = (time.monotonic() - started) * 1000
             if not sent:
-                settle_usage = dict(ZERO_USAGE)
+                settle_usage = copy.deepcopy(ZERO_USAGE)
             elif client_gone:
                 settle_usage = dict(UNKNOWN_USAGE)
             else:
@@ -2385,13 +2523,14 @@ class PiModelForwarder:
                           MAX_REQUEST_BODY_BYTES))
         except (TypeError, ValueError):
             self.max_request_bytes = MODEL_FORWARDER_MAX_REQUEST_BYTES
+        default_resp_bytes = CODEX_MAX_RESPONSE_BYTES if self.is_codex else MODEL_FORWARDER_MAX_RESPONSE_BYTES
+        resp_ceiling = CODEX_MAX_RESPONSE_BYTES_CEILING if self.is_codex else MAX_RESPONSE_ARTIFACT_BYTES
         try:
             self.max_response_bytes = max(
-                1024, min(int(model.get("max_response_bytes") or
-                             MODEL_FORWARDER_MAX_RESPONSE_BYTES),
-                          MAX_RESPONSE_ARTIFACT_BYTES))
+                1024, min(int(model.get("max_response_bytes") or default_resp_bytes),
+                          resp_ceiling))
         except (TypeError, ValueError):
-            self.max_response_bytes = MODEL_FORWARDER_MAX_RESPONSE_BYTES
+            self.max_response_bytes = default_resp_bytes
         self.socket_path = Path(socket_path)
         self.allowed_path = effective_path
         self.owner_uid = owner_uid
@@ -2517,25 +2656,26 @@ class PiModelForwarder:
             handler._send_json(401, {"error": {"message": "unauthorized",
                                                "type": "authentication_error"}})
             return
-        try:
-            length = int(handler.headers.get("content-length", "0"))
-        except (TypeError, ValueError):
-            length = 0
-        if length <= 0 or length > self.max_request_bytes:
-            handler._send_json(413, {"error": {"message": "request body size is invalid",
-                                               "type": "invalid_request_error"}})
+        raw, read_status = _read_http_request_body(handler, self.max_request_bytes)
+        if raw is None:
+            handler._send_json(read_status, {"error": {
+                "message": "request body size is invalid" if read_status == 413 else "malformed request body",
+                "type": "invalid_request_error"}})
             return
-        raw = handler.rfile.read(length)
         if self.is_codex:
             headers = _extract_codex_headers(handler.headers)
             headers["content-type"] = "application/json"
             headers["accept"] = "text/event-stream"
             try:
                 access_token, account_id = self._codex_auth.get_credentials()
-            except Exception:
-                handler._send_json(502, {
-                    "error": {"message": "codex oauth credentials unavailable",
-                              "type": "authentication_error"}})
+            except Exception as exc:
+                is_transient = bool(getattr(exc, "transient", False))
+                handler._send_json(503 if is_transient else 502, {
+                    "error": {"message": (
+                        "codex oauth refresh temporarily unavailable"
+                        if is_transient else "codex oauth credentials unavailable"
+                    ),
+                              "type": "service_unavailable" if is_transient else "authentication_error"}})
                 return
             headers["authorization"] = "Bearer " + access_token
             headers["chatgpt-account-id"] = account_id
@@ -2568,8 +2708,16 @@ class PiModelForwarder:
                                 headers["authorization"] = "Bearer " + new_tok
                                 headers["chatgpt-account-id"] = new_acct
                                 continue
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                if getattr(exc, "transient", False):
+                                    response_started = True
+                                    handler._send_json(503, {
+                                        "error": {
+                                            "message": "codex oauth refresh temporarily unavailable",
+                                            "type": "service_unavailable",
+                                        }
+                                    })
+                                    return
                         if response.status_code >= 400:
                             payload = bytearray()
                             for chunk in response.iter_bytes():

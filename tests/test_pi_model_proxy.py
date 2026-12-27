@@ -40,6 +40,7 @@ from minecraft_harness.pi_model_proxy import (
     DEFAULT_DEEPSEEK_NATIVE_SERVER_TOOLS,
     normalize_server_tools,
     UNKNOWN_USAGE,
+    ZERO_USAGE,
 )
 
 
@@ -418,8 +419,7 @@ class ModelProxyTests(unittest.TestCase):
         self.assertEqual(status, 500)
         self.wait_settled()
         # No completion was produced; don't charge the full reservation.
-        self.assertEqual(self.rpc.settlements[0]["usage"], {
-            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+        self.assertEqual(self.rpc.settlements[0]["usage"], ZERO_USAGE)
         self.assertEqual(proxy.upstream_errors, 1)
         error_event = self.rpc.events[1]
         self.assertEqual(error_event["kind"], "model_error")
@@ -460,8 +460,7 @@ class ModelProxyTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(self.upstream.requests, [])
         self.wait_settled()  # pre-send failure never reached upstream -> settle zero usage
-        self.assertEqual(self.rpc.settlements[0]["usage"], {
-            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+        self.assertEqual(self.rpc.settlements[0]["usage"], ZERO_USAGE)
 
     # -- secret hygiene --------------------------------------------------
     def test_upstream_credential_is_never_exposed_to_client_ledger_or_logs(self):

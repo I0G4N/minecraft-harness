@@ -277,19 +277,34 @@ def unix_peer_credentials(connection: Any) -> tuple[int, int, int] | None:
     return int(pid), int(uid), int(gid)
 
 
-def _read_proc_ppid(pid: int) -> int | None:
+def _read_proc_stat_fields(pid: int) -> list[str] | None:
     try:
-        stat_text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{int(pid)}/stat").read_bytes()
     except OSError:
         return None
+    stat_text = raw.decode("utf-8", errors="replace")
     rparen = stat_text.rfind(")")
     if rparen < 0:
         return None
-    fields = stat_text[rparen + 1:].split()
-    if len(fields) <= 1:
+    return stat_text[rparen + 1:].split()
+
+
+def _read_proc_ppid(pid: int) -> int | None:
+    fields = _read_proc_stat_fields(pid)
+    if fields is None or len(fields) <= 1:
         return None
     try:
         return int(fields[1])
+    except ValueError:
+        return None
+
+
+def _read_proc_start_ticks(pid: int) -> int | None:
+    fields = _read_proc_stat_fields(pid)
+    if fields is None or len(fields) <= 19:
+        return None
+    try:
+        return int(fields[19])
     except ValueError:
         return None
 
@@ -309,6 +324,7 @@ class PeerCredGate:
         self._lock = threading.Lock()
         self._ready = threading.Event()
         self._allowed_pid: int | None = None
+        self._allowed_start_ticks: int | None = None
         self._allowed_uid = (
             int(allowed_uid) if allowed_uid is not None
             else (os.getuid() if hasattr(os, "getuid") else 0)
@@ -324,12 +340,15 @@ class PeerCredGate:
             return self._allowed_pid
 
     def set_allowed_pid(self, pid: int | None) -> None:
+        start_ticks = _read_proc_start_ticks(int(pid)) if pid is not None else None
         with self._lock:
             if pid is None:
                 self._allowed_pid = None
+                self._allowed_start_ticks = None
                 self._ready.clear()
             else:
                 self._allowed_pid = int(pid)
+                self._allowed_start_ticks = start_ticks
                 self._ready.set()
 
     def clear(self) -> None:
@@ -340,6 +359,7 @@ class PeerCredGate:
             self._ready.wait(timeout=self._wait_s)
         with self._lock:
             allowed_pid = self._allowed_pid
+            allowed_start_ticks = self._allowed_start_ticks
             allowed_uid = self._allowed_uid
         if allowed_pid is None:
             return False
@@ -350,19 +370,31 @@ class PeerCredGate:
         if peer_uid != allowed_uid:
             return False
         if peer_pid == allowed_pid:
+            if allowed_start_ticks is not None:
+                peer_start = _read_proc_start_ticks(peer_pid)
+                if peer_start is not None and peer_start != allowed_start_ticks:
+                    return False
             return True
         if not self._allow_descendants:
             return False
         cur = peer_pid
+        cur_start = _read_proc_start_ticks(cur)
         seen: set[int] = {cur}
         for _ in range(16):
             ppid = _read_proc_ppid(cur)
             if ppid is None or ppid <= 1 or ppid in seen:
                 return False
+            parent_start = _read_proc_start_ticks(ppid)
+            if cur_start is not None and parent_start is not None and cur_start < parent_start:
+                # Reject PID-reuse chains where the purported child started before its parent.
+                return False
             if ppid == allowed_pid:
+                if allowed_start_ticks is not None and parent_start is not None and parent_start != allowed_start_ticks:
+                    return False
                 return True
             seen.add(ppid)
             cur = ppid
+            cur_start = parent_start
         return False
 
 
@@ -495,15 +527,8 @@ def _zombie_child_pids(excluded: set[int]) -> list[int]:
         pid = int(entry.name)
         if pid in excluded or pid == my_pid:
             continue
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        except OSError:
-            continue
-        rparen = stat_text.rfind(")")
-        if rparen < 0:
-            continue
-        fields = stat_text[rparen + 1:].split()
-        if len(fields) < 2:
+        fields = _read_proc_stat_fields(pid)
+        if fields is None or len(fields) < 2:
             continue
         state, ppid_raw = fields[0], fields[1]
         if state != "Z":

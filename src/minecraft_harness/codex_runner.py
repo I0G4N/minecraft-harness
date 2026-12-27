@@ -31,8 +31,10 @@ import shutil
 import signal
 import stat
 import sys
+import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -83,7 +85,15 @@ MAX_MEMORY_INDEX_FILES = 64
 CODEX_STREAM_LIMIT = 64 * 1024 * 1024
 CODEX_INIT_TIMEOUT_S = 30.0
 CODEX_THREAD_TIMEOUT_S = 30.0
+CODEX_THREAD_RESUME_TIMEOUT_S = 120.0
 CODEX_CLIENT_VERSION = "1.0.0"
+CODEX_LOG_MAX_BYTES = 16 * 1024 * 1024
+CODEX_LOG_BACKUP_COUNT = 2
+DEFAULT_CODEX_STATE_MAX_BYTES = 2_000_000_000
+DEFAULT_CODEX_RESTART_LIMIT = 5
+CODEX_STATE_GUARD_INTERVAL_S = 60.0
+CODEX_ROLLOUT_MIN_AGE_S = 600.0
+CODEX_STATE_ALERT_THRESHOLDS = (0.80, 0.90, 0.95)
 
 _DEFAULT_SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _SUPPORTED_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
@@ -110,6 +120,8 @@ class CodexSpec:
     team_memory_hints: bool = False
     web_enabled: bool = False
     memory_tools_enabled: bool = False
+    pi_session_max_bytes: int = DEFAULT_CODEX_STATE_MAX_BYTES
+    pi_session_rotation_limit: int = 3
 
 
 def _toml_str(value: str) -> str:
@@ -311,6 +323,8 @@ def load_spec(environment: PiEnvironment) -> CodexSpec:
         team_memory_hints=bool(data.get("team_memory_hints", False)),
         web_enabled=bool(data.get("web_enabled", False)),
         memory_tools_enabled=bool(data.get("memory_tools_enabled", False)),
+        pi_session_max_bytes=max(1024, int(data.get("pi_session_max_bytes", DEFAULT_CODEX_STATE_MAX_BYTES))),
+        pi_session_rotation_limit=max(0, int(data.get("pi_session_rotation_limit", 3))),
     )
 
 
@@ -431,6 +445,276 @@ def _system_prompt(spec: CodexSpec) -> str:
 # Shared async JSON-RPC client for ``codex app-server``
 # ---------------------------------------------------------------------------
 
+def _extract_program_timeout_ms(agent_config: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(agent_config, Mapping):
+        return None
+    raw = agent_config.get("program_timeout_ms")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 10:
+        return None
+    return raw
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(path.parent), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _write_private_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, str(path))
+        tmp_name = ""
+        _fsync_parent_dir(path)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _rotate_log_if_needed(
+    log_path: Path,
+    *,
+    max_bytes: int = CODEX_LOG_MAX_BYTES,
+    backups: int = CODEX_LOG_BACKUP_COUNT,
+) -> bool:
+    if max_bytes <= 0:
+        return False
+    try:
+        size = log_path.stat().st_size
+    except OSError:
+        return False
+    if size < max_bytes:
+        return False
+    try:
+        if backups <= 0:
+            log_path.unlink(missing_ok=True)
+            return True
+        oldest = log_path.with_name(f"{log_path.name}.{backups}")
+        oldest.unlink(missing_ok=True)
+        for idx in range(backups - 1, 0, -1):
+            src = log_path.with_name(f"{log_path.name}.{idx}")
+            dst = log_path.with_name(f"{log_path.name}.{idx + 1}")
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
+        return True
+    except OSError:
+        return False
+
+
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                try:
+                    total += os.lstat(os.path.join(dirpath, name)).st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
+def apply_codex_state_retention(
+    codex_home: Path,
+    *,
+    max_bytes: int,
+    active_thread_id: str | None = None,
+    keep_rollouts: int = 6,
+    is_observer: bool = False,
+    min_age_s: float = CODEX_ROLLOUT_MIN_AGE_S,
+    event_fn: Callable[[str, dict[str, Any]], None] | None = None,
+    alerted_thresholds: set[float] | None = None,
+) -> dict[str, Any]:
+    """Measure ``codex_home`` and safely prune old inactive rollout JSONL files.
+
+    Never deletes SQLite state/WAL files, ``config.toml``, ``models_cache.json``,
+    the active thread's rollout file, or recently modified rollout files.
+    """
+    max_bytes = max(0, int(max_bytes))
+    used_before = _dir_size_bytes(codex_home)
+    sessions_dir = codex_home / "sessions"
+    removed_count = 0
+    removed_bytes = 0
+    now = time.time()
+    pressure_ratio = (used_before / max_bytes) if max_bytes > 0 else 0.0
+    under_pressure = max_bytes > 0 and pressure_ratio >= CODEX_STATE_ALERT_THRESHOLDS[0]
+
+    if sessions_dir.is_dir() and (is_observer or under_pressure):
+        candidates: list[tuple[float, int, Path]] = []
+        active = active_thread_id.strip() if isinstance(active_thread_id, str) and active_thread_id.strip() else None
+        for dirpath, _dirnames, filenames in os.walk(sessions_dir):
+            for name in filenames:
+                if not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                    continue
+                if active and active in name:
+                    continue
+                fpath = Path(dirpath) / name
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if now - st.st_mtime < min_age_s:
+                    continue
+                candidates.append((st.st_mtime, int(st.st_size), fpath))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if pressure_ratio >= 0.95:
+            keep = 1 if not is_observer else 2
+        elif under_pressure:
+            keep = 2
+        else:
+            keep = max(1, int(keep_rollouts))
+        for _mtime, fsize, fpath in candidates[keep:]:
+            try:
+                fpath.unlink()
+                removed_count += 1
+                removed_bytes += fsize
+            except OSError:
+                continue
+
+    used_after = max(0, used_before - removed_bytes)
+    if removed_count > 0 and event_fn is not None:
+        event_fn("codex_state_retention", {
+            "removed_files": removed_count,
+            "removed_bytes": removed_bytes,
+            "used_bytes_before": used_before,
+            "used_bytes_after": used_after,
+            "limit_bytes": max_bytes,
+        })
+    if max_bytes > 0 and event_fn is not None:
+        after_ratio = used_after / max_bytes
+        for threshold in CODEX_STATE_ALERT_THRESHOLDS:
+            if after_ratio >= threshold and (alerted_thresholds is None or threshold not in alerted_thresholds):
+                if alerted_thresholds is not None:
+                    alerted_thresholds.add(threshold)
+                event_fn("pi_retention_pressure", {
+                    "kind": "codex_state",
+                    "reason": "codex_state_size_pressure",
+                    "used_bytes": used_after,
+                    "limit_bytes": max_bytes,
+                    "percent": round(after_ratio * 100.0, 2),
+                    "threshold": threshold,
+                })
+    return {
+        "used_bytes_before": used_before,
+        "used_bytes_after": used_after,
+        "removed_files": removed_count,
+        "removed_bytes": removed_bytes,
+        "limit_bytes": max_bytes,
+    }
+
+
+def _is_tool_item_error(item: dict[str, Any]) -> bool:
+    itype = item.get("type")
+    if item.get("status") == "failed":
+        return True
+    if itype == "commandExecution" and item.get("exitCode") not in (None, 0):
+        return True
+    if itype == "dynamicToolCall" and item.get("success") is False:
+        return True
+    if itype == "mcpToolCall":
+        if item.get("error") is not None:
+            return True
+        res = item.get("result")
+        if isinstance(res, dict) and res.get("isError") is True:
+            return True
+    return False
+
+
+class _CompactionTracker:
+    """Dedupe ``context_compacted`` events and detect compaction failure/loop storms."""
+
+    def __init__(self, *, max_seen_ids: int = 512) -> None:
+        self._max_seen_ids = max(16, int(max_seen_ids))
+        self._seen_order: deque[str] = deque()
+        self._seen_ids: set[str] = set()
+        self._item_since_thread_event = False
+        self._compacted_this_turn = False
+        self._failed_this_turn = False
+        self.consecutive_failed_compactions = 0
+        self.consecutive_compaction_turns = 0
+
+    def begin_turn(self) -> None:
+        self._item_since_thread_event = False
+        self._compacted_this_turn = False
+        self._failed_this_turn = False
+
+    def _remember_item_id(self, item_id: str) -> bool:
+        if item_id in self._seen_ids:
+            return False
+        self._seen_ids.add(item_id)
+        self._seen_order.append(item_id)
+        while len(self._seen_order) > self._max_seen_ids:
+            evicted = self._seen_order.popleft()
+            self._seen_ids.discard(evicted)
+        return True
+
+    def record_item_compaction(self, item: dict[str, Any]) -> bool:
+        raw_id = item.get("id")
+        if isinstance(raw_id, str) and raw_id:
+            if not self._remember_item_id(raw_id):
+                return False
+        self._item_since_thread_event = True
+        self._compacted_this_turn = True
+        if item.get("status") == "failed":
+            self._failed_this_turn = True
+            self.consecutive_failed_compactions += 1
+        return True
+
+    def record_thread_compacted(self) -> bool:
+        if self._item_since_thread_event:
+            self._item_since_thread_event = False
+            return False
+        self._compacted_this_turn = True
+        return True
+
+    def end_turn(self, status: str) -> None:
+        if status == "failed":
+            if self._compacted_this_turn and not self._failed_this_turn:
+                self.consecutive_failed_compactions += 1
+        else:
+            if self._compacted_this_turn:
+                if not self._failed_this_turn:
+                    self.consecutive_failed_compactions = 0
+                self.consecutive_compaction_turns += 1
+            else:
+                self.consecutive_failed_compactions = 0
+                self.consecutive_compaction_turns = 0
+
+
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
@@ -477,55 +761,130 @@ class CodexAppServerClient:
         env: dict[str, str],
         log_path: Path,
         on_notification: Callable[[str, dict[str, Any]], Any] | None = None,
+        on_spawn: Callable[[int], Any] | None = None,
+        on_exit: Callable[[int | None, str | None], Any] | None = None,
+        log_max_bytes: int = CODEX_LOG_MAX_BYTES,
+        log_backups: int = CODEX_LOG_BACKUP_COUNT,
     ) -> None:
         self.command = list(command)
         self.cwd = cwd
         self.env = dict(env)
         self.log_path = log_path
         self.on_notification = on_notification
+        self.on_spawn = on_spawn
+        self.on_exit = on_exit
+        self.log_max_bytes = max(0, int(log_max_bytes))
+        self.log_backups = max(0, int(log_backups))
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._write_lock = asyncio.Lock()
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._closed = False
+        self.closed_event = asyncio.Event()
+        self.last_exit_reason: str | None = None
         self._log_handle: Any = None
+        self._log_bytes = 0
         self.exit_code: int | None = None
 
     @property
     def pid(self) -> int | None:
         return self.process.pid if self.process is not None else None
 
-    async def start(self) -> dict[str, Any]:
+    @property
+    def is_closed(self) -> bool:
+        return self._closed or (self.process is not None and self.process.returncode is not None)
+
+    def _track_task(self, coro: Any, *, name: str | None = None) -> asyncio.Task[Any]:
+        task: asyncio.Task[Any] = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+        task.add_done_callback(_on_done)
+        return task
+
+    def _open_log(self) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log_if_needed(
+            self.log_path,
+            max_bytes=self.log_max_bytes,
+            backups=self.log_backups,
+        )
         self._log_handle = open(self.log_path, "ab")
-        self.process = await asyncio.create_subprocess_exec(
-            *self.command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(self.cwd),
-            env=self.env,
-            limit=CODEX_STREAM_LIMIT,
-            start_new_session=True,
-        )
-        register_managed_child_pid(self.process.pid)
-        self._reader_task = asyncio.create_task(self._read_stdout(), name="codex-stdout")
-        self._stderr_task = asyncio.create_task(self._read_stderr(), name="codex-stderr")
-        result = await self.request(
-            "initialize",
-            {
-                "clientInfo": {
-                    "name": "minecraft-harness",
-                    "version": CODEX_CLIENT_VERSION,
+        try:
+            self._log_bytes = os.fstat(self._log_handle.fileno()).st_size
+        except OSError:
+            self._log_bytes = 0
+
+    def _write_log(self, chunk: bytes) -> None:
+        if self._log_handle is None or not chunk:
+            return
+        try:
+            if self.log_max_bytes > 0 and self._log_bytes + len(chunk) > self.log_max_bytes:
+                try:
+                    self._log_handle.close()
+                except OSError:
+                    pass
+                self._log_handle = None
+                self._open_log()
+            if self._log_handle is not None:
+                self._log_handle.write(chunk)
+                self._log_handle.flush()
+                self._log_bytes += len(chunk)
+        except OSError:
+            pass
+
+    async def start(self) -> dict[str, Any]:
+        self._closed = False
+        self.closed_event.clear()
+        self.last_exit_reason = None
+        self.exit_code = None
+        self._open_log()
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                *self.command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(self.cwd),
+                env=self.env,
+                limit=CODEX_STREAM_LIMIT,
+                start_new_session=True,
+            )
+            register_managed_child_pid(self.process.pid)
+            if self.on_spawn is not None:
+                try:
+                    self.on_spawn(self.process.pid)
+                except Exception:
+                    pass
+            self._reader_task = asyncio.create_task(self._read_stdout(), name="codex-stdout")
+            self._stderr_task = asyncio.create_task(self._read_stderr(), name="codex-stderr")
+            result = await self.request(
+                "initialize",
+                {
+                    "clientInfo": {
+                        "name": "minecraft-harness",
+                        "version": CODEX_CLIENT_VERSION,
+                    },
+                    "capabilities": {"experimentalApi": True},
                 },
-                "capabilities": {"experimentalApi": True},
-            },
-            timeout_s=CODEX_INIT_TIMEOUT_S,
-        )
-        await self.notify("initialized", {})
-        return result
+                timeout_s=CODEX_INIT_TIMEOUT_S,
+            )
+            await self.notify("initialized", {})
+            return result
+        except BaseException:
+            await self.stop()
+            raise
 
     async def _read_stderr(self) -> None:
         assert self.process is not None and self.process.stderr is not None
@@ -534,12 +893,7 @@ class CodexAppServerClient:
                 chunk = await self.process.stderr.read(8192)
                 if not chunk:
                     break
-                if self._log_handle is not None:
-                    try:
-                        self._log_handle.write(chunk)
-                        self._log_handle.flush()
-                    except OSError:
-                        pass
+                self._write_log(chunk)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -549,8 +903,20 @@ class CodexAppServerClient:
         assert self.process is not None and self.process.stdout is not None
         try:
             while True:
-                raw = await self.process.stdout.readline()
+                try:
+                    raw = await self.process.stdout.readline()
+                except asyncio.LimitOverrunError as exc:
+                    self.last_exit_reason = f"stdout_limit_overrun:{exc.consumed}"
+                    break
+                except ValueError as exc:
+                    self.last_exit_reason = f"stdout_value_error:{type(exc).__name__}"
+                    break
+                except Exception as exc:
+                    self.last_exit_reason = f"stdout_read_error:{type(exc).__name__}"
+                    break
                 if not raw:
+                    if self.last_exit_reason is None:
+                        self.last_exit_reason = "stdout_eof"
                     break
                 line = raw.strip()
                 if not line:
@@ -573,11 +939,14 @@ class CodexAppServerClient:
                     method = str(msg["method"])
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                     reply = _approval_response_for(method, params)
-                    asyncio.create_task(self._send_raw({
-                        "jsonrpc": "2.0",
-                        "id": msg["id"],
-                        "result": reply,
-                    }))
+                    self._track_task(
+                        self._send_raw({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": reply,
+                        }),
+                        name="codex-approval-reply",
+                    )
                 elif "method" in msg:
                     method = str(msg["method"])
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
@@ -585,25 +954,38 @@ class CodexAppServerClient:
                         try:
                             res = self.on_notification(method, params)
                             if asyncio.iscoroutine(res):
-                                asyncio.create_task(res)
+                                self._track_task(res, name=f"codex-notif-{method[:32]}")
                         except Exception:
                             pass
         except asyncio.CancelledError:
+            if self.last_exit_reason is None:
+                self.last_exit_reason = "reader_cancelled"
             raise
         finally:
             self._closed = True
             if self.process is not None:
                 self.exit_code = self.process.returncode
+            if self.last_exit_reason is None:
+                self.last_exit_reason = "stdout_closed"
+            err_msg = f"codex app-server closed stdout ({self.last_exit_reason})"
             for fut in list(self._pending.values()):
                 if not fut.done():
-                    fut.set_exception(RuntimeError("codex app-server closed stdout"))
+                    fut.set_exception(RuntimeError(err_msg))
             self._pending.clear()
+            self.closed_event.set()
+            if self.on_exit is not None:
+                try:
+                    self.on_exit(self.exit_code, self.last_exit_reason)
+                except Exception:
+                    pass
 
     async def _send_raw(self, payload: dict[str, Any]) -> None:
-        if self.process is None or self.process.stdin is None:
+        if self._closed or self.process is None or self.process.stdin is None:
             raise RuntimeError("codex app-server stdin is closed")
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
+            if self._closed or self.process is None or self.process.stdin is None:
+                raise RuntimeError("codex app-server stdin is closed")
             self.process.stdin.write(data)
             await self.process.stdin.drain()
 
@@ -614,6 +996,8 @@ class CodexAppServerClient:
         *,
         timeout_s: float = 30.0,
     ) -> dict[str, Any]:
+        if self.is_closed:
+            raise RuntimeError("codex app-server is closed")
         req_id = self._next_id
         self._next_id += 1
         loop = asyncio.get_running_loop()
@@ -638,6 +1022,7 @@ class CodexAppServerClient:
         })
 
     async def stop(self, grace_s: float = PI_TERMINATE_GRACE_SECONDS) -> None:
+        self._closed = True
         proc = self.process
         if proc is not None:
             pid = proc.pid
@@ -660,12 +1045,18 @@ class CodexAppServerClient:
                 pass
             unregister_managed_child_pid(pid)
             self.exit_code = proc.returncode
+        bg_tasks = list(self._bg_tasks)
+        self._bg_tasks.clear()
+        for task in bg_tasks:
+            if not task.done():
+                task.cancel()
         for task in (self._reader_task, self._stderr_task):
             if task is not None and not task.done():
                 task.cancel()
-        tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None]
+        tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None] + bg_tasks
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self.closed_event.set()
         if self._log_handle is not None:
             try:
                 self._log_handle.close()
@@ -721,6 +1112,7 @@ def codex_child_env(
     codex_package_dir: Path,
     proxy_key: str,
     bin_dir: Path | None = None,
+    program_timeout_ms: int | None = None,
 ) -> dict[str, str]:
     path_parts = []
     if bin_dir is not None:
@@ -743,6 +1135,8 @@ def codex_child_env(
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
+    if program_timeout_ms is not None and program_timeout_ms >= 10:
+        env["MC_PROGRAM_TIMEOUT_MS"] = str(int(program_timeout_ms))
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "PYTHONPATH", "PYTHONHOME"):
         val = os.environ.get(key)
         if val:
@@ -759,7 +1153,7 @@ def _load_thread_id(path: Path) -> str | None:
 
 
 def _save_thread_id(path: Path, thread_id: str) -> None:
-    _write_private(path, thread_id.strip() + "\n", mode=0o600)
+    _write_private_atomic(path, thread_id.strip() + "\n", mode=0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -876,8 +1270,25 @@ def _prepare(
             mode=0o600,
         )
 
+    def _record_budget_event(payload: dict[str, Any]) -> None:
+        event_kind = str(payload.get("event", "pi_artifact_retention"))
+        body = {key: value for key, value in payload.items() if key != "event"}
+        try:
+            rpc_client.call_sync(
+                "recorder.append",
+                {
+                    "kind": event_kind,
+                    "payload": {"runtime": "codex", **body},
+                    "kwargs": {"actor_id": spec.agent_id},
+                },
+            )
+        except Exception:
+            pass
+
     artifact_budget = ArtifactBudget(
         max_bytes=spec.pi_artifact_max_bytes,
+        event=_record_budget_event,
+        state_path=spec.state_root / "pi-artifact-budget.json",
         rpc_client=rpc_client,
         agent_id=spec.agent_id,
     )
@@ -902,7 +1313,7 @@ def _prepare(
     bridge: PiToolBridge | None = None
     mcp_config_path: Path | None = None
     if enabled_tools:
-        ipc_sock = make_pi_ipc_socket_path(spec.state_root, f"tool-{spec.agent_id}")
+        ipc_sock = make_pi_ipc_socket_path(f"tool-{spec.agent_id}", fallback_dir=spec.state_root)
         bridge = PiToolBridge(
             rpc_client,
             agent_id=spec.agent_id,
@@ -1018,11 +1429,15 @@ async def _run_prepared(
         codex_package_dir=prepared.spec.codex_package_dir,
         proxy_key=prepared.proxy_key,
         bin_dir=prepared.bin_dir,
+        program_timeout_ms=_extract_program_timeout_ms(prepared.spec.agent_config),
     )
 
     turn_done_event = asyncio.Event()
     last_turn_result: dict[str, Any] = {}
     current_turn_id: str | None = None
+    compaction = _CompactionTracker()
+    alerted_state_thresholds: set[float] = set()
+    next_state_guard = time.monotonic() + CODEX_STATE_GUARD_INTERVAL_S
 
     def on_notification(method: str, params: dict[str, Any]) -> None:
         nonlocal current_turn_id
@@ -1044,12 +1459,14 @@ async def _run_prepared(
                 return
             itype = item.get("type")
             if itype == "contextCompaction":
-                state["compacted_pending"] = True
-                prepared.append_event("context_compacted", {
-                    "runtime": "codex",
-                    "item_id": item.get("id"),
-                    "thread_id": params.get("threadId"),
-                })
+                if compaction.record_item_compaction(item):
+                    state["compacted_pending"] = True
+                    prepared.append_event("context_compacted", {
+                        "runtime": "codex",
+                        "item_id": item.get("id"),
+                        "thread_id": params.get("threadId"),
+                        "status": item.get("status"),
+                    })
             elif itype in {
                 "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
             }:
@@ -1059,12 +1476,7 @@ async def _run_prepared(
                     if out_text
                     else None
                 )
-                is_error = bool(
-                    item.get("status") == "failed"
-                    or (itype == "commandExecution" and item.get("exitCode") not in (None, 0))
-                    or (itype == "dynamicToolCall" and item.get("success") is False)
-                    or (itype == "mcpToolCall" and item.get("error") is not None)
-                )
+                is_error = _is_tool_item_error(item)
                 prepared.append_event("tool_result", {
                     "runtime": "codex",
                     "tool": tool_name,
@@ -1074,11 +1486,12 @@ async def _run_prepared(
                     "result_ref": out_ref,
                 })
         elif method == "thread/compacted":
-            state["compacted_pending"] = True
-            prepared.append_event("context_compacted", {
-                "runtime": "codex",
-                "thread_id": params.get("threadId"),
-            })
+            if compaction.record_thread_compacted():
+                state["compacted_pending"] = True
+                prepared.append_event("context_compacted", {
+                    "runtime": "codex",
+                    "thread_id": params.get("threadId"),
+                })
         elif method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             last_turn_result.clear()
@@ -1088,13 +1501,22 @@ async def _run_prepared(
                 current_turn_id = tid_val
             turn_done_event.set()
 
-    app = CodexAppServerClient(
-        [str(codex_bin), "app-server"],
-        cwd=prepared.spec.workspace_root,
-        env=child_env,
-        log_path=prepared.log_path,
-        on_notification=on_notification,
-    )
+    def _on_app_spawn(pid: int) -> None:
+        state["pi_pid"] = pid
+        if prepared.bridge is not None:
+            prepared.bridge.set_allowed_peer_pid(pid)
+
+    def _make_app() -> CodexAppServerClient:
+        return CodexAppServerClient(
+            [str(codex_bin), "app-server"],
+            cwd=prepared.spec.workspace_root,
+            env=child_env,
+            log_path=prepared.log_path,
+            on_notification=on_notification,
+            on_spawn=_on_app_spawn,
+        )
+
+    app = _make_app()
 
     heartbeat_task: asyncio.Task[None] | None = None
     budget_task: asyncio.Task[None] | None = None
@@ -1119,61 +1541,181 @@ async def _run_prepared(
                 stop_event.set()
                 return
 
+    async def _start_fresh_thread(client_app: CodexAppServerClient) -> str:
+        res = await client_app.request(
+            "thread/start",
+            {
+                "model": prepared.model_id,
+                "modelProvider": "harness",
+                "cwd": str(prepared.spec.workspace_root),
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+                "developerInstructions": prepared.system_prompt,
+            },
+            timeout_s=CODEX_THREAD_TIMEOUT_S,
+        )
+        tid = (res.get("thread") or {}).get("id")
+        if not isinstance(tid, str) or not tid:
+            raise CodexRunnerError("thread/start returned no thread id")
+        _save_thread_id(prepared.thread_id_path, tid)
+        return tid
+
+    async def _resume_or_start_thread(
+        saved_tid: str | None,
+    ) -> tuple[str, bool]:
+        nonlocal app
+        if saved_tid:
+            for attempt in (1, 2):
+                if app.is_closed:
+                    await app.stop()
+                    app = _make_app()
+                    await app.start()
+                try:
+                    res = await app.request(
+                        "thread/resume",
+                        {
+                            "threadId": saved_tid,
+                            "model": prepared.model_id,
+                            "modelProvider": "harness",
+                            "cwd": str(prepared.spec.workspace_root),
+                            "approvalPolicy": "never",
+                            "sandbox": "danger-full-access",
+                            "developerInstructions": prepared.system_prompt,
+                        },
+                        timeout_s=CODEX_THREAD_RESUME_TIMEOUT_S,
+                    )
+                    tid = (res.get("thread") or {}).get("id") or saved_tid
+                    return str(tid), True
+                except Exception as exc:
+                    is_transient = isinstance(
+                        exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)
+                    ) or app.is_closed
+                    prepared.append_event("codex_thread_resume_failed", {
+                        "runtime": "codex",
+                        "thread_id": saved_tid,
+                        "attempt": attempt,
+                        "transient": is_transient,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc)[:300],
+                        "fallback": "retry" if (attempt == 1 and is_transient) else "thread/start",
+                    })
+                    if attempt == 1 and is_transient and not stop_event.is_set():
+                        # Restart cleanly before retry so a timed-out resume
+                        # cannot race concurrently inside codex app-server.
+                        await app.stop()
+                        app = _make_app()
+                        await app.start()
+                        continue
+                    break
+        if app.is_closed:
+            await app.stop()
+            app = _make_app()
+            await app.start()
+        tid = await _start_fresh_thread(app)
+        return tid, False
+
+    max_app_restarts = max(
+        0,
+        int(prepared.spec.agent_config.get("max_codex_restarts") or DEFAULT_CODEX_RESTART_LIMIT),
+    )
+    app_restarts = 0
+
+    async def _restart_app(current_tid: str | None, cause: str) -> tuple[str | None, dict[str, Any] | None]:
+        nonlocal app, app_restarts
+        if prepared.proxy.fatal_upstream_error:
+            return None, {
+                "agent_id": prepared.spec.agent_id,
+                "status": "model_failed",
+                "reason": "codex_fatal_upstream_error",
+                "turns": state["turns"],
+                "runtime": "codex",
+            }
+        prev_exit_code = app.exit_code
+        prev_exit_reason = app.last_exit_reason or cause
+        await app.stop()
+        app_restarts += 1
+        if app_restarts > max_app_restarts:
+            prepared.append_event("codex_app_restarted", {
+                "runtime": "codex",
+                "restart": app_restarts,
+                "max_restarts": max_app_restarts,
+                "exit_code": prev_exit_code,
+                "exit_reason": prev_exit_reason,
+                "thread_id": current_tid,
+                "status": "exhausted",
+            })
+            return None, {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "codex_app_restart_exhausted",
+                "turns": state["turns"],
+                "runtime": "codex",
+            }
+        delay = min(30.0, 1.0 * (2 ** min(app_restarts - 1, 4)))
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            return None, None
+        except asyncio.TimeoutError:
+            pass
+        app = _make_app()
+        try:
+            await app.start()
+            new_tid, resumed_ok = await _resume_or_start_thread(current_tid)
+        except Exception as exc:
+            prepared.append_event("codex_app_restarted", {
+                "runtime": "codex",
+                "restart": app_restarts,
+                "max_restarts": max_app_restarts,
+                "exit_code": prev_exit_code,
+                "exit_reason": prev_exit_reason,
+                "thread_id": current_tid,
+                "status": "failed",
+                "error": type(exc).__name__,
+            })
+            return None, {
+                "agent_id": prepared.spec.agent_id,
+                "status": "infra_failed",
+                "reason": "codex_app_restart_failed",
+                "error": type(exc).__name__,
+                "turns": state["turns"],
+                "runtime": "codex",
+            }
+        prepared.append_event("codex_app_restarted", {
+            "runtime": "codex",
+            "restart": app_restarts,
+            "max_restarts": max_app_restarts,
+            "exit_code": prev_exit_code,
+            "exit_reason": prev_exit_reason,
+            "thread_id": new_tid,
+            "resumed": resumed_ok,
+            "status": "ok",
+        })
+        return new_tid, None
+
     try:
         await app.start()
-        state["pi_pid"] = app.pid
-        if prepared.bridge is not None:
-            prepared.bridge.set_allowed_peer_pid(app.pid)
         heartbeat_task = asyncio.create_task(
             _heartbeat_loop(
                 prepared.client,
                 state,
                 prepared.spec.heartbeat_s,
                 artifact_budget=prepared.artifact_budget,
+                runtime="codex",
             ),
             name="codex-heartbeat",
         )
         budget_task = asyncio.create_task(_budget_watch(), name="codex-budget-watch")
 
         saved_thread_id = _load_thread_id(prepared.thread_id_path)
-        resumed = False
-        thread_id: str | None = None
-        if saved_thread_id:
-            try:
-                res = await app.request(
-                    "thread/resume",
-                    {
-                        "threadId": saved_thread_id,
-                        "model": prepared.model_id,
-                        "modelProvider": "harness",
-                        "cwd": str(prepared.spec.workspace_root),
-                        "approvalPolicy": "never",
-                        "sandbox": "danger-full-access",
-                        "developerInstructions": prepared.system_prompt,
-                    },
-                    timeout_s=CODEX_THREAD_TIMEOUT_S,
-                )
-                thread_id = (res.get("thread") or {}).get("id") or saved_thread_id
-                resumed = True
-            except Exception:
-                thread_id = None
-        if not thread_id:
-            res = await app.request(
-                "thread/start",
-                {
-                    "model": prepared.model_id,
-                    "modelProvider": "harness",
-                    "cwd": str(prepared.spec.workspace_root),
-                    "approvalPolicy": "never",
-                    "sandbox": "danger-full-access",
-                    "developerInstructions": prepared.system_prompt,
-                },
-                timeout_s=CODEX_THREAD_TIMEOUT_S,
-            )
-            thread_id = (res.get("thread") or {}).get("id")
-            if not isinstance(thread_id, str) or not thread_id:
-                raise CodexRunnerError("thread/start returned no thread id")
-            _save_thread_id(prepared.thread_id_path, thread_id)
+        thread_id, resumed = await _resume_or_start_thread(saved_thread_id)
+        apply_codex_state_retention(
+            prepared.codex_home,
+            max_bytes=prepared.spec.pi_session_max_bytes,
+            active_thread_id=thread_id,
+            is_observer=False,
+            event_fn=prepared.append_event,
+            alerted_thresholds=alerted_state_thresholds,
+        )
 
         prepared.append_event("agent_started", {
             "runtime": "codex",
@@ -1199,6 +1741,28 @@ async def _run_prepared(
 
         first_turn = True
         while state["turns"] < max_turns and not stop_event.is_set():
+            now_mono = time.monotonic()
+            if now_mono >= next_state_guard:
+                next_state_guard = now_mono + CODEX_STATE_GUARD_INTERVAL_S
+                apply_codex_state_retention(
+                    prepared.codex_home,
+                    max_bytes=prepared.spec.pi_session_max_bytes,
+                    active_thread_id=thread_id,
+                    is_observer=False,
+                    event_fn=prepared.append_event,
+                    alerted_thresholds=alerted_state_thresholds,
+                )
+
+            if app.is_closed:
+                new_tid, restart_err = await _restart_app(thread_id, "closed_before_turn")
+                if restart_err is not None:
+                    return_value = restart_err
+                    break
+                if stop_event.is_set() or new_tid is None:
+                    break
+                thread_id = new_tid
+                continue
+
             if first_turn:
                 prompt = _prompt_with_snapshot(RESUME_PROMPT if resumed else INITIAL_PROMPT)
                 first_turn = False
@@ -1210,6 +1774,7 @@ async def _run_prepared(
 
             turn_done_event.clear()
             last_turn_result.clear()
+            compaction.begin_turn()
             try:
                 start_res = await app.request(
                     "turn/start",
@@ -1223,6 +1788,15 @@ async def _run_prepared(
                 turn_obj = start_res.get("turn") if isinstance(start_res.get("turn"), dict) else {}
                 current_turn_id = turn_obj.get("id")
             except Exception as exc:
+                if app.is_closed:
+                    new_tid, restart_err = await _restart_app(thread_id, "closed_on_turn_start")
+                    if restart_err is not None:
+                        return_value = restart_err
+                        break
+                    if stop_event.is_set() or new_tid is None:
+                        break
+                    thread_id = new_tid
+                    continue
                 failures += 1
                 if failures > max_failures or prepared.proxy.fatal_upstream_error:
                     return_value = {
@@ -1243,8 +1817,9 @@ async def _run_prepared(
 
             stop_wait = asyncio.create_task(stop_event.wait())
             turn_wait = asyncio.create_task(turn_done_event.wait())
-            done, pending = await asyncio.wait(
-                {stop_wait, turn_wait},
+            app_closed_wait = asyncio.create_task(app.closed_event.wait())
+            _done, pending = await asyncio.wait(
+                {stop_wait, turn_wait, app_closed_wait},
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for t in pending:
@@ -1252,7 +1827,7 @@ async def _run_prepared(
             await asyncio.gather(*pending, return_exceptions=True)
 
             if stop_event.is_set() and not turn_done_event.is_set():
-                if current_turn_id:
+                if current_turn_id and not app.is_closed:
                     try:
                         await app.request(
                             "turn/interrupt",
@@ -1271,10 +1846,21 @@ async def _run_prepared(
                 }
                 break
 
+            if not turn_done_event.is_set() and app.closed_event.is_set():
+                new_tid, restart_err = await _restart_app(thread_id, "app_exited_mid_turn")
+                if restart_err is not None:
+                    return_value = restart_err
+                    break
+                if stop_event.is_set() or new_tid is None:
+                    break
+                thread_id = new_tid
+                continue
+
             state["turns"] += 1
             state["rounds"] = state["turns"]
             status = str(last_turn_result.get("status") or "completed")
             err = last_turn_result.get("error")
+            compaction.end_turn(status)
             prepared.append_event("agent_turn", {
                 "runtime": "codex",
                 "turn": state["turns"],
@@ -1283,6 +1869,25 @@ async def _run_prepared(
                 "status": status,
                 "error": str(err)[:400] if err else None,
             })
+
+            if (
+                compaction.consecutive_failed_compactions >= max_failures
+                or compaction.consecutive_compaction_turns >= max_failures
+            ):
+                prepared.append_event("agent_error", {
+                    "runtime": "codex",
+                    "error": "codex_compaction_loop",
+                    "consecutive_failed_compactions": compaction.consecutive_failed_compactions,
+                    "consecutive_compaction_turns": compaction.consecutive_compaction_turns,
+                })
+                return_value = {
+                    "agent_id": prepared.spec.agent_id,
+                    "status": "infra_failed",
+                    "reason": "codex_compaction_loop",
+                    "turns": state["turns"],
+                    "runtime": "codex",
+                }
+                break
 
             if status == "failed":
                 failures += 1
@@ -1307,6 +1912,12 @@ async def _run_prepared(
         if stop_event.is_set() and return_value.get("status") == "stopped":
             reason = "budget_stop" if state.get("budget_stopped") else "signal"
             return_value["reason"] = reason
+            return_value["turns"] = state["turns"]
+        elif return_value.get("status") == "stopped" and state["turns"] >= max_turns:
+            return_value["status"] = "turns_exhausted"
+            return_value["reason"] = "max_turns"
+            return_value["turns"] = state["turns"]
+        else:
             return_value["turns"] = state["turns"]
 
         prepared.append_event("agent_stopped", {
@@ -1344,6 +1955,8 @@ def main(argv: list[str] | None = None) -> int:
     """Process entry point: ``python -m minecraft_harness.codex_runner``."""
     _ = argv
     real_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+    # Only the final JSON fallback may ever reach stdout.
+    sys.stdout = sys.stderr
     rpc_client: RpcClient | None = None
     prepared: PreparedCodexRunner | None = None
     early_stop = threading.Event()

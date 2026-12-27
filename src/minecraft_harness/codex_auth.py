@@ -32,6 +32,72 @@ JWT_AUTH_CLAIM = "https://api.openai.com/auth"
 class CodexAuthError(RuntimeError):
     """Raised when Codex OAuth credentials cannot be loaded or refreshed."""
 
+    def __init__(self, message: str, *, transient: bool = False,
+                 code: str | None = None) -> None:
+        super().__init__(message)
+        self.transient = bool(transient)
+        self.code = code
+
+
+_PERMANENT_OAUTH_ERROR_CODES = frozenset({
+    "invalid_grant",
+    "refresh_token_reused",
+    "invalid_client",
+    "unauthorized_client",
+    "access_denied",
+    "invalid_token",
+})
+DEFAULT_LOCK_TIMEOUT_S = 35.0
+DEFAULT_REFRESH_COOLDOWN_BASE_S = 2.0
+DEFAULT_REFRESH_COOLDOWN_MAX_S = 30.0
+DEFAULT_PERMANENT_COOLDOWN_S = 30.0
+
+
+def _stat_signature(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(path.parent), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _extract_oauth_error_code(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    err = payload.get("error")
+    if isinstance(err, str):
+        low = err.strip().lower()
+        if low in _PERMANENT_OAUTH_ERROR_CODES:
+            return low
+    elif isinstance(err, dict):
+        code = err.get("code")
+        if isinstance(code, str):
+            low = code.strip().lower()
+            if low in _PERMANENT_OAUTH_ERROR_CODES:
+                return low
+    return None
+
 
 def _decode_jwt_payload(token: str) -> dict[str, Any]:
     parts = token.split(".")
@@ -79,6 +145,8 @@ class CodexOAuthManager:
         token_url: str = DEFAULT_TOKEN_URL,
         client_id: str = DEFAULT_CLIENT_ID,
         timeout_s: float = 30.0,
+        lock_timeout_s: float | None = None,
+        trust_env: bool = False,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.auth_path = (
@@ -89,11 +157,61 @@ class CodexOAuthManager:
         self.token_url = token_url
         self.client_id = client_id
         self.timeout_s = max(1.0, float(timeout_s))
+        self.lock_timeout_s = (
+            max(0.1, float(lock_timeout_s))
+            if lock_timeout_s is not None
+            else max(DEFAULT_LOCK_TIMEOUT_S, self.timeout_s + 5.0)
+        )
+        self.trust_env = bool(trust_env)
         self._transport = transport
         self._lock = threading.Lock()
         self._cached_access_token: str | None = None
         self._cached_account_id: str | None = None
         self._cached_exp: float | None = None
+        self._cached_stat: tuple[int, int, int, int] | None = None
+        self._last_refresh_failure_error: CodexAuthError | None = None
+        self._last_refresh_failure_stat: tuple[int, int, int, int] | None = None
+        self._last_refresh_failure_until: float = 0.0
+        self._refresh_failure_count: int = 0
+
+    def _clear_refresh_failure(self) -> None:
+        self._last_refresh_failure_error = None
+        self._last_refresh_failure_stat = None
+        self._last_refresh_failure_until = 0.0
+        self._refresh_failure_count = 0
+
+    def _record_refresh_failure(
+        self,
+        exc: CodexAuthError,
+        disk_stat: tuple[int, int, int, int] | None,
+    ) -> None:
+        self._refresh_failure_count += 1
+        if exc.transient:
+            cooldown = min(
+                DEFAULT_REFRESH_COOLDOWN_MAX_S,
+                DEFAULT_REFRESH_COOLDOWN_BASE_S * (2 ** min(self._refresh_failure_count - 1, 4)),
+            )
+        else:
+            cooldown = DEFAULT_PERMANENT_COOLDOWN_S
+        self._last_refresh_failure_error = exc
+        self._last_refresh_failure_stat = disk_stat
+        self._last_refresh_failure_until = time.monotonic() + cooldown
+
+    def _acquire_flock(self, lock_fd: int) -> None:
+        deadline = time.monotonic() + self.lock_timeout_s
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CodexAuthError(
+                        "Timed out waiting for Codex auth lock",
+                        transient=True,
+                        code="lock_timeout",
+                    ) from None
+                time.sleep(min(0.05, remaining))
 
     def get_credentials(
         self,
@@ -104,14 +222,26 @@ class CodexOAuthManager:
         """Return ``(access_token, account_id)``, refreshing safely if needed."""
         now = time.time()
         with self._lock:
+            cur_stat = _stat_signature(self.auth_path)
             if (
                 not force_refresh
                 and self._cached_access_token
                 and self._cached_account_id
-                and self._cached_exp is not None
-                and self._cached_exp - now > self.refresh_margin_s
+                and cur_stat is not None
+                and cur_stat == self._cached_stat
+                and (
+                    self._cached_exp is None
+                    or self._cached_exp - now > self.refresh_margin_s
+                )
             ):
                 return self._cached_access_token, self._cached_account_id
+
+            if (
+                self._last_refresh_failure_error is not None
+                and cur_stat is not None
+                and cur_stat != self._last_refresh_failure_stat
+            ):
+                self._clear_refresh_failure()
 
             self.auth_path.parent.mkdir(parents=True, exist_ok=True)
             lock_fd = os.open(
@@ -120,7 +250,7 @@ class CodexOAuthManager:
                 0o600,
             )
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                self._acquire_flock(lock_fd)
                 return self._locked_get_or_refresh(
                     force_refresh=force_refresh,
                     failed_token=failed_token,
@@ -140,7 +270,8 @@ class CodexOAuthManager:
             ) from None
         except OSError as exc:
             raise CodexAuthError(
-                f"Codex auth file is unreadable ({exc.strerror or type(exc).__name__})"
+                f"Codex auth file is unreadable ({exc.strerror or type(exc).__name__})",
+                transient=True,
             ) from None
         try:
             doc = json.loads(raw)
@@ -166,9 +297,11 @@ class CodexOAuthManager:
                 os.fsync(handle.fileno())
             os.replace(tmp_name, str(self.auth_path))
             tmp_name = ""
+            _fsync_parent_dir(self.auth_path)
         except OSError as exc:
             raise CodexAuthError(
-                f"Failed to persist refreshed Codex auth ({exc.strerror or type(exc).__name__})"
+                f"Failed to persist refreshed Codex auth ({exc.strerror or type(exc).__name__})",
+                transient=True,
             ) from None
         finally:
             if fd >= 0:
@@ -188,6 +321,14 @@ class CodexOAuthManager:
         force_refresh: bool,
         failed_token: str | None,
     ) -> tuple[str, str]:
+        disk_stat = _stat_signature(self.auth_path)
+        if (
+            self._last_refresh_failure_error is not None
+            and disk_stat is not None
+            and disk_stat != self._last_refresh_failure_stat
+        ):
+            self._clear_refresh_failure()
+
         doc = self._read_auth_document()
         tokens = doc.get("tokens")
         if not isinstance(tokens, dict):
@@ -199,8 +340,12 @@ class CodexOAuthManager:
         if isinstance(access_token, str) and access_token.strip():
             access_token = access_token.strip()
             exp = _extract_exp(access_token)
+            if exp is None and access_token == self._cached_access_token:
+                exp = self._cached_exp
             account_id = _extract_account_id(tokens, access_token)
-            disk_is_fresh = exp is not None and (exp - now > self.refresh_margin_s)
+            # When an access token lacks a JWT exp claim, avoid rotating the
+            # refresh token on every request; refresh only on explicit 401.
+            disk_is_fresh = True if exp is None else (exp - now > self.refresh_margin_s)
             differs_from_failed = (
                 not force_refresh or (failed_token is not None and access_token != failed_token)
             )
@@ -208,6 +353,8 @@ class CodexOAuthManager:
                 self._cached_access_token = access_token
                 self._cached_account_id = account_id
                 self._cached_exp = exp
+                self._cached_stat = disk_stat
+                self._clear_refresh_failure()
                 return access_token, account_id
 
         if not isinstance(refresh_token, str) or not refresh_token.strip():
@@ -215,14 +362,27 @@ class CodexOAuthManager:
                 "Codex OAuth access token is expired or invalid and no refresh_token is available"
             )
 
-        new_access, new_refresh, expires_in = self._refresh_token(refresh_token.strip())
+        if (
+            self._last_refresh_failure_error is not None
+            and disk_stat == self._last_refresh_failure_stat
+            and time.monotonic() < self._last_refresh_failure_until
+        ):
+            raise self._last_refresh_failure_error
+
+        try:
+            new_access, new_refresh, expires_in = self._refresh_token(refresh_token.strip())
+        except CodexAuthError as exc:
+            self._record_refresh_failure(exc, disk_stat)
+            raise
         updated_tokens = dict(tokens)
         updated_tokens["access_token"] = new_access
         if new_refresh:
             updated_tokens["refresh_token"] = new_refresh
         account_id = _extract_account_id(updated_tokens, new_access)
         if not account_id:
-            raise CodexAuthError("Refreshed Codex OAuth token is missing account_id")
+            err = CodexAuthError("Refreshed Codex OAuth token is missing account_id")
+            self._record_refresh_failure(err, disk_stat)
+            raise err
         updated_tokens["account_id"] = account_id
         doc = dict(doc)
         doc["tokens"] = updated_tokens
@@ -237,6 +397,8 @@ class CodexOAuthManager:
         self._cached_access_token = new_access
         self._cached_account_id = account_id
         self._cached_exp = exp
+        self._cached_stat = _stat_signature(self.auth_path)
+        self._clear_refresh_failure()
         return new_access, account_id
 
     def _refresh_token(self, refresh_token: str) -> tuple[str, str | None, float | None]:
@@ -249,7 +411,7 @@ class CodexOAuthManager:
             with httpx.Client(
                 timeout=self.timeout_s,
                 transport=self._transport,
-                trust_env=True,
+                trust_env=self.trust_env,
             ) as client:
                 response = client.post(
                     self.token_url,
@@ -258,21 +420,39 @@ class CodexOAuthManager:
                 )
         except httpx.HTTPError as exc:
             raise CodexAuthError(
-                f"Codex OAuth token refresh request failed ({type(exc).__name__})"
+                f"Codex OAuth token refresh request failed ({type(exc).__name__})",
+                transient=True,
             ) from None
         if response.status_code >= 400:
+            code = _extract_oauth_error_code(response)
+            transient = (
+                code is None
+                and (response.status_code in {408, 425, 429} or response.status_code >= 500)
+            )
+            suffix = f" ({code})" if code else ""
             raise CodexAuthError(
-                f"Codex OAuth token refresh rejected with HTTP {response.status_code}"
+                f"Codex OAuth token refresh rejected with HTTP {response.status_code}{suffix}",
+                transient=transient,
+                code=code,
             )
         try:
             payload = response.json()
         except ValueError:
-            raise CodexAuthError("Codex OAuth token refresh returned invalid JSON") from None
+            raise CodexAuthError(
+                "Codex OAuth token refresh returned invalid JSON",
+                transient=True,
+            ) from None
         if not isinstance(payload, dict):
-            raise CodexAuthError("Codex OAuth token refresh returned non-object JSON")
+            raise CodexAuthError(
+                "Codex OAuth token refresh returned non-object JSON",
+                transient=True,
+            )
         access = payload.get("access_token")
         if not isinstance(access, str) or not access.strip():
-            raise CodexAuthError("Codex OAuth token refresh response missing access_token")
+            raise CodexAuthError(
+                "Codex OAuth token refresh response missing access_token",
+                transient=True,
+            )
         refresh = payload.get("refresh_token")
         new_refresh = refresh.strip() if isinstance(refresh, str) and refresh.strip() else None
         raw_exp = payload.get("expires_in")

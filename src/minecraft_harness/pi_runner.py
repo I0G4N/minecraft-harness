@@ -1955,13 +1955,15 @@ def _process_rss_bytes() -> int:
 
 async def _heartbeat_loop(client: RpcClient, state: dict[str, Any],
                           interval_s: float,
-                          artifact_budget: ArtifactBudget | None = None) -> None:
+                          artifact_budget: ArtifactBudget | None = None,
+                          *,
+                          runtime: str = "pi") -> None:
     timeout_s = max(HEARTBEAT_CALL_MIN_TIMEOUT_SECONDS,
                     min(HEARTBEAT_CALL_MAX_TIMEOUT_SECONDS, interval_s * 2))
     while True:
         await asyncio.sleep(interval_s)
         payload = {"turns": _turns(state), "status": state.get("status", "running"),
-                   "rss_bytes": _process_rss_bytes(), "runtime": "pi"}
+                   "rss_bytes": _process_rss_bytes(), "runtime": runtime}
         if state.get("pi_pid"):
             payload["pi_pid"] = int(state["pi_pid"])
         if artifact_budget is not None:

@@ -179,7 +179,9 @@ class PiObserverBridge:
             def setup(self) -> None:
                 super().setup()
                 try:
-                    self.connection.settimeout(30.0)
+                    # Leave 20s headroom above web.timeout_s (default 30s) plus
+                    # artifact fsync / SQLite contention / JSON serialization.
+                    self.connection.settimeout(50.0)
                 except OSError:
                     pass
 

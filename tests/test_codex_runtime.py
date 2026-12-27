@@ -655,6 +655,769 @@ class CodexRuntimeTests(unittest.TestCase):
             self.assertNotIn("/run/mc-broker", obs_joined)
             self.assertIn("minecraft_harness.codex_observer_runner", obs_args)
 
+    def test_zero_usage_and_usage_cache_write_tokens(self) -> None:
+        from minecraft_harness.pi_model_proxy import ZERO_USAGE
+        from minecraft_harness.usage import estimate_cost, normalize_usage
+
+        rates = {"input": 2.0, "cached_input": 0.1, "output": 10.0, "reasoning": 10.0}
+        est = estimate_cost(ZERO_USAGE, rates)
+        self.assertTrue(est["complete"])
+        self.assertEqual(est["cost_usd"], 0.0)
+
+        live_zero_cw = {
+            "input_tokens": 1000,
+            "input_tokens_details": {
+                "cached_tokens": 900,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0},
+            },
+            "output_tokens": 100,
+            "output_tokens_details": {"reasoning_tokens": 40},
+            "total_tokens": 1100,
+        }
+        norm_zero = normalize_usage(live_zero_cw)
+        self.assertEqual(norm_zero["input_tokens"], 1000)
+        self.assertEqual(norm_zero["noncached_input_tokens"], 100)
+        self.assertEqual(norm_zero["cache_creation_input_tokens"], 0)
+        self.assertFalse(norm_zero["unsupported_cache_creation"])
+        self.assertEqual(norm_zero["warnings"], [])
+        self.assertEqual(norm_zero["cache_write_tokens_details"], {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0})
+        self.assertEqual(norm_zero, normalize_usage(norm_zero))
+        self.assertTrue(estimate_cost(norm_zero, rates)["complete"])
+
+        nonzero_cw = {
+            "input_tokens": 1000,
+            "input_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 50},
+            "output_tokens": 100,
+            "output_tokens_details": {"reasoning_tokens": 20},
+        }
+        norm_nz = normalize_usage(nonzero_cw)
+        self.assertIsNone(norm_nz["input_tokens"])
+        self.assertIsNone(norm_nz["noncached_input_tokens"])
+        self.assertEqual(norm_nz["cache_creation_input_tokens"], 50)
+        self.assertTrue(norm_nz["unsupported_cache_creation"])
+        self.assertIn("cache_creation_semantics_unknown", norm_nz["warnings"])
+        self.assertEqual(norm_nz, normalize_usage(norm_nz))
+
+        nonzero_detail = {
+            "input_tokens": 1000,
+            "input_tokens_details": {
+                "cached_tokens": 800,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 10, "ttl_12h_tokens": 0},
+            },
+            "output_tokens": 100,
+        }
+        norm_nd = normalize_usage(nonzero_detail)
+        self.assertIsNone(norm_nd["input_tokens"])
+        self.assertTrue(norm_nd["unsupported_cache_creation"])
+
+    def test_responses_sse_capture_dedupe_backfill_and_incomplete(self) -> None:
+        cap = _ResponsesSSECapture()
+        # Simulate 35 distinct tool calls emitted in both output_item.done and response.completed.output.
+        outputs: list[dict[str, Any]] = []
+        for idx in range(35):
+            item = {
+                "type": "function_call",
+                "call_id": f"call_{idx}",
+                "name": "shell",
+                "arguments": json.dumps({"idx": idx}),
+            }
+            outputs.append(item)
+            cap.feed(
+                f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode()
+            )
+        # Also include 2 message items and 2 reasoning items with NO deltas.
+        outputs.extend([
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "r1 "}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "r2"}]},
+            {"type": "message", "content": [{"type": "output_text", "text": "m1 "}]},
+            {"type": "message", "content": [{"type": "output_text", "text": "m2"}]},
+        ])
+        cap.feed(
+            f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': {'id': 'r_dedup', 'model': 'gpt-6.2-sol', 'status': 'completed', 'output': outputs, 'usage': {'input_tokens': 10, 'output_tokens': 5}}})}\n\n".encode()
+        )
+        cap.finish()
+        doc = cap.document()
+        self.assertEqual(len(doc["tool_calls"]), 35)
+        self.assertEqual(doc["content"], "m1 m2")
+        self.assertEqual(doc["reasoning_content"], "r1 r2")
+
+        # response.incomplete should be terminal and preserve usage + incomplete_details.
+        inc = _ResponsesSSECapture()
+        inc.feed(
+            b'event: response.incomplete\n'
+            b'data: {"type":"response.incomplete","response":{"id":"r_inc","model":"gpt-6.2-sol","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":100},"output_tokens":200,"output_tokens_details":{"reasoning_tokens":50}}}}\n\n'
+        )
+        inc.finish()
+        self.assertTrue(inc.done)
+        self.assertFalse(inc.failed)
+        self.assertEqual(inc.finish_reason, "incomplete")
+        self.assertEqual(inc.incomplete_details, {"reason": "max_output_tokens"})
+        self.assertEqual(inc.usage["output_tokens"], 200)
+
+        # response.failed captures error_code cleanly.
+        fail = _ResponsesSSECapture()
+        fail.feed(
+            b'event: response.failed\n'
+            b'data: {"type":"response.failed","response":{"status":"failed","error":{"code":"model_not_found","message":"no such model"}}}\n\n'
+        )
+        fail.finish()
+        self.assertTrue(fail.failed)
+        self.assertEqual(fail.error_code, "model_not_found")
+
+    def test_proxy_capture_failed_ends_stream_and_classifies_fatal_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = _fake_jwt(time.time() + 3600, "acct-fail")
+            auth_path = Path(tmp) / "auth.json"
+            _write_auth(auth_path, tok, "rt-fail", "acct-fail")
+            auth_mgr = CodexOAuthManager(auth_path, transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+
+            for code, expect_fatal in (("model_not_found", True), ("context_length_exceeded", False)):
+                sse = (
+                    f'event: response.failed\n'
+                    f'data: {json.dumps({"type": "response.failed", "response": {"status": "failed", "error": {"code": code, "message": code}}})}\n\n'
+                ).encode("utf-8")
+                proxy_rpc, _recorded = _fake_rpc_client()
+                proxy = PiModelProxy(
+                    {"kind": "codex_responses", "base_url": "https://chatgpt.com/backend-api/codex", "model": "gpt-6.2-sol"},
+                    proxy_rpc,
+                    agent_id="player1",
+                    client_api_key="k",
+                    runtime_label="codex",
+                    codex_auth=auth_mgr,
+                    transport=httpx.MockTransport(
+                        lambda _r, body=sse: httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+                    ),
+                )
+                try:
+                    url = proxy.start().rsplit("/v1", 1)[0] + MODEL_FORWARDER_CODEX_PATH
+                    with httpx.Client(timeout=10.0) as client:
+                        resp = client.post(url, json={"model": "gpt-6.2-sol", "input": []}, headers={"authorization": "Bearer k"})
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("response.failed", resp.text)
+                    self.assertEqual(proxy.fatal_upstream_error, expect_fatal)
+                finally:
+                    proxy.stop()
+
+    def test_codex_auth_exp_none_stat_cache_cooldown_and_trust_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_path = Path(tmp) / "auth.json"
+            # Opaque token with no JWT exp claim must NOT rotate on every call.
+            _write_auth(auth_path, "opaque-access-token", "rt-1", "acct-op")
+            calls = 0
+
+            def refresh_handler(_req: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                return httpx.Response(503, json={"error": "temporarily_unavailable"})
+
+            mgr = CodexOAuthManager(auth_path, transport=httpx.MockTransport(refresh_handler))
+            self.assertFalse(mgr.trust_env)
+            tok1, acct1 = mgr.get_credentials()
+            tok2, acct2 = mgr.get_credentials()
+            self.assertEqual((tok1, acct1), ("opaque-access-token", "acct-op"))
+            self.assertEqual((tok2, acct2), ("opaque-access-token", "acct-op"))
+            self.assertEqual(calls, 0)
+
+            # Force refresh hitting 503 raises transient error and triggers cooldown.
+            with self.assertRaises(CodexAuthError) as ctx1:
+                mgr.get_credentials(force_refresh=True, failed_token="opaque-access-token")
+            self.assertTrue(ctx1.exception.transient)
+            with self.assertRaises(CodexAuthError) as ctx2:
+                mgr.get_credentials(force_refresh=True, failed_token="opaque-access-token")
+            self.assertTrue(ctx2.exception.transient)
+            self.assertEqual(calls, 1)
+
+            # Updating auth.json on disk clears cooldown and refreshes in-memory cache immediately.
+            tok_fresh = _fake_jwt(time.time() + 3600, "acct-op")
+            _write_auth(auth_path, tok_fresh, "rt-2", "acct-op")
+            os.utime(auth_path, (time.time() + 2, time.time() + 2))
+            tok3, _acct3 = mgr.get_credentials()
+            self.assertEqual(tok3, tok_fresh)
+            self.assertEqual(calls, 1)
+
+            # Permanent invalid_grant error is non-transient.
+            tok_exp = _fake_jwt(time.time() - 60, "acct-ig")
+            ig_path = Path(tmp) / "auth_ig.json"
+            _write_auth(ig_path, tok_exp, "rt-bad", "acct-ig")
+            mgr_ig = CodexOAuthManager(
+                ig_path,
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(400, json={"error": "invalid_grant"})
+                ),
+            )
+            with self.assertRaises(CodexAuthError) as ig_ctx:
+                mgr_ig.get_credentials()
+            self.assertFalse(ig_ctx.exception.transient)
+            self.assertEqual(ig_ctx.exception.code, "invalid_grant")
+
+    def test_forwarder_transient_refresh_returns_503_not_401(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_old = _fake_jwt(time.time() + 3600, "acct-503")
+            auth_path = Path(tmp) / "auth.json"
+            _write_auth(auth_path, tok_old, "rt-503", "acct-503")
+            auth_mgr = CodexOAuthManager(
+                auth_path,
+                transport=httpx.MockTransport(lambda _r: httpx.Response(503, json={"error": "down"})),
+            )
+            fwd_sock = Path("/tmp") / f"mc-fwd-503-{os.getpid()}-{int(time.time() * 1000)}.sock"
+            fwd_token = "tok-" + "z" * 24
+            model_cfg = {
+                "kind": "codex_responses",
+                "base_url": "https://chatgpt.com/backend-api/codex",
+                "model": "gpt-6.2-sol",
+                "timeout_s": 15,
+            }
+            forwarder = PiModelForwarder(
+                model_cfg,
+                socket_path=fwd_sock,
+                token=fwd_token,
+                transport=httpx.MockTransport(lambda _r: httpx.Response(401, json={"error": "expired"})),
+                codex_auth=auth_mgr,
+            )
+            proxy_rpc, _rec = _fake_rpc_client()
+            proxy = PiModelProxy(
+                {**model_cfg, "model_forwarder_socket": str(fwd_sock)},
+                proxy_rpc,
+                agent_id="player1",
+                client_api_key="pk-503",
+                forwarder_token=fwd_token,
+                runtime_label="codex",
+            )
+            try:
+                forwarder.start()
+                url = proxy.start().rsplit("/v1", 1)[0] + MODEL_FORWARDER_CODEX_PATH
+                with httpx.Client(timeout=10.0) as client:
+                    resp = client.post(url, json={"model": "gpt-6.2-sol", "input": []}, headers={"authorization": "Bearer pk-503"})
+                self.assertEqual(resp.status_code, 503)
+                self.assertFalse(proxy.fatal_upstream_error)
+            finally:
+                proxy.stop()
+                forwarder.stop()
+                if fwd_sock.exists():
+                    fwd_sock.unlink()
+
+    def test_codex_large_non_sse_json_and_chunked_post(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = _fake_jwt(time.time() + 3600, "acct-big")
+            auth_path = Path(tmp) / "auth.json"
+            _write_auth(auth_path, tok, "rt-big", "acct-big")
+            auth_mgr = CodexOAuthManager(auth_path, transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+            big_payload = json.dumps({
+                "id": "r_big",
+                "model": "gpt-6.2-sol",
+                "blob": "x" * (3 * 1024 * 1024),
+                "usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 10},
+            }).encode("utf-8")
+            self.assertGreater(len(big_payload), 3 * 1024 * 1024)
+            fwd_sock = Path("/tmp") / f"mc-fwd-big-{os.getpid()}-{int(time.time() * 1000)}.sock"
+            fwd_token = "tok-" + "b" * 24
+            model_cfg = {
+                "kind": "codex_responses",
+                "base_url": "https://chatgpt.com/backend-api/codex",
+                "model": "gpt-6.2-sol",
+                "timeout_s": 30,
+            }
+            forwarder = PiModelForwarder(
+                model_cfg,
+                socket_path=fwd_sock,
+                token=fwd_token,
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, content=big_payload, headers={"content-type": "application/json"})
+                ),
+                codex_auth=auth_mgr,
+            )
+            proxy_rpc, _rec = _fake_rpc_client()
+            proxy = PiModelProxy(
+                {**model_cfg, "model_forwarder_socket": str(fwd_sock)},
+                proxy_rpc,
+                agent_id="player1",
+                client_api_key="pk-big",
+                forwarder_token=fwd_token,
+                runtime_label="codex",
+            )
+            try:
+                forwarder.start()
+                url = proxy.start().rsplit("/v1", 1)[0] + MODEL_FORWARDER_CODEX_PATH
+                body_bytes = json.dumps({"model": "gpt-6.2-sol", "input": []}).encode("utf-8")
+
+                def _gen():
+                    yield body_bytes[:10]
+                    yield body_bytes[10:]
+
+                with httpx.Client(timeout=20.0) as client:
+                    resp = client.post(
+                        url,
+                        content=_gen(),
+                        headers={"authorization": "Bearer pk-big", "content-type": "application/json"},
+                    )
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(len(resp.content), len(big_payload))
+                self.assertEqual(json.loads(resp.content)["id"], "r_big")
+            finally:
+                proxy.stop()
+                forwarder.stop()
+                if fwd_sock.exists():
+                    fwd_sock.unlink()
+
+    def test_mcp_server_schema_and_exception_survival(self) -> None:
+        from minecraft_harness.codex_mcp_server import _TOOL_SCHEMAS, serve_stdio
+        import io
+        from unittest.mock import patch
+
+        ref_schema = _TOOL_SCHEMAS["observer_report"]["inputSchema"]["properties"]["findings"]["items"]["properties"]["evidence_refs"]["items"]
+        self.assertEqual(len(ref_schema["oneOf"]), 3)
+        self.assertEqual(ref_schema["oneOf"][1]["pattern"], "^[a-f0-9]{64}$")
+        self.assertIn("hash", ref_schema["oneOf"][2]["properties"])
+        self.assertIn("sha256", ref_schema["oneOf"][2]["properties"])
+
+        stdin_data = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "records_read", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}),
+        ]) + "\n"
+        out_buf = io.StringIO()
+        with (
+            patch("minecraft_harness.codex_mcp_server._call_bridge", side_effect=RuntimeError("boom")),
+            patch.object(sys, "stdin", io.StringIO(stdin_data)),
+            patch.object(sys, "stdout", out_buf),
+        ):
+            rc = serve_stdio({"socket_path": "/tmp/unused.sock", "token": "t", "tools": ["records_read"]})
+        self.assertEqual(rc, 0)
+        lines = [json.loads(x) for x in out_buf.getvalue().strip().splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0]["result"]["isError"])
+        self.assertIn("RuntimeError", lines[0]["result"]["content"][0]["text"])
+        self.assertEqual(lines[1]["result"], {})
+
+    def test_tool_bridge_author_and_observer_bridge_timeout(self) -> None:
+        from minecraft_harness.pi_tool_bridge import PiToolBridge
+        import inspect
+        from minecraft_harness import pi_observer_bridge, pi_tool_bridge
+
+        rpc, _ = _fake_rpc_client()
+        bridge = PiToolBridge(rpc, agent_id="player1")
+        params = bridge._validate("memory_write", {
+            "scope": "team",
+            "path": "notes.md",
+            "content": "hello",
+            "expected_revision": 0,
+            "author": "player1",
+        })
+        self.assertEqual(params["author"], "player1")
+        self.assertIn("settimeout(50.0)", inspect.getsource(pi_observer_bridge))
+        self.assertIn("settimeout(50.0)", inspect.getsource(pi_tool_bridge))
+
+    def test_pi_security_non_utf8_stat_and_start_ticks_reuse(self) -> None:
+        from unittest.mock import patch
+        from minecraft_harness.pi_security import _read_proc_ppid
+
+        bad_stat = b"123 (\xff\xfe) S 42 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 9999 0 0\n"
+        with patch.object(Path, "read_bytes", return_value=bad_stat):
+            self.assertEqual(_read_proc_ppid(123), 42)
+
+        uid = os.getuid()
+        with (
+            patch("minecraft_harness.pi_security._read_proc_start_ticks", return_value=100),
+            patch("minecraft_harness.pi_security.unix_peer_credentials", return_value=(5555, uid, os.getgid())),
+        ):
+            gate = PeerCredGate(allowed_pid=5555, allowed_uid=uid)
+            with patch("minecraft_harness.pi_security._read_proc_start_ticks", return_value=200):
+                self.assertFalse(gate.peer_allowed(object()))
+            with patch("minecraft_harness.pi_security._read_proc_start_ticks", return_value=100):
+                self.assertTrue(gate.peer_allowed(object()))
+
+    def test_codex_state_retention_and_compaction_dedupe(self) -> None:
+        from minecraft_harness.codex_runner import _CompactionTracker, _is_tool_item_error, apply_codex_state_retention
+
+        self.assertTrue(_is_tool_item_error({"type": "mcpToolCall", "result": {"isError": True, "content": []}}))
+        self.assertFalse(_is_tool_item_error({"type": "mcpToolCall", "result": {"isError": False, "content": []}}))
+
+        tracker = _CompactionTracker()
+        tracker.begin_turn()
+        self.assertTrue(tracker.record_item_compaction({"id": "c1", "status": "completed"}))
+        self.assertFalse(tracker.record_item_compaction({"id": "c1", "status": "completed"}))
+        self.assertFalse(tracker.record_thread_compacted())
+        self.assertTrue(tracker.record_item_compaction({"id": "c2", "status": "failed"}))
+        self.assertEqual(tracker.consecutive_failed_compactions, 1)
+        tracker.end_turn("failed")
+        self.assertEqual(tracker.consecutive_failed_compactions, 1)
+        tracker.begin_turn()
+        self.assertTrue(tracker.record_thread_compacted())
+        tracker.end_turn("completed")
+        self.assertEqual(tracker.consecutive_failed_compactions, 0)
+        self.assertEqual(tracker.consecutive_compaction_turns, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp) / "codex"
+            sess = codex_home / "sessions" / "2026"
+            sess.mkdir(parents=True)
+            old_ts = time.time() - 3600
+            for idx in range(5):
+                p = sess / f"rollout-old-{idx}.jsonl"
+                p.write_text("x" * 200, encoding="utf-8")
+                os.utime(p, (old_ts + idx, old_ts + idx))
+            active = sess / "rollout-active-thread.jsonl"
+            active.write_text("y" * 200, encoding="utf-8")
+            os.utime(active, (old_ts, old_ts))
+            db = codex_home / "state_5.sqlite"
+            db.write_bytes(b"sqlite")
+
+            events: list[tuple[str, dict[str, Any]]] = []
+            res = apply_codex_state_retention(
+                codex_home,
+                max_bytes=500,
+                active_thread_id="active-thread",
+                keep_rollouts=2,
+                is_observer=True,
+                event_fn=lambda k, p: events.append((k, p)),
+                alerted_thresholds=set(),
+            )
+            self.assertEqual(res["removed_files"], 3)
+            self.assertTrue(active.exists())
+            self.assertTrue(db.exists())
+            self.assertTrue(any(k == "codex_state_retention" for k, _ in events))
+            self.assertTrue(any(k == "pi_retention_pressure" for k, _ in events))
+
+    def test_codex_app_server_crash_resume_and_observer_parity(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+        from minecraft_harness import codex_observer_runner, codex_runner
+        from minecraft_harness.pi_runner import PiEnvironment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pkg = tmp_path / "pkg"
+            (pkg / "bin").mkdir(parents=True)
+            fake_codex = pkg / "bin" / "codex"
+            # Fake codex app-server that supports:
+            # - crash mid-turn on turn 1 (exit 137)
+            # - oversized stdout line mode when env FAKE_MODE=oversize
+            # - resume timeout on first attempt when FAKE_MODE=resume_once
+            # - normal completion on restart
+            fake_codex.write_text(
+                f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+marker = Path(os.environ["HOME"]) / "boot_count"
+boot = int(marker.read_text()) + 1 if marker.exists() else 1
+marker.write_text(str(boot))
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "thread/resume":
+        if boot == 1 and os.environ.get("FAKE_RESUME_FAIL_ONCE") == "1":
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "error": {{"message": "temp err"}}}}) + "\\n")
+            sys.stdout.flush()
+        else:
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": msg["params"]["threadId"]}}}}}}) + "\\n")
+            sys.stdout.flush()
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": f"thr-{{boot}}"}}}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": f"turn-{{boot}}"}}}}}}) + "\\n")
+        sys.stdout.flush()
+        if boot == 1:
+            sys.exit(1)
+        # Emit duplicate compaction, failed MCP tool, and completed turn.
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": f"thr-{{boot}}", "item": {{"id": "cmp-1", "type": "contextCompaction", "status": "completed"}}}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "thread/compacted", "params": {{"threadId": f"thr-{{boot}}"}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": f"thr-{{boot}}", "item": {{"id": "m1", "type": "mcpToolCall", "tool": "web_search", "result": {{"isError": True, "content": [{{"type": "text", "text": "err"}}]}}}}}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": f"turn-{{boot}}", "status": "completed"}}}}}}) + "\\n")
+        sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_codex, 0o755)
+            cache = tmp_path / "models_cache.json"
+            cache.write_text('{"models":[]}', encoding="utf-8")
+            state_root = tmp_path / "state"
+            ws_root = tmp_path / "ws"
+            ref_root = tmp_path / "ref"
+            ref_root.mkdir(parents=True)
+            spec_path = tmp_path / "spec.json"
+            spec_path.write_text(json.dumps({
+                "run_id": "r1",
+                "agent_id": "player1",
+                "role": "player",
+                "state_root": str(state_root),
+                "workspace_root": str(ws_root),
+                "reference_root": str(ref_root),
+                "codex_package_dir": str(pkg),
+                "codex_models_cache": str(cache),
+                "pi_model": {"kind": "codex_responses", "model": "gpt-6.2-sol", "base_url": "https://chatgpt.com/backend-api/codex"},
+                "agent_config": {"agent_id": "player1", "profile": "paper_aligned", "max_turns": 1, "program_timeout_ms": 95000, "max_codex_restarts": 2},
+                "web_enabled": False,
+            }), encoding="utf-8")
+            events: list[tuple[str, dict[str, Any]]] = []
+            finished: list[dict[str, Any]] = []
+
+            class _FakeRpc:
+                def call_sync(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                    params = params or {}
+                    if method == "recorder.append":
+                        events.append((str(params.get("kind")), dict(params.get("payload") or {})))
+                        return {"seq": len(events)}
+                    if method == "recorder.put_artifact":
+                        return {"sha256": "a" * 64, "bytes": len(str(params.get("text", "")))}
+                    if method == "pi.budget.snapshot":
+                        return {"self": {"used_bytes": 0, "limit_bytes": 1000000}, "limits": {"per_agent_bytes": 1000000}}
+                    if method == "pi.budget.take":
+                        return {"allowed": True, "used_bytes": int(params.get("bytes", 0)), "limit_bytes": 1000000}
+                    return {}
+
+                async def call(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                    if method == "runner.finished":
+                        finished.append(dict(params or {}))
+                        return {"ok": True}
+                    if method == "budget.stop_requested":
+                        return False
+                    return self.call_sync(method, params)
+
+            env = PiEnvironment(
+                socket_path=tmp_path / "rpc.sock",
+                token="t" * 24,
+                agent_id="player1",
+                role="player",
+                spec_path=spec_path,
+                run_id="r1",
+            )
+            prepared = codex_runner._prepare(env, _FakeRpc())
+            try:
+                child_env = codex_runner.codex_child_env(
+                    codex_home=prepared.codex_home,
+                    home_dir=prepared.home_dir,
+                    tmp_dir=prepared.tmp_dir,
+                    codex_package_dir=pkg,
+                    proxy_key="pk",
+                    program_timeout_ms=95000,
+                )
+                self.assertEqual(child_env["MC_PROGRAM_TIMEOUT_MS"], "95000")
+                prepared.thread_id_path.write_text("thr-saved\n", encoding="utf-8")
+                with patch.object(codex_runner, "CODEX_THREAD_RESUME_TIMEOUT_S", 5.0):
+                    rc = asyncio.run(codex_runner._run_prepared(prepared, threading.Event(), sys.stderr))
+                self.assertEqual(rc, 0)
+                self.assertTrue(any(k == "codex_app_restarted" and p.get("status") == "ok" for k, p in events))
+                self.assertEqual(sum(1 for k, _ in events if k == "context_compacted"), 1)
+                tool_results = [p for k, p in events if k == "tool_result"]
+                self.assertEqual(len(tool_results), 1)
+                self.assertTrue(tool_results[0]["is_error"])
+                self.assertEqual(len(finished), 1)
+                self.assertEqual(finished[0]["result"]["turns"], 1)
+            finally:
+                prepared.proxy.stop()
+
+            # Observer parity: failed observer_report ignored, partial records_read advances only to next_cursor,
+            # peek_updates triggers nudge, review_cap_aborted prevents interrupt spam, max_reviews -> turns_exhausted.
+            obs_bin = pkg / "bin" / "codex_obs"
+            obs_bin.write_text(
+                f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+turn_num = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": "obs-thr-1"}}}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        turn_num += 1
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": f"ot-{{turn_num}}"}}}}}}) + "\\n")
+        sys.stdout.flush()
+        if turn_num == 1:
+            # Partial records_read (next_cursor=250, latest_event_seq=800) + rejected observer_report (isError=true).
+            rr = json.dumps({{"next_cursor": 250, "latest_event_seq": 800, "events": [{{"event_seq": 250}}]}})
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "rr1", "type": "mcpToolCall", "tool": "records_read", "result": {{"isError": False, "content": [{{"type": "text", "text": rr}}]}}}}}}}}) + "\\n")
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "rep-bad", "type": "mcpToolCall", "tool": "observer_report", "result": {{"isError": True, "content": [{{"type": "text", "text": "invalid"}}]}}}}}}}}) + "\\n")
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": f"ot-{{turn_num}}", "status": "completed"}}}}}}) + "\\n")
+        else:
+            # Nudge turn lands valid report.
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "rep-ok", "type": "mcpToolCall", "tool": "observer_report", "result": {{"isError": False, "content": [{{"type": "text", "text": "ok"}}]}}}}}}}}) + "\\n")
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": f"ot-{{turn_num}}", "status": "completed"}}}}}}) + "\\n")
+        sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            os.chmod(obs_bin, 0o755)
+            # Symlink pkg2/bin/codex -> obs_bin
+            pkg2 = tmp_path / "pkg2"
+            (pkg2 / "bin").mkdir(parents=True)
+            os.symlink(obs_bin, pkg2 / "bin" / "codex")
+            obs_state = tmp_path / "obs_state"
+            obs_ws = tmp_path / "obs_ws"
+            obs_spec = tmp_path / "obs_spec.json"
+            obs_spec.write_text(json.dumps({
+                "run_id": "r1",
+                "agent_id": "observer",
+                "role": "observer",
+                "state_root": str(obs_state),
+                "workspace_root": str(obs_ws),
+                "reference_root": str(ref_root),
+                "codex_package_dir": str(pkg2),
+                "codex_models_cache": str(cache),
+                "pi_model": {"kind": "codex_responses", "model": "gpt-6.1-terra", "base_url": "https://chatgpt.com/backend-api/codex"},
+                "observer": {"max_reviews": 1, "max_review_tool_calls": 5, "interval_s": 1.0},
+                "agent_config": {"agent_id": "observer", "profile": "paper_aligned"},
+            }), encoding="utf-8")
+            obs_events: list[tuple[str, dict[str, Any]]] = []
+            obs_finished: list[dict[str, Any]] = []
+
+            class _FakeObsRpc:
+                def call_sync(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                    params = params or {}
+                    if method == "recorder.append":
+                        obs_events.append((str(params.get("kind")), dict(params.get("payload") or {})))
+                        return {"seq": len(obs_events)}
+                    if method == "recorder.put_artifact":
+                        return {"sha256": "b" * 64, "bytes": len(str(params.get("text", "")))}
+                    if method == "pi.budget.snapshot":
+                        return {"self": {"used_bytes": 0, "limit_bytes": 1000000}, "limits": {"per_agent_bytes": 1000000}}
+                    if method == "pi.budget.take":
+                        return {"allowed": True, "used_bytes": int(params.get("bytes", 0)), "limit_bytes": 1000000}
+                    return {}
+
+                async def call(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                    if method == "runner.finished":
+                        obs_finished.append(dict(params or {}))
+                        return {"ok": True}
+                    if method == "budget.stop_requested":
+                        return False
+                    if method == "observer.peek_updates":
+                        return {"new_events_count": 5}
+                    return self.call_sync(method, params)
+
+            obs_env = PiEnvironment(
+                socket_path=tmp_path / "obs_rpc.sock",
+                token="o" * 24,
+                agent_id="observer",
+                role="observer",
+                spec_path=obs_spec,
+                run_id="r1",
+            )
+            obs_prepared = codex_observer_runner._prepare(obs_env, _FakeObsRpc())
+            try:
+                rc = asyncio.run(codex_observer_runner._run_prepared(obs_prepared, threading.Event(), sys.stderr))
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(obs_finished), 1)
+                fin = obs_finished[0]["result"]
+                self.assertEqual(fin["status"], "turns_exhausted")
+                self.assertEqual(fin["reason"], "max_reviews")
+                self.assertEqual(fin["event_cursor"], 250)
+                self.assertEqual(fin["read_cursor"], 250)
+                self.assertEqual(fin["reports"], 1)
+                self.assertIn("artifact_bytes", fin)
+                self.assertTrue(any(k == "observer_review_missing_report" for k, _ in obs_events))
+                self.assertTrue((obs_state / "observer-cursor.json").is_file())
+            finally:
+                obs_prepared.proxy.stop()
+                obs_prepared.bridge.stop()
+
+    def test_codex_client_oversized_line_log_rotation_and_on_spawn(self) -> None:
+        import asyncio
+        from minecraft_harness.codex_runner import CodexAppServerClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = tmp_path / "bigline.py"
+            script.write_text(
+                f"""#!{sys.executable}
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        sys.stderr.write("e" * 400 + "\\n")
+        sys.stderr.flush()
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}) + "\\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "trigger":
+        sys.stderr.write("f" * 400 + "\\n")
+        sys.stderr.flush()
+        sys.stdout.write("x" * 4096 + "\\n")
+        sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            os.chmod(script, 0o755)
+            spawn_pids: list[int] = []
+            exit_info: list[tuple[int | None, str | None]] = []
+            log_path = tmp_path / "app.log"
+
+            async def _run() -> None:
+                client = CodexAppServerClient(
+                    [str(script)],
+                    cwd=tmp_path,
+                    env=dict(os.environ),
+                    log_path=log_path,
+                    on_spawn=lambda pid: spawn_pids.append(pid),
+                    on_exit=lambda rc, reason: exit_info.append((rc, reason)),
+                    log_max_bytes=128,
+                    log_backups=2,
+                )
+                client_limit_orig = None
+                try:
+                    await client.start()
+                    self.assertEqual(len(spawn_pids), 1)
+                    self.assertEqual(spawn_pids[0], client.pid)
+                    # Force LimitOverrunError with a tiny stream buffer limit.
+                    assert client.process is not None and client.process.stdout is not None
+                    client.process.stdout._limit = 128
+                    with self.assertRaises(RuntimeError):
+                        await client.request("trigger", {}, timeout_s=5.0)
+                    await asyncio.wait_for(client.closed_event.wait(), timeout=5.0)
+                    self.assertTrue(client.is_closed)
+                    self.assertTrue(exit_info)
+                    self.assertTrue(
+                        "stdout_limit_overrun" in str(client.last_exit_reason)
+                        or "stdout_value_error" in str(client.last_exit_reason)
+                    )
+                    # Let stderr reader flush and rotate before asserting.
+                    await asyncio.sleep(0.1)
+                    self.assertTrue((tmp_path / "app.log.1").exists())
+                finally:
+                    _ = client_limit_orig
+                    await client.stop()
+
+            asyncio.run(_run())
+
+    def test_codex_auth_lock_timeout_and_codex_runners_stdout_hygiene(self) -> None:
+        import fcntl
+        from minecraft_harness import codex_observer_runner, codex_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_path = Path(tmp) / "auth.json"
+            _write_auth(auth_path, _fake_jwt(time.time() - 60, "acct-lt"), "rt-lt", "acct-lt")
+            lock_path = Path(tmp) / "auth.lock"
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                mgr = CodexOAuthManager(auth_path, lock_timeout_s=0.15)
+                with self.assertRaises(CodexAuthError) as ctx:
+                    mgr.get_credentials()
+                self.assertTrue(ctx.exception.transient)
+                self.assertEqual(ctx.exception.code, "lock_timeout")
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+
+        root = Path(__file__).resolve().parents[1]
+        for rel in ("src/minecraft_harness/codex_runner.py", "src/minecraft_harness/codex_observer_runner.py"):
+            src = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("sys.stdout = sys.stderr", src)
+            self.assertNotIn("make_pi_ipc_socket_path(spec.state_root,", src)
+            self.assertIn("fallback_dir=spec.state_root", src)
+        self.assertIsNotNone(codex_runner._write_private_atomic)
+        self.assertIsNotNone(codex_observer_runner.apply_codex_state_retention)
+
 
 if __name__ == "__main__":
     unittest.main()

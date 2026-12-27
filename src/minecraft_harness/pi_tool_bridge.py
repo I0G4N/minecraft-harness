@@ -138,10 +138,10 @@ class PiToolBridge:
             def setup(self) -> None:
                 super().setup()
                 try:
-                    # Leave 15s headroom above web.timeout_s (default 30s) plus
+                    # Leave 20s headroom above web.timeout_s (default 30s) plus
                     # artifact fsync / JSON serialization so slow web tools do
                     # not falsely surface as "bridge is unreachable".
-                    self.connection.settimeout(45.0)
+                    self.connection.settimeout(50.0)
                 except OSError:
                     pass
 
@@ -344,7 +344,7 @@ class PiToolBridge:
             self._optional_int(arguments, params, "offset", minimum=0)
             self._optional_int(arguments, params, "limit", minimum=1, maximum=32000)
         elif tool == "memory_write":
-            self._require_keys(arguments, {"scope", "path", "content", "expected_revision"})
+            self._require_keys(arguments, {"scope", "path", "content", "expected_revision", "author"})
             params["scope"] = self._scope(arguments, required=True, allow_all=False)
             params["path"] = self._text(arguments.get("path"), "path", 512)
             content = arguments.get("content")
