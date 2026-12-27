@@ -668,7 +668,7 @@ fi
 echo "[INFO] $(date -u +%FT%TZ) Slurm job step finished (rc=${RC}, shutdown_requested=${SHUTDOWN_REQUESTED})"
 if [ "$SHUTDOWN_REQUESTED" -eq 1 ]; then
   echo "[INFO] To continue on the next 24h Slurm cpu slice, re-submit with the same MC_RUN_DIR:"
-  local resume_exports="ALL,MC_RUN_DIR=${MC_RUN_DIR}"
+  resume_exports="ALL,MC_RUN_DIR=${MC_RUN_DIR}"
   if [ -n "${PAPER_COMPOSE_FILE:-}" ]; then
     resume_exports="${resume_exports},MC_COMPOSE_FILE=${PAPER_COMPOSE_FILE}"
   fi
