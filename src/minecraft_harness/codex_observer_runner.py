@@ -1059,7 +1059,7 @@ async def _run_prepared(
                 except asyncio.TimeoutError:
                     pass
                 continue
-            if stop_event.is_set() or status == "interrupted":
+            if stop_event.is_set() or (status == "interrupted" and not state.get("review_cap_aborted")):
                 break
             if status == "app_closed":
                 new_tid, restart_err = await _restart_app(current_thread_id, "app_exited_mid_turn")
@@ -1078,7 +1078,9 @@ async def _run_prepared(
             if stop_event.is_set():
                 break
 
-            if status == "failed":
+            if status == "interrupted" and state.get("review_cap_aborted"):
+                failures = 0
+            elif status == "failed":
                 failures += 1
                 if prepared.proxy.fatal_upstream_error or failures > max_failures:
                     return_value = {
