@@ -148,13 +148,18 @@ RUNNER_IMAGE="minecraft-harness-workspace:local"
 RUNNER_PYTHON="/usr/bin/python3.11"
 PI_RUNTIME_ROOT="${HARNESS_PI_RUNTIME_ROOT:-$H/pi_runtime}"
 
-RUNTIME_KIND=python
+RUNTIME_KIND="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYRT' || echo python
+import sys, yaml
+data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+rt = str((data.get("runtime") or {}).get("runner_runtime") or "python").strip()
+print(rt if rt in {"python", "pi", "codex"} else "python")
+PYRT
+)"
 PI_CLI="${HARNESS_PI_CLI:-$PI_RUNTIME_ROOT/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js}"
 CODEX_PACKAGE_DIR=""
 CODEX_MODELS_CACHE=""
 CODEX_AUTH_PATH=""
-if grep -Eq '^[[:space:]]*runner_runtime:[[:space:]]*codex([[:space:]]|$)' "$CONFIG" 2>/dev/null; then
-  RUNTIME_KIND=codex
+if [ "$RUNTIME_KIND" = "codex" ]; then
   codex_paths="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYCODEX' || true
 import sys, yaml
 from pathlib import Path
@@ -184,12 +189,15 @@ PYCODEX
     echo "run-paper.sh: Codex runtime selected but models_cache.json is missing/unreadable: ${CODEX_MODELS_CACHE:-<unset>}" >&2
     exit 2
   fi
+  if ! "$PYTHON_BIN" -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); assert isinstance(data, dict)' "$CODEX_MODELS_CACHE" >/dev/null 2>&1; then
+    echo "run-paper.sh: Codex models_cache.json is not valid JSON object: ${CODEX_MODELS_CACHE}" >&2
+    exit 2
+  fi
   if [ -z "$CODEX_AUTH_PATH" ] || [ ! -r "$CODEX_AUTH_PATH" ]; then
     echo "run-paper.sh: Codex runtime selected but auth.json is missing/unreadable: ${CODEX_AUTH_PATH:-<unset>}" >&2
     exit 2
   fi
-elif grep -Eq '^[[:space:]]*runner_runtime:[[:space:]]*pi([[:space:]]|$)' "$CONFIG" 2>/dev/null; then
-  RUNTIME_KIND=pi
+elif [ "$RUNTIME_KIND" = "pi" ]; then
   if [ ! -f "$PI_CLI" ]; then
     echo "run-paper.sh: Pi runtime selected but CLI is missing: $PI_CLI" >&2
     echo "install it with: npm ci --prefix $H/pi_runtime --ignore-scripts --no-audit --no-fund" >&2
@@ -526,6 +534,21 @@ preflight() {
     fail "${model_api_key_env} is unset; export the model key before --start"
   fi
 
+  local web_api_key_env
+  web_api_key_env="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYWEB' || true
+import sys, yaml
+data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+web = data.get("web") or {}
+if web.get("enabled"):
+    env_name = web.get("api_key_env") or web.get("search_key_env")
+    if isinstance(env_name, str) and env_name.strip():
+        print(env_name.strip())
+PYWEB
+)"
+  if [ -n "$web_api_key_env" ] && [[ "$web_api_key_env" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -z "${!web_api_key_env:-}" ]; then
+    echo "run-paper.sh: WARNING: web.enabled=true but ${web_api_key_env} is unset; web search/fetch will return unavailable" >&2
+  fi
+
   if [ "$RUNTIME_KIND" = pi ]; then
     local extension
     for extension in mc-ipc.js compaction-hygiene.js minecraft-tools.js observer-tools.js; do
@@ -651,18 +674,10 @@ wait_world() {
 }
 
 wait_server_ready() {
-  local world log deadline started_epoch
-  world="$(resolve_world_path)"
-  log="$(dirname "$world")/logs/latest.log"
-  started_epoch="$(date +%s)"
+  local deadline
   deadline=$((SECONDS + STACK_START_TIMEOUT_S))
   while [ "$SECONDS" -lt "$deadline" ]; do
     if "$CTR_BIN" exec "$SERVER_CONTAINER" timeout 3 harness-control ready >/dev/null 2>&1; then
-      return 0
-    fi
-    if [ -f "$log" ] \
-       && [ "$(stat -c %Y "$log" 2>/dev/null || echo 0)" -ge "$started_epoch" ] \
-       && grep -q 'Done (' "$log" 2>/dev/null; then
       return 0
     fi
     if ! "$CTR_BIN" inspect -f '{{.State.Running}}' "$SERVER_CONTAINER" 2>/dev/null | grep -q true; then
@@ -870,15 +885,27 @@ fg_cleanup() {
   echo "SUPERVISOR_EXIT $(date -u +%FT%TZ) rc=$rc"
   echo "SERVER_CONTAINER $SERVER_CONTAINER STACK_SELECTOR ${STACK_SELECTOR[*]}"
   if "$CTR_BIN" inspect -f '{{.State.Running}}' "$SERVER_CONTAINER" 2>/dev/null | grep -q true; then
-    "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control save >/dev/null 2>&1 || true
-    "$CTR_BIN" stop --time 45 "$SERVER_CONTAINER" >/dev/null 2>&1 || true
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 20 "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control save >/dev/null 2>&1 || true
+    else
+      "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control save >/dev/null 2>&1 || true
+    fi
+    "$CTR_BIN" stop --time 30 "$SERVER_CONTAINER" >/dev/null 2>&1 || true
   fi
-  local stamp archive world_root
-  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  archive="$BACKUP_DIR/world-$stamp-after-paper.tar.gz"
-  world_root="$(dirname "$(resolve_world_path)")"
-  tar -czf "$archive" -C "$world_root" world logs 2>/dev/null || true
-  echo "WORLD_ARCHIVE $archive"
+  if { [ "$rc" = "130" ] || [ "$rc" = "143" ]; } && [ "${PAPER_BACKUP_ON_TERM:-0}" != "1" ]; then
+    echo "WORLD_ARCHIVE skipped_on_signal rc=$rc"
+  else
+    local stamp archive world_root
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    archive="$BACKUP_DIR/world-$stamp-after-paper.tar.gz"
+    world_root="$(dirname "$(resolve_world_path)")"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 90 tar -czf "$archive" -C "$world_root" world logs 2>/dev/null || true
+    else
+      tar -czf "$archive" -C "$world_root" world logs 2>/dev/null || true
+    fi
+    echo "WORLD_ARCHIVE $archive"
+  fi
   if [ "$ENGINE" = podman ]; then
     stack_down
   else

@@ -15,7 +15,7 @@
 # Cluster policy compliance (USER_GUIDE.md §3, §4.2, §4.4, §4.5, §5.2):
 #   - Uses --partition=cpu with NO --gres=gpu and NO explicit --qos so Slurm
 #     job_submit.lua auto-routes (4 vCPU / 12 GiB / 24h) to cpu_normal.
-#   - Sends B:TERM@120 (120s grace window before the 24h wall limit or prod
+#   - Sends B:TERM@300 (300s grace window before the 24h wall limit or prod
 #     preemption) and forwards SIGTERM to the Supervisor/run-paper.sh child for
 #     clean world save, checkpointing, world backup, and Podman stack teardown.
 #   - Re-submit with the same MC_RUN_DIR on the next 24h slice to seamlessly
@@ -319,6 +319,7 @@ echo "[INFO] Repo=${REPO_DIR} Config=${MC_CONFIG} RunDir=${MC_RUN_DIR} Log=${MC_
 
 # 5. Signal forwarding for graceful world save + checkpoint + Podman teardown.
 CHILD_PID=""
+CHILD_IS_SUPERVISOR=0
 SHUTDOWN_REQUESTED=0
 
 forward_signal() {
@@ -330,9 +331,11 @@ forward_signal() {
   SHUTDOWN_REQUESTED=1
   echo "[WARN] $(date -u +%FT%TZ) Received ${sig}; forwarding SIGTERM to child ${CHILD_PID:-none} for graceful save & teardown..." >&2
   if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
-    # Forward SIGTERM to direct child processes (e.g., Python Supervisor under run-paper.sh)
-    # and the child wrapper itself so bash traps execute without blocking on foreground wait.
-    if command -v pkill >/dev/null 2>&1; then
+    # When CHILD_PID is Python Supervisor (resume mode), send SIGTERM only to
+    # Supervisor itself so we never kill its active podman exec save/stop/tar
+    # child subprocesses mid-teardown. Only fan out to direct children when
+    # CHILD_PID is the bash run-paper.sh wrapper.
+    if [ "$CHILD_IS_SUPERVISOR" -eq 0 ] && command -v pkill >/dev/null 2>&1; then
       pkill -TERM -P "$CHILD_PID" 2>/dev/null || true
     fi
     kill -TERM "$CHILD_PID" 2>/dev/null || true
@@ -469,6 +472,21 @@ run_resume_mode() {
   done
 
   if [ "$is_prepare" = "1" ]; then
+    local web_warn=""
+    web_warn="$(PYTHONPATH="${REPO_DIR}/src${SITE_PACKAGES:+:$SITE_PACKAGES}" "$PYTHON_BIN" - "${manifest_file}" <<'PYWEB' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+web = ((manifest.get("config") or {}).get("web") or {})
+if web.get("enabled"):
+    env_name = web.get("api_key_env") or web.get("search_key_env") or ""
+    if env_name and not os.environ.get(str(env_name)):
+        print(env_name)
+PYWEB
+)"
+    if [ -n "$web_warn" ]; then
+      echo "[WARN] web.enabled=true in manifest but web API key env var is unset: ${web_warn}" >&2
+    fi
     echo "PREPARED_RESUME $(date -u +%FT%TZ)"
     echo "  engine=${CONTAINER_ENGINE}"
     echo "  run_dir=${MC_RUN_DIR}"
@@ -493,32 +511,36 @@ run_resume_mode() {
     resume_cleaned=1
     echo "[INFO] $(date -u +%FT%TZ) Resume slice teardown: saving world & stopping stack (${stack_project})"
     if podman inspect -f '{{.State.Running}}' "$server_container" 2>/dev/null | grep -q true; then
-      podman exec "$server_container" harness-control save >/dev/null 2>&1 || true
-      podman stop --time 45 "$server_container" >/dev/null 2>&1 || true
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 20 podman exec "$server_container" harness-control save >/dev/null 2>&1 || true
+      else
+        podman exec "$server_container" harness-control save >/dev/null 2>&1 || true
+      fi
+      podman stop --time 30 "$server_container" >/dev/null 2>&1 || true
     fi
-    if [ -n "$MANIFEST_WORLD_DIR" ]; then
+    if [ "$SHUTDOWN_REQUESTED" -eq 1 ] && [ "${MC_BACKUP_ON_TERM:-0}" != "1" ]; then
+      echo "[INFO] Skipping synchronous world tar backup during SIGTERM shutdown to stay within B:TERM@300 grace window"
+    elif [ -n "$MANIFEST_WORLD_DIR" ]; then
       local world_root stamp archive
       world_root="$(dirname -- "$MANIFEST_WORLD_DIR")"
       if [ -d "${world_root}/world" ]; then
         stamp="$(date -u +%Y%m%dT%H%M%SZ)"
         archive="${MC_BACKUP_DIR}/world-${stamp}-after-resume.tar.gz"
-        tar -czf "$archive" -C "$world_root" world logs 2>/dev/null || true
+        if command -v timeout >/dev/null 2>&1; then
+          timeout 90 tar -czf "$archive" -C "$world_root" world logs 2>/dev/null || true
+        else
+          tar -czf "$archive" -C "$world_root" world logs 2>/dev/null || true
+        fi
         echo "[INFO] World backup archive: ${archive}"
       fi
     fi
-    local worker_ids
-    worker_ids="$(podman ps -aq --filter "name=mc-worker-${stack_project}-" 2>/dev/null || true)"
-    if [ -n "$worker_ids" ]; then
-      # shellcheck disable=SC2086
-      podman rm -f $worker_ids >/dev/null 2>&1 || true
-    fi
+    # stack down handles remaining containers, worker sandboxes, launchers, and
+    # networks (and skips save/stop when the server container is already stopped).
     PYTHONPATH="${REPO_DIR}/src${SITE_PACKAGES:+:$SITE_PACKAGES}" \
       "$PYTHON_BIN" -m minecraft_harness.cli stack down "${stack_args[@]}" >/dev/null 2>&1 || true
     echo "[INFO] $(date -u +%FT%TZ) Resume slice teardown complete"
   }
 
-  local slice_started_epoch
-  slice_started_epoch="$(date +%s)"
   echo "[INFO] $(date -u +%FT%TZ) Bringing up Podman stack for resume slice (project=${stack_project})"
   if ! PYTHONPATH="${REPO_DIR}/src${SITE_PACKAGES:+:$SITE_PACKAGES}" \
        "$PYTHON_BIN" -m minecraft_harness.cli stack up "${stack_args[@]}"; then
@@ -532,17 +554,10 @@ run_resume_mode() {
   fi
 
   local deadline=$((SECONDS + MC_STACK_START_TIMEOUT_S))
-  local server_log=""
-  if [ -n "$MANIFEST_WORLD_DIR" ]; then
-    server_log="$(dirname -- "$MANIFEST_WORLD_DIR")/logs/latest.log"
-  fi
+  local server_ready=0
   while [ "$SECONDS" -lt "$deadline" ] && [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
     if podman exec "$server_container" timeout 3 harness-control ready >/dev/null 2>&1; then
-      break
-    fi
-    if [ -n "$server_log" ] && [ -f "$server_log" ] \
-       && [ "$(stat -c %Y "$server_log" 2>/dev/null || echo 0)" -ge "$slice_started_epoch" ] \
-       && grep -q 'Done (' "$server_log" 2>/dev/null; then
+      server_ready=1
       break
     fi
     if ! podman inspect -f '{{.State.Running}}' "$server_container" 2>/dev/null | grep -q true; then
@@ -552,9 +567,19 @@ run_resume_mode() {
     fi
     sleep 2
   done
+  if [ "$SHUTDOWN_REQUESTED" -eq 1 ]; then
+    resume_teardown
+    return 143
+  fi
+  if [ "$server_ready" -ne 1 ]; then
+    echo "[ERROR] Timed out after ${MC_STACK_START_TIMEOUT_S}s waiting for Minecraft server readiness (${server_container})" >&2
+    resume_teardown
+    return 2
+  fi
 
   if [ "$SHUTDOWN_REQUESTED" -eq 0 ] && [ -n "$MANIFEST_BOT_URLS" ]; then
     deadline=$((SECONDS + MC_STACK_START_TIMEOUT_S))
+    local bots_ready=0
     while [ "$SECONDS" -lt "$deadline" ] && [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
       local ready=1 url
       for url in $MANIFEST_BOT_URLS; do
@@ -563,9 +588,21 @@ run_resume_mode() {
           break
         fi
       done
-      [ "$ready" -eq 1 ] && break
+      if [ "$ready" -eq 1 ]; then
+        bots_ready=1
+        break
+      fi
       sleep 2
     done
+    if [ "$SHUTDOWN_REQUESTED" -eq 1 ]; then
+      resume_teardown
+      return 143
+    fi
+    if [ "$bots_ready" -ne 1 ]; then
+      echo "[ERROR] Timed out after ${MC_STACK_START_TIMEOUT_S}s waiting for bot /health endpoints" >&2
+      resume_teardown
+      return 2
+    fi
   fi
 
   if [ "$SHUTDOWN_REQUESTED" -eq 1 ]; then
@@ -573,14 +610,21 @@ run_resume_mode() {
     return 143
   fi
 
+  local resume_src="${REPO_DIR}/src"
+  if [ "${MC_USE_SNAPSHOT_SRC:-1}" != "0" ] && [ -d "${MC_RUN_DIR}/source-snapshot/src" ]; then
+    resume_src="${MC_RUN_DIR}/source-snapshot/src"
+    echo "[INFO] $(date -u +%FT%TZ) Using frozen source snapshot for resume Supervisor: ${resume_src}"
+  fi
   echo "[INFO] $(date -u +%FT%TZ) Resuming Supervisor for ${MC_RUN_DIR} (log=${MC_LOG})"
-  PYTHONPATH="${REPO_DIR}/src${SITE_PACKAGES:+:$SITE_PACKAGES}" \
+  CHILD_IS_SUPERVISOR=1
+  PYTHONPATH="${resume_src}${SITE_PACKAGES:+:$SITE_PACKAGES}" \
     "$PYTHON_BIN" -m minecraft_harness.cli resume "$MC_RUN_DIR" >> "$MC_LOG" 2>&1 &
   CHILD_PID=$!
 
   local rc=0
   wait_for_child || rc=$?
   CHILD_PID=""
+  CHILD_IS_SUPERVISOR=0
   resume_teardown
   return "$rc"
 }
@@ -601,6 +645,7 @@ if [ "$MC_ACTION" = "resume" ] || [ -f "${MC_RUN_DIR}/manifest.json" ]; then
   run_resume_mode 0 || RC=$?
 else
   echo "[INFO] Launching fresh paper run via run-paper.sh --start (foreground in Slurm allocation)"
+  CHILD_IS_SUPERVISOR=0
   "${REPO_DIR}/run-paper.sh" --start &
   CHILD_PID=$!
   wait_for_child || RC=$?

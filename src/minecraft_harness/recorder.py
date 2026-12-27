@@ -220,7 +220,9 @@ class Recorder:
                 return {'hash':digest,'sha256':digest,'path':str(target.relative_to(self.run_dir))}
             if published:
                 # fsync_directory runs after releasing self.lock so disk sync
-                # spikes do not block concurrent ledger reads/writes.
+                # spikes do not block concurrent ledger reads/writes. Keep the
+                # directory fsync for crash durability so committed ledger
+                # events never reference an un-persisted directory entry.
                 fsync_directory(self.artifact_dir)
         finally:
             if os.path.exists(temporary):

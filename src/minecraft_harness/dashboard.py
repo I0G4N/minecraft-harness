@@ -42,6 +42,7 @@ _LIVE_REPORT_CACHE_TTL_S = 30.0
 _LIVE_REPORT_TERMINAL_STATUSES = frozenset({
     'stopped', 'finished', 'completed', 'succeeded', 'failed',
     'budget_exhausted', 'infra_failed', 'model_failed', 'stalled',
+    'reliability_failed', 'resource_exhausted',
 })
 
 

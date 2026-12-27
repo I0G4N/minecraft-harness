@@ -179,11 +179,24 @@ class _Usage:
     def add(self, event):
         self.count += 1
         payload = event.get("payload", {})
-        usage = payload.get("usage", {})
+        normalized = payload.get("normalized_usage") if isinstance(payload.get("normalized_usage"), dict) else None
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        cost_obj = payload.get("cost") if isinstance(payload.get("cost"), dict) else {}
+        if normalized is not None and "input_tokens" in normalized:
+            inp_raw = normalized.get("input_tokens")
+        else:
+            inp_raw = usage.get("input_tokens", usage.get("prompt_tokens"))
+        if normalized is not None and "output_tokens" in normalized:
+            out_raw = normalized.get("output_tokens")
+        else:
+            out_raw = usage.get("output_tokens", usage.get("completion_tokens"))
+        cost_raw = cost_obj.get("cost_usd")
+        if cost_raw is None:
+            cost_raw = usage.get("cost_usd")
         milliseconds = _number(payload.get("latency_ms"))
-        values = dict(input_tokens=_number(usage.get("input_tokens", usage.get("prompt_tokens"))),
-                      output_tokens=_number(usage.get("output_tokens", usage.get("completion_tokens"))),
-                      cost_usd=_number(usage.get("cost_usd")),
+        values = dict(input_tokens=_number(inp_raw),
+                      output_tokens=_number(out_raw),
+                      cost_usd=_number(cost_raw),
                       latency_s=milliseconds / 1000 if milliseconds is not None else _number(payload.get("latency_s", payload.get("duration_s"))))
         for key,value in values.items():
             if value is None:

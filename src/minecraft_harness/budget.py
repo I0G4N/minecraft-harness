@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import sqlite3
 import threading
 from datetime import datetime, timezone
 import time
@@ -12,14 +13,22 @@ import uuid
 from .usage import estimate_cost, normalize_usage, reservation_cost
 
 
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 class BudgetExhausted(RuntimeError):
     pass
 
 
 class Budget:
-    def __init__(self, config, recorder, *, max_output_tokens=4096):
+    def __init__(self, config, recorder, *, max_output_tokens=4096, max_request_bytes=None):
         self.config, self.recorder = config, recorder
         self.max_output_tokens = max_output_tokens
+        self.max_request_bytes = max_request_bytes
         self.lock = asyncio.Lock()
         # Guards synchronous state read/modify/write sections that can be
         # entered from different threads (in-process agents and RPC handlers).
@@ -213,13 +222,24 @@ class Budget:
             self.state["web_calls"] = current + 1
             payload = {"agent_id": agent_id, "tool": str(tool)[:64],
                        "web_calls": current + 1, "max_web_calls": cap}
-            try:
-                self.recorder.state_event("budget", self.state, "web_usage", payload,
-                                          actor_id=agent_id)
-            except Exception:
-                self.state["web_calls"] = current
-                return False
-            return True
+            last_exc = None
+            for attempt in range(5):
+                try:
+                    self.recorder.state_event("budget", self.state, "web_usage", payload,
+                                              actor_id=agent_id)
+                    return True
+                except sqlite3.OperationalError as exc:
+                    last_exc = exc
+                    if _is_sqlite_lock_error(exc) and attempt < 4:
+                        time.sleep(0.05 * (2 ** attempt))
+                        continue
+                    self.state["web_calls"] = current
+                    return False
+                except Exception:
+                    self.state["web_calls"] = current
+                    return False
+            self.state["web_calls"] = current
+            return False if last_exc is not None else True
 
     def is_exhausted(self):
         """True only when a genuine wall/call/cost/bound budget limit was hit.
@@ -245,12 +265,11 @@ class Budget:
             return self.stopped or time.monotonic() >= self.deadline
 
     def validate_request(self, request_bytes):
-        bound = self.config.get("max_input_tokens")
-        # max_input_tokens is a token bound while request_bytes is bytes. Use a
-        # deliberately conservative 4 bytes/token floor so a request that could
-        # exceed the reserved input bound is rejected before admission.
-        if self.config.get("max_cost_usd") is not None and bound is not None and request_bytes > bound * 4:
-            raise BudgetExhausted("serialized request exceeds the conservative input reservation bound")
+        max_bytes = self.max_request_bytes
+        if max_bytes is None:
+            max_bytes = self.config.get("max_request_bytes")
+        if max_bytes is not None and request_bytes > max_bytes:
+            raise BudgetExhausted("serialized request exceeds model.max_request_bytes")
 
     async def reserve(self, agent_id, *, purpose="agent_decision", role="player"):
         if purpose not in {"agent_decision", "observer_review", "context_compaction"} or role not in {"player", "observer"}:
@@ -284,17 +303,19 @@ class Budget:
                         {"reservation_id": request_id, "purpose": purpose, "role": role},
                         actor_id=agent_id,
                     )
-                except Exception:
-                    self.stopped = True
+                except Exception as exc:
+                    if not _is_sqlite_lock_error(exc):
+                        self.stopped = True
                     raise
                 self.state = updated
                 return request_id
 
     async def _persist_state_event(self, key, state, kind, payload, *, actor_id=None):
-        """Persist budget state_event off the event loop with bounded SQLite lock retries."""
-        import sqlite3
+        """Persist budget state_event off the event loop with SQLite lock backoff past busy_timeout."""
         last_exc = None
-        for attempt in range(4):
+        deadline = time.monotonic() + 12.0
+        attempt = 0
+        while True:
             try:
                 await asyncio.to_thread(
                     self.recorder.state_event, key, state, kind, payload, actor_id=actor_id
@@ -302,12 +323,14 @@ class Budget:
                 return
             except sqlite3.OperationalError as exc:
                 last_exc = exc
-                msg = str(exc).lower()
-                if ("locked" in msg or "busy" in msg) and attempt < 3:
-                    await asyncio.sleep(0.05 * (2 ** attempt))
+                remaining = deadline - time.monotonic()
+                if _is_sqlite_lock_error(exc) and remaining > 0:
+                    delay = min(1.0, 0.05 * (2 ** attempt), remaining)
+                    attempt += 1
+                    await asyncio.sleep(delay)
                     continue
                 raise
-        if last_exc is not None:
+        if last_exc is not None:  # pragma: no cover
             raise last_exc
 
     async def settle(self, reservation_id, usage):
@@ -346,11 +369,13 @@ class Budget:
                     updated["input_tokens"] += inp
                     updated["output_tokens"] += out
                     if self.config.get("max_input_tokens") and inp > self.config["max_input_tokens"]:
-                        self.stopped = True
-                        self.exhausted = True
-                        updated["bound_exceeded"] = {"input_tokens": inp, "output_tokens": out,
-                            "max_input_tokens": self.config.get("max_input_tokens"), "max_output_tokens": self.max_output_tokens}
-                    elif out > self.max_output_tokens:
+                        # A single call overshooting max_input_tokens (e.g. compaction
+                        # overshoot) must be recorded as a non-fatal warning rather than
+                        # terminating an otherwise bounded team run.
+                        updated["input_bound_exceeded"] = {"input_tokens": inp, "output_tokens": out,
+                            "max_input_tokens": self.config.get("max_input_tokens"),
+                            "max_output_tokens": self.max_output_tokens}
+                    if out > self.max_output_tokens:
                         # A provider returning one token over the requested output ceiling
                         # must not terminate an otherwise wall-limited experiment.
                         updated["output_bound_exceeded"] = {"input_tokens": inp, "output_tokens": out,
@@ -366,8 +391,9 @@ class Budget:
                          "purpose": pending.get("purpose", "agent_decision"), "role": pending.get("role", "player"), "budget": updated},
                         actor_id=pending["agent_id"],
                     )
-                except Exception:
-                    self.stopped = True
+                except Exception as exc:
+                    if not _is_sqlite_lock_error(exc):
+                        self.stopped = True
                     raise
                 self.state = updated
                 if native_web_calls > 0:

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import ipaddress
 import json
 import os
 import socket
 from typing import Any
 from urllib.parse import urlsplit
+
+
+_WEB_DEADLINE: ContextVar[float | None] = ContextVar("_WEB_DEADLINE", default=None)
 
 
 class WebTools:
@@ -106,6 +110,12 @@ class WebTools:
         value = os.environ.get(str(variable))
         return value if value else None
 
+    def _remaining_timeout(self) -> float:
+        deadline = _WEB_DEADLINE.get()
+        if deadline is None:
+            return self.timeout_s
+        return max(0.001, deadline - asyncio.get_running_loop().time())
+
     async def _official(self, url, payload, key_env, label):
         key = self._key(key_env)
         if not key:
@@ -125,9 +135,10 @@ class WebTools:
 
     async def _read(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
         import httpx
+        effective_timeout = self._remaining_timeout()
         try:
-            async with asyncio.timeout(self.timeout_s):
-                async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=False, trust_env=False) as client:
+            async with asyncio.timeout(effective_timeout):
+                async with httpx.AsyncClient(timeout=effective_timeout, follow_redirects=False, trust_env=False) as client:
                     async with client.stream(method, url, **kwargs) as response:
                         if response.status_code in {301, 302, 303, 307, 308}:
                             return {
@@ -157,6 +168,8 @@ class WebTools:
         parsed = self._validate_service_url(url, "search")
         headers = {"content-type": "application/json"}
         official = self.provider == "deepseek" or self._is_deepseek_host(parsed.hostname)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout_s
         if official:
             # Only requests that can actually leave the process consume the cap.
             if not self._key(self.api_key_env):
@@ -165,15 +178,25 @@ class WebTools:
             if not self._admit("web_search"):
                 return {"status": "unavailable", "capability": "web_search",
                         "reason": "web call budget exhausted"}
-            payload = {"query": query, "count": self.count, "need_content": self.need_content}
-            document = await self._official(url, payload, self.api_key_env, "deepseek-search")
-            if document.get("status") == "oversize" and self.need_content:
-                # Verbose need_content payloads can exceed max_response_bytes and
-                # return half-JSON; retry once with snippets-only so search succeeds.
-                fallback_payload = {"query": query, "count": self.count, "need_content": False}
-                fallback_doc = await self._official(url, fallback_payload, self.api_key_env, "deepseek-search")
-                if fallback_doc.get("status") not in {"unavailable", "oversize"}:
-                    document = fallback_doc
+            token = _WEB_DEADLINE.set(deadline)
+            try:
+                async with asyncio.timeout(self.timeout_s):
+                    payload = {"query": query, "count": self.count, "need_content": self.need_content}
+                    document = await self._official(url, payload, self.api_key_env, "deepseek-search")
+                    if document.get("status") == "oversize" and self.need_content:
+                        remaining = deadline - loop.time()
+                        if remaining > 0.05:
+                            # Verbose need_content payloads can exceed max_response_bytes and
+                            # return half-JSON; retry once with snippets-only within the shared timeout.
+                            fallback_payload = {"query": query, "count": self.count, "need_content": False}
+                            fallback_doc = await self._official(url, fallback_payload, self.api_key_env, "deepseek-search")
+                            if fallback_doc.get("status") not in {"unavailable", "oversize"}:
+                                document = fallback_doc
+            except TimeoutError:
+                return {"status": "unavailable", "backend": "deepseek-search",
+                        "error": "Reference request timed out"}
+            finally:
+                _WEB_DEADLINE.reset(token)
             if document.get("status") in {"unavailable", "oversize"}:
                 return document
             results = document.get("results")
@@ -200,7 +223,11 @@ class WebTools:
         if not self._admit("web_search"):
             return {"status": "unavailable", "capability": "web_search",
                     "reason": "web call budget exhausted"}
-        result = await self._read("POST", url, json={"query": query}, headers=headers)
+        token = _WEB_DEADLINE.set(deadline)
+        try:
+            result = await self._read("POST", url, json={"query": query}, headers=headers)
+        finally:
+            _WEB_DEADLINE.reset(token)
         return {**result, "query": query, "source": parsed.hostname}
 
     async def fetch(self, url: str) -> dict[str, Any]:
@@ -223,7 +250,15 @@ class WebTools:
             if not self._admit("web_fetch"):
                 return {"status": "unavailable", "capability": "web_fetch",
                         "reason": "web call budget exhausted"}
-            document = await self._official(self.fetch_url, {"url": url}, self.fetch_key_env, "deepseek-fetch")
+            token = _WEB_DEADLINE.set(asyncio.get_running_loop().time() + self.timeout_s)
+            try:
+                async with asyncio.timeout(self.timeout_s):
+                    document = await self._official(self.fetch_url, {"url": url}, self.fetch_key_env, "deepseek-fetch")
+            except TimeoutError:
+                return {"status": "unavailable", "backend": "deepseek-fetch",
+                        "error": "Reference request timed out"}
+            finally:
+                _WEB_DEADLINE.reset(token)
             if document.get("status") in {"unavailable", "oversize"}:
                 return document
             return {"status": "ok", "backend": "deepseek-fetch", "source": url,
@@ -232,52 +267,72 @@ class WebTools:
         if self._web_budget_exhausted():
             return {"status": "unavailable", "capability": "web_fetch",
                     "reason": "web call budget exhausted"}
-        try:
-            addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                parsed.hostname, 443, type=socket.SOCK_STREAM), self.timeout_s)
-        except (OSError, TimeoutError):
-            return {"status": "unavailable", "source": url, "error": "Reference hostname could not be resolved"}
-        if not addresses or any(not self._is_public_ip(item[4][0]) for item in addresses):
-            raise PermissionError("Private or local fetch destinations are forbidden")
-        if not self._admit("web_fetch"):
-            return {"status": "unavailable", "capability": "web_fetch",
-                    "reason": "web call budget exhausted"}
-        # Use the already-validated address, retaining Host and TLS SNI. A second
-        # DNS resolution must not rebind the request to a private destination.
-        # Safely follow up to 3 allowlisted public HTTPS redirects, re-validating
-        # host allowlist and public IP at every hop.
-        from urllib.parse import urljoin
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout_s
         current_url = url
-        current_parsed = parsed
-        current_addresses = addresses
-        for _hop in range(4):
-            address = current_addresses[0][4][0]
-            authority = f"[{address}]" if ":" in address else address
-            pinned = current_parsed._replace(netloc=authority).geturl()
-            res = await self._read("GET", pinned, headers={"host": current_parsed.hostname},
-                                   extensions={"sni_hostname": current_parsed.hostname})
-            if res.get("status") != "redirect":
-                return {**res, "source": current_url}
-            location = str(res.get("location") or "").strip()
-            if not location or _hop == 3:
-                return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
-            next_url = urljoin(current_url, location)
-            if len(next_url) > 4096:
-                return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
-            next_parsed = urlsplit(next_url)
-            if (next_parsed.scheme != "https" or not next_parsed.hostname
-                    or next_parsed.username or next_parsed.password
-                    or next_parsed.fragment or next_parsed.port not in (None, 443)
-                    or next_parsed.hostname.lower() not in self.allowed_hosts):
-                return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
-            try:
-                next_addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                    next_parsed.hostname, 443, type=socket.SOCK_STREAM), self.timeout_s)
-            except (OSError, TimeoutError):
-                return {"status": "unavailable", "source": next_url, "error": "Reference hostname could not be resolved"}
-            if not next_addresses or any(not self._is_public_ip(item[4][0]) for item in next_addresses):
-                raise PermissionError("Private or local fetch destinations are forbidden")
-            current_url = next_url
-            current_parsed = next_parsed
-            current_addresses = next_addresses
+        token = _WEB_DEADLINE.set(deadline)
+        try:
+            async with asyncio.timeout(self.timeout_s):
+                try:
+                    addresses = await asyncio.wait_for(
+                        loop.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM),
+                        max(0.001, deadline - loop.time()),
+                    )
+                except (OSError, TimeoutError):
+                    return {"status": "unavailable", "source": url, "error": "Reference hostname could not be resolved"}
+                if not addresses or any(not self._is_public_ip(item[4][0]) for item in addresses):
+                    raise PermissionError("Private or local fetch destinations are forbidden")
+                if not self._admit("web_fetch"):
+                    return {"status": "unavailable", "capability": "web_fetch",
+                            "reason": "web call budget exhausted"}
+                # Use the already-validated address, retaining Host and TLS SNI. A second
+                # DNS resolution must not rebind the request to a private destination.
+                # Safely follow up to 3 allowlisted public HTTPS redirects, re-validating
+                # host allowlist and public IP at every hop within one shared deadline.
+                from urllib.parse import urljoin
+                current_parsed = parsed
+                current_addresses = addresses
+                for _hop in range(4):
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return {"status": "unavailable", "source": current_url, "error": "Reference request timed out"}
+                    address = current_addresses[0][4][0]
+                    authority = f"[{address}]" if ":" in address else address
+                    pinned = current_parsed._replace(netloc=authority).geturl()
+                    res = await self._read("GET", pinned,
+                                           headers={"host": current_parsed.hostname},
+                                           extensions={"sni_hostname": current_parsed.hostname})
+                    if res.get("status") != "redirect":
+                        return {**res, "source": current_url}
+                    location = str(res.get("location") or "").strip()
+                    if not location or _hop == 3:
+                        return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
+                    next_url = urljoin(current_url, location)
+                    if len(next_url) > 4096:
+                        return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
+                    next_parsed = urlsplit(next_url)
+                    if (next_parsed.scheme != "https" or not next_parsed.hostname
+                            or next_parsed.username or next_parsed.password
+                            or next_parsed.fragment or next_parsed.port not in (None, 443)
+                            or next_parsed.hostname.lower() not in self.allowed_hosts):
+                        return {"status": "unavailable", "http_status": res.get("http_status"), "source": current_url}
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return {"status": "unavailable", "source": next_url, "error": "Reference request timed out"}
+                    try:
+                        next_addresses = await asyncio.wait_for(
+                            loop.getaddrinfo(next_parsed.hostname, 443, type=socket.SOCK_STREAM),
+                            remaining,
+                        )
+                    except (OSError, TimeoutError):
+                        return {"status": "unavailable", "source": next_url, "error": "Reference hostname could not be resolved"}
+                    if not next_addresses or any(not self._is_public_ip(item[4][0]) for item in next_addresses):
+                        raise PermissionError("Private or local fetch destinations are forbidden")
+                    current_url = next_url
+                    current_parsed = next_parsed
+                    current_addresses = next_addresses
+        except TimeoutError:
+            return {"status": "unavailable", "source": current_url, "error": "Reference request timed out"}
+        finally:
+            _WEB_DEADLINE.reset(token)
         return {"status": "unavailable", "source": current_url}

@@ -2184,6 +2184,58 @@ class RunnerManager:
             })
         return info
 
+    def _codex_runtime_hashes(self) -> dict[str, Any]:
+        """Hash the resolved Codex binary and models_cache.json for multi-slice pinning."""
+        if self.runner_runtime != "codex":
+            return {}
+        codex_bin = (self.codex_package_dir / "bin" / "codex").resolve()
+        if not codex_bin.is_file() or not os.access(codex_bin, os.X_OK):
+            raise RunnerControlError(
+                "Codex binary is missing or not executable: " + str(codex_bin) +
+                " (set runtime.codex_package_dir or install Codex standalone)")
+        cache_path = self.codex_models_cache.resolve()
+        if not cache_path.is_file():
+            raise RunnerControlError(
+                "Codex models_cache.json is missing: " + str(cache_path) +
+                " (set runtime.codex_models_cache)")
+        try:
+            cache_bytes = cache_path.read_bytes()
+            parsed_cache = json.loads(cache_bytes.decode("utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise RunnerControlError(
+                "Codex models_cache.json is unreadable or invalid JSON: " +
+                str(cache_path) + ": " + str(exc)) from None
+        if not isinstance(parsed_cache, dict):
+            raise RunnerControlError(
+                "Codex models_cache.json must be a JSON object: " + str(cache_path))
+        bin_hasher = hashlib.sha256()
+        bin_size = 0
+        try:
+            with codex_bin.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    bin_hasher.update(chunk)
+                    bin_size += len(chunk)
+        except OSError as exc:
+            raise RunnerControlError(
+                "could not hash the resolved Codex binary " + str(codex_bin) + ": " +
+                (exc.strerror or type(exc).__name__)) from None
+        return {
+            "package_dir": str(self.codex_package_dir),
+            "binary_path": str(codex_bin),
+            "binary_sha256": bin_hasher.hexdigest(),
+            "binary_size": bin_size,
+            "models_cache_path": str(cache_path),
+            "models_cache_sha256": hashlib.sha256(cache_bytes).hexdigest(),
+            "models_cache_size": len(cache_bytes),
+        }
+
+    def _codex_models_cache_for_mount(self) -> Path:
+        """Prefer the frozen models_cache.json snapshot copy when present."""
+        snapshot_cache = self.source_snapshot_root / "codex_models_cache.json"
+        if snapshot_cache.is_file() and not snapshot_cache.is_symlink():
+            return snapshot_cache
+        return self.codex_models_cache
+
     def _pi_runtime_hashes(self) -> dict[str, Any]:
         """Hash the complete pinned Pi runtime tree.
 
@@ -2257,6 +2309,16 @@ class RunnerManager:
                 raise RunnerControlError(
                     "live harness source changed while the runner source snapshot was frozen")
             source_sha256 = _source_tree_sha256(frozen_hashes)
+            codex_runtime = self._codex_runtime_hashes()
+            if codex_runtime:
+                snapshot_cache = staging / "codex_models_cache.json"
+                shutil.copyfile(self.codex_models_cache.resolve(), snapshot_cache)
+                os.chmod(snapshot_cache, 0o644)
+                snapshot_cache_sha = hashlib.sha256(snapshot_cache.read_bytes()).hexdigest()
+                if snapshot_cache_sha != codex_runtime["models_cache_sha256"]:
+                    raise RunnerControlError(
+                        "Codex models_cache.json changed while freezing source snapshot")
+                codex_runtime["models_cache_snapshot"] = "codex_models_cache.json"
             manifest = {
                 "schema_version": _SOURCE_SNAPSHOT_SCHEMA_VERSION,
                 "run_id": self.run_id,
@@ -2270,6 +2332,7 @@ class RunnerManager:
                 "hash_policy": _SOURCE_TREE_HASH_POLICY,
                 "ignored": ["__pycache__/", "*.pyc"],
                 "pi_runtime": self._pi_runtime_hashes(),
+                "codex_runtime": codex_runtime,
             }
             try:
                 os.replace(staging, self.source_snapshot_root)
@@ -2344,6 +2407,49 @@ class RunnerManager:
                     "Pinned Pi runtime changed since the run started; refusing to load "
                     "a changed Pi CLI/extension. Restore the pinned pi_runtime tree or "
                     "start a new run with a fresh source snapshot.")
+        expected_codex = manifest.get("codex_runtime")
+        if self.runner_runtime == "codex":
+            if not isinstance(expected_codex, dict) or not expected_codex.get("binary_sha256"):
+                raise RunnerControlError(
+                    "Source snapshot is missing pinned codex_runtime hashes; "
+                    "refusing to resume Codex run without binary pinning.")
+            actual_codex = self._codex_runtime_hashes()
+            if actual_codex["binary_sha256"] != expected_codex["binary_sha256"]:
+                raise RunnerControlError(
+                    "Pinned Codex binary changed since the run started "
+                    f"(expected sha256={expected_codex['binary_sha256']}, "
+                    f"found sha256={actual_codex['binary_sha256']} at {actual_codex['binary_path']}); "
+                    "refusing to resume with a different Codex binary.")
+            snapshot_cache_name = expected_codex.get("models_cache_snapshot")
+            snapshot_cache_path = (
+                self.source_snapshot_root / snapshot_cache_name
+                if isinstance(snapshot_cache_name, str) and snapshot_cache_name == "codex_models_cache.json"
+                else None
+            )
+            if actual_codex["models_cache_sha256"] != expected_codex.get("models_cache_sha256"):
+                if snapshot_cache_path is not None and snapshot_cache_path.is_file() and not snapshot_cache_path.is_symlink():
+                    snap_sha = hashlib.sha256(snapshot_cache_path.read_bytes()).hexdigest()
+                    if snap_sha != expected_codex.get("models_cache_sha256"):
+                        raise RunnerControlError(
+                            "Frozen Codex models_cache.json snapshot no longer matches its manifest hash; "
+                            "refusing to resume.")
+                    self._record("codex_models_cache_drift", {
+                        "expected_sha256": expected_codex.get("models_cache_sha256"),
+                        "live_sha256": actual_codex["models_cache_sha256"],
+                        "using_snapshot": str(snapshot_cache_path),
+                    })
+                else:
+                    raise RunnerControlError(
+                        "Pinned Codex models_cache.json changed since the run started "
+                        f"(expected sha256={expected_codex.get('models_cache_sha256')}, "
+                        f"found sha256={actual_codex['models_cache_sha256']} at {actual_codex['models_cache_path']}); "
+                        "restore the original models_cache.json or start a new run.")
+            elif snapshot_cache_path is not None and snapshot_cache_path.is_file() and not snapshot_cache_path.is_symlink():
+                snap_sha = hashlib.sha256(snapshot_cache_path.read_bytes()).hexdigest()
+                if snap_sha != expected_codex.get("models_cache_sha256"):
+                    raise RunnerControlError(
+                        "Frozen Codex models_cache.json snapshot no longer matches its manifest hash; "
+                        "refusing to resume.")
         return self._apply_source_snapshot(manifest, frozen_hashes, created=False,
                                            live_source_sha256=live_sha256,
                                            live_source_drift=drift)
@@ -2358,8 +2464,13 @@ class RunnerManager:
         self.source_snapshot_live_drift = bool(live_source_drift)
         pi_runtime = manifest.get("pi_runtime") if isinstance(manifest, dict) else None
         self.pi_runtime_sha256 = (pi_runtime or {}).get("sha256") if isinstance(pi_runtime, dict) else None
+        codex_runtime = manifest.get("codex_runtime") if isinstance(manifest, dict) else None
+        self.codex_binary_sha256 = (codex_runtime or {}).get("binary_sha256") if isinstance(codex_runtime, dict) else None
+        self.codex_models_cache_sha256 = (codex_runtime or {}).get("models_cache_sha256") if isinstance(codex_runtime, dict) else None
         return {"created": bool(created), "source_sha256": self.source_sha256,
                 "pi_runtime_sha256": self.pi_runtime_sha256,
+                "codex_binary_sha256": self.codex_binary_sha256,
+                "codex_models_cache_sha256": self.codex_models_cache_sha256,
                 "source_files": self.source_snapshot_files,
                 "live_source_sha256": live_source_sha256,
                 "live_source_drift": bool(live_source_drift)}
@@ -3212,6 +3323,7 @@ class RunnerManager:
             "--label", f"minecraft-harness.agent={agent}",
             "--network", self._container_network_for(agent),
             "--pids-limit", "512" if self._agent_runtime(agent) == "codex" else "256",
+            "--ulimit", "nofile=65536:65536",
             "--memory", f"{self.container_memory_mb}m",
             "--cpus", str(self.container_cpus),
             "--cap-drop=ALL",
@@ -3267,7 +3379,7 @@ class RunnerManager:
                            f"dst={codex['reference_root']},readonly",
                 "--mount", f"type=bind,src={self.codex_package_dir},"
                            f"dst={_CODEX_CONTAINER_PACKAGE_DIR},readonly",
-                "--mount", f"type=bind,src={self.codex_models_cache},"
+                "--mount", f"type=bind,src={self._codex_models_cache_for_mount()},"
                            f"dst={_CODEX_CONTAINER_MODELS_CACHE},readonly",
             ]
             if self._shared_memory_enabled() and codex.get("team_memory_root"):

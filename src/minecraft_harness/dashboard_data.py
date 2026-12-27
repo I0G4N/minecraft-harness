@@ -94,11 +94,12 @@ def _connection(run_dir):
     database = Path(run_dir).resolve() / 'events.sqlite3'
     if database.is_symlink() or not database.is_file():
         raise ValueError('Run has no regular event ledger')
-    connection = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1)
+    connection = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
+    connection.execute('PRAGMA busy_timeout=5000')
     connection.execute('PRAGMA query_only=ON')
     connection.execute('PRAGMA temp_store=FILE')
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 8
     connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
     try:
         yield connection
@@ -1178,7 +1179,7 @@ def _percentile(sorted_vals, p):
 
 
 def llm_health(run_dir, *, display_prices=None):
-    """Read-only LLM thinking, 112K compaction sawtooth, cache & workspace telemetry."""
+    """Read-only LLM thinking, compaction sawtooth, cache & workspace telemetry."""
     rates = normalize_display_prices(display_prices)
     cache_key = 'llm_health' + (':' + hashlib.sha256(json.dumps(rates, sort_keys=True).encode()).hexdigest()[:10] if rates else '')
 
@@ -1190,8 +1191,31 @@ def llm_health(run_dir, *, display_prices=None):
         except (ValueError, OSError):
             pass
         cfg = manifest.get('config', {}) if isinstance(manifest, dict) else {}
+        cfg_rt = cfg.get('runtime', {}) if isinstance(cfg.get('runtime'), dict) else {}
+        cfg_model = cfg.get('model', {}) if isinstance(cfg.get('model'), dict) else {}
         ee = manifest.get('effective_environment', {}) if isinstance(manifest, dict) else {}
-        trigger_tokens = int(ee.get('pi_compaction_trigger_tokens') or cfg.get('pi_compaction_trigger_tokens') or 112000)
+        runner_runtime = str(
+            (manifest.get('runner_runtime') if isinstance(manifest, dict) else None)
+            or cfg_rt.get('runner_runtime')
+            or 'python'
+        ).lower()
+        model_name = str(cfg_model.get('model') or '').lower()
+        if runner_runtime == 'codex':
+            raw_trigger = (
+                ee.get('codex_auto_compact_token_limit')
+                or cfg_rt.get('codex_auto_compact_token_limit')
+                or cfg.get('codex_auto_compact_token_limit')
+            )
+            trigger_tokens = int(raw_trigger) if raw_trigger is not None else None
+        else:
+            raw_trigger = (
+                ee.get('pi_compaction_trigger_tokens')
+                or cfg_rt.get('pi_compaction_trigger_tokens')
+                or cfg.get('pi_compaction_trigger_tokens')
+            )
+            trigger_tokens = int(raw_trigger) if raw_trigger is not None else (112000 if runner_runtime == 'pi' else None)
+        is_pi_baseline = runner_runtime == 'pi'
+        use_deepseek_fallback = is_pi_baseline or ('deepseek' in model_name)
 
         with _connection(root) as connection:
             t0_row = connection.execute('SELECT MIN(monotonic_elapsed_ms) FROM events WHERE monotonic_elapsed_ms IS NOT NULL').fetchone()
@@ -1199,27 +1223,58 @@ def llm_health(run_dir, *, display_prices=None):
             st = _state(connection, ['active_wall_seconds'])
             active_wall = _num(st.get('active_wall_seconds'))
 
-            # Latency map by reservation_id from model_response
+            # Scalar projection via json_extract avoids loading full 24h JSON blobs into Python.
             lat_by_res = {}
             all_lats = []
-            for row in connection.execute("SELECT payload_json FROM events WHERE kind='model_response' AND source!='agent_claim'"):
-                p = _json(row['payload_json'], {})
-                if not isinstance(p, dict):
-                    continue
-                lat = _num(p.get('latency_ms'))
+            for row in connection.execute(
+                "SELECT json_extract(payload_json, '$.latency_ms') AS latency_ms, "
+                "json_extract(payload_json, '$.reservation_id') AS reservation_id "
+                "FROM events WHERE kind='model_response' AND source!='agent_claim'"
+            ):
+                lat = _num(row['latency_ms'])
                 if lat is not None:
                     all_lats.append(lat)
-                    rid = p.get('reservation_id')
+                    rid = row['reservation_id']
                     if isinstance(rid, str):
                         lat_by_res[rid] = lat
 
             mu_rows = list(connection.execute(
-                "SELECT event_seq, actor_id, monotonic_elapsed_ms, payload_json FROM events "
-                "WHERE kind='model_usage' AND source!='agent_claim' ORDER BY event_seq"
+                "SELECT event_seq, actor_id, monotonic_elapsed_ms, "
+                "json_type(payload_json, '$.normalized_usage') AS nu_type, "
+                "json_type(payload_json, '$.normalized_usage.input_tokens') AS nu_in_type, "
+                "json_extract(payload_json, '$.normalized_usage.input_tokens') AS nu_in, "
+                "json_type(payload_json, '$.normalized_usage.output_tokens') AS nu_out_type, "
+                "json_extract(payload_json, '$.normalized_usage.output_tokens') AS nu_out, "
+                "json_type(payload_json, '$.normalized_usage.cached_input_tokens') AS nu_ca_type, "
+                "json_extract(payload_json, '$.normalized_usage.cached_input_tokens') AS nu_ca, "
+                "json_type(payload_json, '$.normalized_usage.reasoning_tokens') AS nu_rt_type, "
+                "json_extract(payload_json, '$.normalized_usage.reasoning_tokens') AS nu_rt, "
+                "json_extract(payload_json, '$.usage.prompt_tokens') AS u_pt, "
+                "json_extract(payload_json, '$.usage.input_tokens') AS u_in, "
+                "json_extract(payload_json, '$.usage.completion_tokens') AS u_ct, "
+                "json_extract(payload_json, '$.usage.output_tokens') AS u_out, "
+                "json_extract(payload_json, '$.usage.prompt_tokens_details.cached_tokens') AS u_ptd_ca, "
+                "json_extract(payload_json, '$.usage.prompt_cache_hit_tokens') AS u_pch_ca, "
+                "json_extract(payload_json, '$.usage.cache_read_input_tokens') AS u_cri_ca, "
+                "json_extract(payload_json, '$.usage.cached_tokens') AS u_ca, "
+                "json_extract(payload_json, '$.usage.completion_tokens_details.reasoning_tokens') AS u_ctd_rt, "
+                "json_extract(payload_json, '$.usage.reasoning_tokens') AS u_rt, "
+                "json_extract(payload_json, '$.thinking_chars') AS thinking_chars, "
+                "json_extract(payload_json, '$.cost.cost_usd') AS cost_usd, "
+                "json_extract(payload_json, '$.usage.cost_usd') AS usage_cost_usd, "
+                "json_extract(payload_json, '$.reservation_id') AS reservation_id, "
+                "json_extract(payload_json, '$.role') AS role, "
+                "json_type(payload_json) AS payload_type "
+                "FROM events WHERE kind='model_usage' AND source!='agent_claim' ORDER BY event_seq"
             ))
             comp_rows = list(connection.execute(
-                "SELECT event_seq, actor_id, monotonic_elapsed_ms, received_at, payload_json FROM events "
-                "WHERE kind='context_compacted' ORDER BY event_seq"
+                "SELECT event_seq, actor_id, monotonic_elapsed_ms, received_at, "
+                "json_extract(payload_json, '$.reason') AS reason, "
+                "json_extract(payload_json, '$.result_ref.path') AS ref_path, "
+                "json_extract(payload_json, '$.result_ref.sha256') AS ref_sha256, "
+                "json_extract(payload_json, '$.result_ref.hash') AS ref_hash, "
+                "json_type(payload_json) AS payload_type "
+                "FROM events WHERE kind='context_compacted' ORDER BY event_seq"
             ))
             err_counts = dict(connection.execute(
                 "SELECT kind, COUNT(*) FROM events WHERE kind IN ('model_error','runtime_error','runtime_reset','runtime_soft_reset','execution_succeeded','execution_failed','execution_timed_out') GROUP BY kind"
@@ -1233,7 +1288,7 @@ def llm_health(run_dir, *, display_prices=None):
 
         saw_raw = []
         player_prompts, player_reason, all_reason = [], [], []
-        think_nz = unk_calls = loop_1tok = 0
+        think_nz = unk_calls = loop_1tok = unpriced_calls = 0
         tot_in = tot_cached = tot_noncached = tot_out = 0
         known_cost = 0.0
         by_actor = {}
@@ -1242,59 +1297,71 @@ def llm_health(run_dir, *, display_prices=None):
 
         for row in mu_rows:
             actor = row['actor_id'] or 'unknown'
-            p = _json(row['payload_json'], {})
-            if not isinstance(p, dict):
+            if row['payload_type'] != 'object':
                 unk_calls += 1
                 continue
-            nu = p.get('normalized_usage') if isinstance(p.get('normalized_usage'), dict) else {}
-            u = p.get('usage') if isinstance(p.get('usage'), dict) else {}
-            pt = nu.get('input_tokens')
-            if pt is None:
-                pt = u.get('prompt_tokens') or u.get('input_tokens') or 0
-            ct = nu.get('output_tokens')
-            if ct is None:
-                ct = u.get('completion_tokens') or u.get('output_tokens') or 0
-            ca = nu.get('cached_input_tokens')
-            if ca is None:
-                ptd = u.get('prompt_tokens_details') if isinstance(u.get('prompt_tokens_details'), dict) else {}
-                ca = ptd.get('cached_tokens')
-                if ca is None:
-                    ca = u.get('prompt_cache_hit_tokens')
-                if ca is None:
-                    ca = u.get('cache_read_input_tokens')
-                if ca is None:
-                    ca = u.get('cached_tokens', 0)
-            rt = nu.get('reasoning_tokens')
-            if rt is None:
-                rt = (u.get('completion_tokens_details') or {}).get('reasoning_tokens', 0) or u.get('reasoning_tokens', 0) or 0
-            pt, ct, ca, rt = int(pt or 0), int(ct or 0), int(ca or 0), int(rt or 0)
+            has_nu = row['nu_type'] == 'object'
+            # Preserve explicit null in normalized_usage rather than falling back
+            # to raw usage fields (keeps parity with overview/report.py).
+            if has_nu and row['nu_in_type'] is not None:
+                raw_pt = row['nu_in']
+            else:
+                raw_pt = row['u_pt'] if row['u_pt'] is not None else row['u_in']
+            if has_nu and row['nu_out_type'] is not None:
+                raw_ct = row['nu_out']
+            else:
+                raw_ct = row['u_ct'] if row['u_ct'] is not None else row['u_out']
+            if has_nu and row['nu_ca_type'] is not None:
+                raw_ca = row['nu_ca']
+            else:
+                raw_ca = row['u_ptd_ca']
+                if raw_ca is None:
+                    raw_ca = row['u_pch_ca']
+                if raw_ca is None:
+                    raw_ca = row['u_cri_ca']
+                if raw_ca is None:
+                    raw_ca = row['u_ca']
+            if has_nu and row['nu_rt_type'] is not None:
+                raw_rt = row['nu_rt']
+            else:
+                raw_rt = row['u_ctd_rt'] if row['u_ctd_rt'] is not None else row['u_rt']
+            pt_known = raw_pt is not None
+            ct_known = raw_ct is not None
+            pt = int(raw_pt or 0)
+            ct = int(raw_ct or 0)
+            ca = int(raw_ca or 0)
+            rt = int(raw_rt or 0)
             nc = max(0, pt - ca)
-            if pt == 0 and ct == 0:
+            if (not pt_known and not ct_known) or (pt == 0 and ct == 0):
                 unk_calls += 1
-            if ct == 1:
+            if ct_known and ct == 1:
                 loop_1tok += 1
-            if rt > 0 or int(p.get('thinking_chars') or 0) > 0:
+            if rt > 0 or int(row['thinking_chars'] or 0) > 0:
                 think_nz += 1
-            all_reason.append(rt)
-            if actor != 'observer':
-                player_reason.append(rt)
-                if pt > 0:
-                    player_prompts.append(pt)
+            if pt_known or ct_known:
+                all_reason.append(rt)
+                if actor != 'observer':
+                    player_reason.append(rt)
+                    if pt > 0:
+                        player_prompts.append(pt)
             tot_in += pt; tot_cached += ca; tot_noncached += nc; tot_out += ct
 
-            settled = _num((p.get('cost') or {}).get('cost_usd'))
+            settled = _num(row['cost_usd'])
             if settled is None:
-                settled = _num((p.get('usage') or {}).get('cost_usd'))
-            if settled is None and rates:
+                settled = _num(row['usage_cost_usd'])
+            if settled is None and rates and pt_known and ct_known:
                 settled = _num(estimate_cost({'input_tokens': pt, 'cached_input_tokens': ca, 'noncached_input_tokens': nc, 'output_tokens': ct, 'reasoning_tokens': rt}, rates).get('cost_usd'))
-            if settled is None:
-                # Reference peak rate for display estimation when unpriced
+            if settled is None and use_deepseek_fallback and pt_known and ct_known:
+                # Reference peak rate for Pi/DeepSeek display estimation when unpriced.
                 settled = (nc / 1e6) * 0.30 + (ca / 1e6) * 0.006 + (ct / 1e6) * 1.20
-            known_cost += settled
+            if settled is not None:
+                known_cost += settled
+            else:
+                unpriced_calls += 1
 
             ems = row['monotonic_elapsed_ms']
             elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
-            lat_ms = lat_by_res.get(p.get('reservation_id'))
+            lat_ms = lat_by_res.get(row['reservation_id'])
             if pt > 0:
                 saw_raw.append({
                     'event_seq': row['event_seq'], 'elapsed_s': elapsed_s, 'actor_id': actor,
@@ -1305,7 +1372,7 @@ def llm_health(run_dir, *, display_prices=None):
                 actor_prompt_pts.setdefault(actor, []).append(pt)
 
             ab = by_actor.setdefault(actor, {
-                'actor_id': actor, 'role': p.get('role') or ('observer' if actor == 'observer' else 'player'),
+                'actor_id': actor, 'role': row['role'] or ('observer' if actor == 'observer' else 'player'),
                 'calls': 0, 'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'reasoning_tokens': 0,
                 'cost_usd': 0.0, 'compactions': 0, 'null_compactions': 0,
             })
@@ -1314,7 +1381,8 @@ def llm_health(run_dir, *, display_prices=None):
             ab['cached_tokens'] += ca
             ab['output_tokens'] += ct
             ab['reasoning_tokens'] += rt
-            ab['cost_usd'] += settled
+            if settled is not None:
+                ab['cost_usd'] += settled
 
         # Downsample sawtooth <= 600 points evenly while preserving per-actor peaks & drops
         if len(saw_raw) <= 600:
@@ -1329,16 +1397,19 @@ def llm_health(run_dir, *, display_prices=None):
         ref_cache: dict[str, tuple[int | None, int | None, bool]] = {}
         for row in comp_rows:
             actor = row['actor_id'] or 'unknown'
-            p = _json(row['payload_json'], {})
-            if not isinstance(p, dict):
+            if row['payload_type'] != 'object':
                 continue
-            ref = p.get('result_ref') if isinstance(p.get('result_ref'), dict) else {}
+            ref = {}
+            ref_path = row['ref_path']
+            dig = row['ref_sha256'] or row['ref_hash']
+            if isinstance(ref_path, str):
+                ref['path'] = ref_path
+            if isinstance(dig, str):
+                ref['sha256'] = dig
             before_pt = None
             summary_chars = None
             is_null = False
-            ref_path = ref.get('path')
             if not isinstance(ref_path, str):
-                dig = ref.get('sha256') or ref.get('hash')
                 if isinstance(dig, str) and re.fullmatch('[a-f0-9]{64}', dig):
                     ref_path = 'artifacts/' + dig
             if isinstance(ref_path, str):
@@ -1383,7 +1454,7 @@ def llm_health(run_dir, *, display_prices=None):
             elapsed_s = round(max(0.0, ((ems - t0_ms) / 1000.0)), 1) if ems is not None else 0.0
             compactions.append({
                 'event_seq': row['event_seq'], 'actor_id': actor, 'elapsed_s': elapsed_s,
-                'received_at': row['received_at'], 'reason': p.get('reason'),
+                'received_at': row['received_at'], 'reason': row['reason'],
                 'before_prompt_tokens': before_pt, 'after_prompt_tokens': after_pt,
                 'summary_chars': summary_chars, 'result_ref': ref,
             })
@@ -1465,15 +1536,17 @@ def llm_health(run_dir, *, display_prices=None):
                 'model_error_calls': err_counts.get('model_error', 0),
                 'runtime_error_calls': err_counts.get('runtime_error', 0),
                 'null_compaction_events': null_compactions,
+                'unpriced_calls': unpriced_calls,
             },
             'known_cost_usd': round(known_cost, 4),
             'burn_rate_usd_per_hour': burn_rate,
             'active_wall_seconds': active_wall or max_elapsed_s,
             'baselines': {
-                'paper_ref': '§6',
-                'avg_prompt_tokens': 56000,
-                'cache_hit_rate': 0.91,
-                'reasoning_mean': 167,
+                'runner_runtime': runner_runtime,
+                'paper_ref': '§6' if is_pi_baseline else None,
+                'avg_prompt_tokens': 56000 if is_pi_baseline else None,
+                'cache_hit_rate': 0.91 if is_pi_baseline else None,
+                'reasoning_mean': 167 if is_pi_baseline else None,
                 'compaction_trigger_tokens': trigger_tokens,
             },
             'by_actor': actor_rows,

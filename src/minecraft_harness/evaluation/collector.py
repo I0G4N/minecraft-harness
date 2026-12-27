@@ -63,6 +63,9 @@ class ServerEvidenceCollector:
         self.run_dir = Path(run_dir).resolve()
         self.recorder = recorder
         self._log_lock = threading.RLock()
+        self._db_lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._wal_initialized = False
         self.directory = self.run_dir / "evaluation"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.registry = self.directory / "server_evidence.sqlite3"
@@ -80,15 +83,36 @@ class ServerEvidenceCollector:
 
     @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.registry, timeout=30)
-        try:
-            connection.execute("PRAGMA busy_timeout=15000")
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        with self._db_lock:
+            connection = self._conn
+            if connection is None:
+                connection = sqlite3.connect(self.registry, timeout=30, check_same_thread=False)
+                connection.execute("PRAGMA busy_timeout=15000")
+                if not self._wal_initialized:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    self._wal_initialized = True
+                connection.execute("PRAGMA synchronous=NORMAL")
+                self._conn = connection
+            try:
+                with connection:
+                    yield connection
+            except sqlite3.ProgrammingError:
+                self._conn = None
+                raise
+
+    def close(self) -> None:
+        with self._db_lock:
+            conn = self._conn
+            self._conn = None
+            if conn is not None:
+                conn.close()
+
+    @staticmethod
+    def _open_readonly(path: Path, timeout: float = 5.0) -> sqlite3.Connection:
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)
+        connection.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        connection.execute("PRAGMA query_only=ON")
+        return connection
 
     def _reconcile_pending(self) -> None:
         """Link ledger commits interrupted before the second registry commit."""
@@ -99,7 +123,7 @@ class ServerEvidenceCollector:
             pending = registry.execute("SELECT evidence_id,kind,artifact_sha256,world_epoch FROM evidence WHERE event_seq IS NULL").fetchall()
             if not pending:
                 return
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as ledger:
+            with closing(self._open_readonly(database)) as ledger:
                 for identity, kind, digest, epoch in pending:
                     row = ledger.execute("SELECT event_seq FROM events WHERE kind=? AND actor_id='server_collector' AND source='server' AND world_epoch=? AND json_extract(payload_json,'$.evidence_id')=? AND json_extract(payload_json,'$.artifact_sha256')=? ORDER BY event_seq LIMIT 1", (kind, epoch, identity, digest)).fetchone()
                     if row:
@@ -159,7 +183,7 @@ class ServerEvidenceCollector:
         # power loss prevented registry linkage. Never trust an agent's copy.
         database = self.run_dir / "events.sqlite3"
         if not inserted and database.is_file():
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            with closing(self._open_readonly(database)) as connection:
                 found = connection.execute("SELECT event_seq FROM events WHERE kind=? AND actor_id='server_collector' AND source='server' AND json_extract(payload_json,'$.evidence_id')=? ORDER BY event_seq LIMIT 1", (kind, evidence_id)).fetchone()
                 if found:
                     event = {"event_seq": found[0], "kind": kind, "actor_id": "server_collector",
@@ -435,7 +459,7 @@ def iter_registered_evidence(run_dir: Path, *, after: int = 0):
     registry = run_dir / "evaluation" / "server_evidence.sqlite3"
     if not registry.is_file() or registry.is_symlink():
         return
-    connection = sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True)
+    connection = ServerEvidenceCollector._open_readonly(registry)
     try:
         connection.row_factory = sqlite3.Row
         for row in connection.execute("SELECT * FROM evidence WHERE event_seq>? ORDER BY event_seq", (after,)):

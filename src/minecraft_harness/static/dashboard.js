@@ -11,7 +11,7 @@
     memory: ['记忆文件', '只读实时浏览团队共享与各 Agent 私有记忆，监控符号链接与 Pi 50KB 水位。'],
     evidence: ['证据与评估', '从可核验证据理解结果，区分十三步里程碑、成就与配方解锁。'],
     observer: ['Observer 审阅', '独立模型的证据审阅、矛盾告警、滚动笔记与基础设施观察。'],
-    resources: ['资源与 LLM', '查看 112K 上下文锯齿、压缩健康、思考链分布、缓存与费用分账。'],
+    resources: ['资源与 LLM', '查看上下文锯齿、压缩健康、思考链分布、缓存与费用分账。'],
     figures: ['论文图表', '按论文图 1/3/4/5/6/8/12/13/14 的口径动态回放本 run 的过程、阶段与证据。'],
     live: ['实时多视角导播台', '同源低延迟 WebGL 画面 · 原版 1.20.1 真实 HUD / 背包 [E] 与锁定第三视角环绕 [F5]。']
   };
@@ -1502,9 +1502,13 @@
     }
     const pts = state.sawtoothActor === 'all' ? allPts : allPts.filter(p => p.actor_id === state.sawtoothActor);
     const comps = arr(lh.compactions).filter(c => state.sawtoothActor === 'all' || c.actor_id === state.sawtoothActor);
+    const baselines = obj(lh.baselines);
+    const triggerTokens = num(baselines.compaction_trigger_tokens);
+    const triggerLabel = triggerTokens != null ? (Math.round(triggerTokens / 1000) + 'K') : null;
+    const baselineAvgTokens = num(baselines.avg_prompt_tokens);
     const W = 720, H = 248, padL = 52, padR = 16, padT = 18, padB = 30;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const maxTok = Math.max(120000, ...pts.map(p => p.prompt_tokens || 0));
+    const maxTok = Math.max(triggerTokens ? triggerTokens + 20000 : 120000, ...pts.map(p => p.prompt_tokens || 0));
     const maxY = Math.ceil(maxTok / 20000) * 20000;
     const minT = Math.min(...pts.map(p => p.elapsed_s || 0));
     const maxT = Math.max(minT + 1, ...pts.map(p => p.elapsed_s || 0), ...comps.map(c => c.elapsed_s || 0));
@@ -1518,11 +1522,15 @@
       svg.append(svgEl('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: '#e2d2b0', 'stroke-width': 1 }));
       svg.append(svgEl('text', { x: padL - 7, y: y + 4, fill: '#7a5a35', 'font-size': 10, 'text-anchor': 'end' }, Math.round(tok / 1000) + 'K'));
     }
-    // 112K Compaction trigger line & 40K paper baseline line (labels rendered above polylines below)
-    const y112 = sy(112000);
-    svg.append(svgEl('line', { x1: padL, y1: y112, x2: W - padR, y2: y112, stroke: '#b64036', 'stroke-width': 1.5, 'stroke-dasharray': '5,4' }));
-    const y40 = sy(40000);
-    svg.append(svgEl('line', { x1: padL, y1: y40, x2: W - padR, y2: y40, stroke: '#4f8a3d', 'stroke-width': 1.2, 'stroke-dasharray': '3,4' }));
+    // Dynamic compaction trigger line & optional Pi paper baseline line (labels rendered above polylines below)
+    const yTrigger = triggerTokens != null ? sy(triggerTokens) : null;
+    if (yTrigger != null) {
+      svg.append(svgEl('line', { x1: padL, y1: yTrigger, x2: W - padR, y2: yTrigger, stroke: '#b64036', 'stroke-width': 1.5, 'stroke-dasharray': '5,4' }));
+    }
+    const yBase = baselineAvgTokens != null ? sy(40000) : null;
+    if (yBase != null) {
+      svg.append(svgEl('line', { x1: padL, y1: yBase, x2: W - padR, y2: yBase, stroke: '#4f8a3d', 'stroke-width': 1.2, 'stroke-dasharray': '3,4' }));
+    }
 
     // Per-actor polylines
     const byAct = new Map();
@@ -1539,21 +1547,34 @@
     // Clickable Compaction Diamond markers
     for (const c of comps) {
       const cx = sx(c.elapsed_s || 0);
-      const cy = sy(c.before_prompt_tokens || 105000);
+      const beforeTok = num(c.before_prompt_tokens);
+      const cy = sy(beforeTok != null ? beforeTok : (triggerTokens != null ? triggerTokens : maxY * 0.85));
       const g = svgEl('g', { style: 'cursor:pointer' });
       g.append(svgEl('line', { x1: cx, y1: padT, x2: cx, y2: padT + plotH, stroke: '#8a4fff', 'stroke-width': 1, 'stroke-dasharray': '2,3', opacity: 0.45 }));
       const dm = svgEl('polygon', { points: `${cx},${cy - 6} ${cx + 6},${cy} ${cx},${cy + 6} ${cx - 6},${cy}`, fill: '#8a4fff', stroke: '#2f1d0b', 'stroke-width': 1.2 });
-      const ttl = svgEl('title', {}, `压缩 #${c.event_seq} · ${c.actor_id} · ${compactTokens(c.before_prompt_tokens)} -> ${compactTokens(c.after_prompt_tokens)} · 点击查看摘要`);
+      const ttl = svgEl('title', {}, `压缩 #${c.event_seq} · ${c.actor_id} · ${beforeTok != null ? compactTokens(beforeTok) : '未知'} -> ${compactTokens(c.after_prompt_tokens)} · 点击查看摘要`);
       g.append(dm, ttl);
       g.addEventListener('click', () => showCompactionDetail(c));
       svg.append(g);
     }
 
     // Threshold labels on top with parchment backdrop so polylines never slice through text
-    svg.append(svgEl('rect', { x: W - padR - 98, y: y112 - 14, width: 96, height: 13, fill: '#fffaf0', opacity: 0.9, rx: 1 }));
-    svg.append(svgEl('text', { x: W - padR - 4, y: y112 - 4, fill: '#b64036', 'font-size': 9.5, 'text-anchor': 'end' }, '112K 压缩触发阈值'));
-    svg.append(svgEl('rect', { x: W - padR - 92, y: y40 - 14, width: 90, height: 13, fill: '#fffaf0', opacity: 0.9, rx: 1 }));
-    svg.append(svgEl('text', { x: W - padR - 4, y: y40 - 4, fill: '#3f6f2f', 'font-size': 9.5, 'text-anchor': 'end' }, '40K 论文均值参考'));
+    if (yTrigger != null && triggerLabel) {
+      svg.append(svgEl('rect', { x: W - padR - 102, y: yTrigger - 14, width: 100, height: 13, fill: '#fffaf0', opacity: 0.9, rx: 1 }));
+      svg.append(svgEl('text', { x: W - padR - 4, y: yTrigger - 4, fill: '#b64036', 'font-size': 9.5, 'text-anchor': 'end' }, triggerLabel + ' 压缩触发阈值'));
+    }
+    if (yBase != null) {
+      svg.append(svgEl('rect', { x: W - padR - 92, y: yBase - 14, width: 90, height: 13, fill: '#fffaf0', opacity: 0.9, rx: 1 }));
+      svg.append(svgEl('text', { x: W - padR - 4, y: yBase - 4, fill: '#3f6f2f', 'font-size': 9.5, 'text-anchor': 'end' }, '40K 论文均值参考'));
+    }
+    if ($('sawtooth-eyebrow')) {
+      $('sawtooth-eyebrow').textContent = triggerLabel ? ('LLM CONTEXT · ' + triggerLabel + ' SAWTOOTH') : 'LLM CONTEXT · SAWTOOTH';
+    }
+    if ($('sawtooth-footer')) {
+      $('sawtooth-footer').textContent = baselineAvgTokens != null
+        ? ('论文基线参考：均值 ~40K · ' + (triggerLabel || '动态') + ' 触发压缩 · 每次压缩应显式回落至安全水位。')
+        : ((triggerLabel ? ('压缩触发阈值：' + triggerLabel + ' · ') : '') + '每次压缩应显式回落至安全水位（当前运行时无 Pi/DeepSeek 论文基线）。');
+    }
 
     // X-axis ticks
     for (let k = 0; k <= 4; k++) {
@@ -1663,7 +1684,9 @@
     const burnRate = lh?.burn_rate_usd_per_hour;
     metric(metrics, state.priceMode !== 'ledger' ? '参考估算费用' : (displayPricesActive() ? '估算费用（参考价）' : '已结算费用'), resCostText, '', (burnRate != null ? '燃烧率 ' + money(burnRate) + '/h · ' : '') + number(budget.calls) + ' 次调用' + (state.priceMode === 'ledger' && costs.unknown_cost_calls ? ' · ' + number(costs.unknown_cost_calls) + ' 次未知' : ''));
 
-    metric(metrics, '上下文均值 / 压缩', lh?.prompt_stats?.mean != null ? compactTokens(lh.prompt_stats.mean) : bytes(resources.python_rss_bytes), lh ? number(arr(lh.compactions).length) + ' 次压缩' : '', lh ? '中位 ' + compactTokens(lh.prompt_stats.p50) + ' · 峰值 ' + compactTokens(lh.prompt_stats.max) + ' / 112K 阈值' : '尚无上下文轨迹');
+    const trigTok = num(lh?.baselines?.compaction_trigger_tokens);
+    const trigLabel = trigTok != null ? (' / ' + Math.round(trigTok / 1000) + 'K 阈值') : '';
+    metric(metrics, '上下文均值 / 压缩', lh?.prompt_stats?.mean != null ? compactTokens(lh.prompt_stats.mean) : bytes(resources.python_rss_bytes), lh ? number(arr(lh.compactions).length) + ' 次压缩' : '', lh ? '中位 ' + compactTokens(lh.prompt_stats.p50) + ' · 峰值 ' + compactTokens(lh.prompt_stats.max) + trigLabel : '尚无上下文轨迹');
 
     const sentTotal = lh ? ((lh.sentinels?.unknown_usage_calls || 0) + (lh.sentinels?.loop_1tok_calls || 0) + (lh.sentinels?.model_error_calls || 0) + (lh.sentinels?.runtime_error_calls || 0)) : null;
     metric(metrics, '思考链 & 异常哨兵', lh?.reasoning_stats?.mean != null ? number(lh.reasoning_stats.mean, 0) : '—', lh ? 'tok 均' : '', sentTotal !== null ? ('哨兵异常 ' + number(sentTotal) + ' · Python RSS ' + bytes(resources.python_rss_bytes)) : ('Python RSS ' + bytes(resources.python_rss_bytes)));

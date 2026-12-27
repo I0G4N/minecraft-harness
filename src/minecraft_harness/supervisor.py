@@ -118,6 +118,7 @@ class Supervisor:
         self.observer_failure_policy = supervision.get("observer_failure_policy", "degrade")
         self._agent_outcomes = {}
         self._reaped_agent_tasks = set()
+        self._isolate_tasks: set[asyncio.Task] = set()
         self._fail_run_triggered = False
         self._paused_started = None
         self._paused_total = 0.0
@@ -148,7 +149,31 @@ class Supervisor:
         for path in sorted(files):
             if path.is_file():
                 refs[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
-        return {"schema_version": 1, "run_id": uuid.uuid4().hex, "harness_version": __version__, "git_sha": _git_sha(), "python": platform.python_version(), "created_at": datetime.now(timezone.utc).isoformat(), "config": self.config, "config_sha256": hashlib.sha256(encoded).hexdigest(), "source_hashes": refs, "python_dependencies": {name: importlib.metadata.version(name) for name in ("httpx", "PyYAML")}, "runtime_mode": self.config["runtime"]["mode"], "model_kind": self.config["model"]["kind"], "runner_mode": self.config["runtime"].get("runner_mode", "inprocess"), "runner_runtime": self.config["runtime"].get("runner_runtime", "python"), "runner_egress": _effective_runner_egress(self.config), "diagnostic_only": self.config["runtime"]["mode"] == "fake" or self.config["model"]["kind"] == "fake", "background_jobs": self.config['runtime']['lifecycle'] == 'paper_aligned' and not self.config['agents'].get('paper_single_program', False), "world_seed_operator_only": self.config["experiment"].get("seed")}
+        runner_runtime = self.config["runtime"].get("runner_runtime", "python")
+        codex_runtime_pin = {}
+        if runner_runtime == "codex":
+            rt = self.config["runtime"]
+            pkg_raw = rt.get("codex_package_dir") or str(Path.home() / ".codex/packages/standalone/current")
+            cache_raw = rt.get("codex_models_cache") or str(Path.home() / ".codex/models_cache.json")
+            try:
+                codex_bin = (Path(str(pkg_raw)).expanduser().resolve() / "bin" / "codex").resolve()
+                cache_path = Path(str(cache_raw)).expanduser().resolve()
+                if codex_bin.is_file():
+                    h = hashlib.sha256()
+                    with codex_bin.open("rb") as fh:
+                        while chunk := fh.read(1024 * 1024):
+                            h.update(chunk)
+                    codex_runtime_pin["binary_path"] = str(codex_bin)
+                    codex_runtime_pin["binary_sha256"] = h.hexdigest()
+                if cache_path.is_file():
+                    codex_runtime_pin["models_cache_path"] = str(cache_path)
+                    codex_runtime_pin["models_cache_sha256"] = hashlib.sha256(cache_path.read_bytes()).hexdigest()
+            except OSError:
+                pass
+        manifest_doc = {"schema_version": 1, "run_id": uuid.uuid4().hex, "harness_version": __version__, "git_sha": _git_sha(), "python": platform.python_version(), "created_at": datetime.now(timezone.utc).isoformat(), "config": self.config, "config_sha256": hashlib.sha256(encoded).hexdigest(), "source_hashes": refs, "python_dependencies": {name: importlib.metadata.version(name) for name in ("httpx", "PyYAML")}, "runtime_mode": self.config["runtime"]["mode"], "model_kind": self.config["model"]["kind"], "runner_mode": self.config["runtime"].get("runner_mode", "inprocess"), "runner_runtime": runner_runtime, "runner_egress": _effective_runner_egress(self.config), "diagnostic_only": self.config["runtime"]["mode"] == "fake" or self.config["model"]["kind"] == "fake", "background_jobs": self.config['runtime']['lifecycle'] == 'paper_aligned' and not self.config['agents'].get('paper_single_program', False), "world_seed_operator_only": self.config["experiment"].get("seed")}
+        if codex_runtime_pin:
+            manifest_doc["codex_runtime"] = codex_runtime_pin
+        return manifest_doc
 
     async def _log_guard(self, collector):
         path = self.config['server'].get('log_path')
@@ -160,20 +185,33 @@ class Supervisor:
 
     _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
     _BROKEN_TOOL_KINDS = frozenset({
-        "tool_error", "execution_failed", "runtime_error", "runtime_fault",
+        "tool_error", "runtime_error", "runtime_fault",
         "tool_effect_unknown", "execution_unknown", "reliability_failed",
-        "agent_error",
+        "agent_error", "runtime_reset", "runtime_soft_reset",
     })
+    _INFRA_ERROR_RE = re.compile(
+        r"SoftResetError|EventLoopBlockedError|Digging aborted|WORKER_FATAL|"
+        r"UNHANDLED_REJECTION|ECONNREFUSED|EPIPE|ECONNRESET|socket hang up|"
+        r"timeout cleanup|broken pipe|internal error|bridge|rpc error|"
+        r"broker|harness error",
+        re.IGNORECASE,
+    )
+    _USER_TOOL_ERROR_RE = re.compile(
+        r"SyntaxError:|ReferenceError:|TypeError:|RangeError:|URIError:|"
+        r"No such file or directory|ENOENT:|command not found|mc_exec_failed|"
+        r"mc_exec_timed_out|missing ingredient|NoPath|Out of .*picks|"
+        r"Server refused to place block|Pour unconfirmed",
+        re.IGNORECASE,
+    )
     _QUOTA_PRESSURE_KINDS = frozenset({
         "agent_budget_exhausted", "budget_exhausted", "storage_alert",
         "pi_retention_pressure", "pi_artifact_retention", "pi_session_alert",
         "pi_session_size_limit", "pi_session_rotation_exhausted",
     })
-    _RATE_LIMIT_RE = re.compile(
-        r"\b429\b|rate[\s_-]*limit|quota|insufficient_quota|resource_exhausted|"
-        r"too many requests|billing|credit",
-        re.IGNORECASE,
-    )
+    _STRUCTURED_RATE_LIMIT_CODES = frozenset({
+        "429", "rate_limit_exceeded", "rate_limit_error",
+        "insufficient_quota", "resource_exhausted", "quota_exceeded",
+    })
 
     def _verify_artifact_ref(self, digest):
         if not isinstance(digest, str) or not self._HEX64_RE.fullmatch(digest):
@@ -270,13 +308,61 @@ class Supervisor:
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         if kind in self._BROKEN_TOOL_KINDS:
             return True
-        if kind == "tool_result":
-            if payload.get("is_error") is True:
-                return True
-            if payload.get("status") in {"error", "tool_error", "failed"}:
-                return True
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        if kind == "execution_interrupted":
+            return bool(
+                payload.get("proven_old_worker_stopped")
+                or payload.get("result_unknown")
+                or self._INFRA_ERROR_RE.search(text)
+            )
+        if kind == "execution_failed":
+            return bool(self._INFRA_ERROR_RE.search(text))
         if kind == "execution_finished":
-            if payload.get("status") in {"failed", "error", "infra_failed", "crashed", "rejected"}:
+            status = payload.get("status")
+            if status in {"infra_failed", "crashed"}:
+                return True
+            if status in {"failed", "error", "rejected"}:
+                return bool(self._INFRA_ERROR_RE.search(text))
+            return False
+        if kind == "tool_result":
+            is_err = payload.get("is_error") is True or payload.get("status") in {"error", "tool_error", "failed"}
+            if not is_err:
+                return False
+            # Genuine runtime/harness infra errors always confirm.
+            if self._INFRA_ERROR_RE.search(text):
+                return True
+            # Exclude ordinary user JS/shell command errors (non-zero shell exit,
+            # syntax/reference errors, missing user files, mc_exec_failed, etc.).
+            for field in ("error_kind", "reason", "category"):
+                if str(payload.get(field) or "").lower() in {
+                    "mc_exec_failed", "mc_exec_timed_out", "command_error",
+                    "exit_nonzero", "user_error",
+                }:
+                    return False
+            exit_code = payload.get("exit_code")
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+                return False
+            if self._USER_TOOL_ERROR_RE.search(text):
+                return False
+            return True
+        return False
+
+    def _event_has_structured_429(self, payload: dict) -> bool:
+        for status_key in ("status", "http_status", "status_code", "last_upstream_status"):
+            if payload.get(status_key) == 429:
+                return True
+        err = payload.get("error")
+        if isinstance(err, dict):
+            for status_key in ("status", "http_status", "status_code", "code"):
+                val = err.get(status_key)
+                if val == 429 or (isinstance(val, str) and val.lower() in self._STRUCTURED_RATE_LIMIT_CODES):
+                    return True
+            err_type = err.get("type")
+            if isinstance(err_type, str) and err_type.lower() in self._STRUCTURED_RATE_LIMIT_CODES:
+                return True
+        for code_key in ("error_code", "code", "error_type"):
+            val = payload.get(code_key)
+            if val == 429 or (isinstance(val, str) and val.lower() in self._STRUCTURED_RATE_LIMIT_CODES):
                 return True
         return False
 
@@ -285,13 +371,9 @@ class Supervisor:
             return False
         kind = event.get("kind")
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-        if kind not in {"model_error", "observer_model_error", "agent_error", "model_response", "infrastructure_error"}:
+        if kind not in {"model_error", "observer_model_error", "agent_error", "infrastructure_error"}:
             return False
-        for status_key in ("status", "http_status", "status_code", "last_upstream_status"):
-            if payload.get(status_key) == 429:
-                return True
-        encoded = json.dumps(payload, ensure_ascii=False, default=str)
-        return bool(self._RATE_LIMIT_RE.search(encoded))
+        return self._event_has_structured_429(payload)
 
     async def _observer_infra_issue(self, issue):
         """A model report can request a probe/confirmation, never authorize a game mutation."""
@@ -412,15 +494,30 @@ class Supervisor:
             elif kind == 'quota_ceiling':
                 snap = self._budget_status_snapshot()
                 seen_seqs = set()
-                rate_limit_seqs: list[int] = []
-                quota_event_seqs: list[int] = []
+                candidate_rows: list[dict] = []
                 for row in list(valid_event_rows) + self._recent_ledger_events(200):
                     seq = row.get('event_seq')
                     if type(seq) is not int or seq in seen_seqs:
                         continue
                     seen_seqs.add(seq)
+                    candidate_rows.append(row)
+                last_cleared_seq = 0
+                for row in candidate_rows:
+                    if row.get('source') in {'agent_claim', 'orphaned_runtime'}:
+                        continue
+                    rkind = row.get('kind')
+                    rpayload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
+                    if rkind == 'quota_pause_resumed' or (
+                        rkind == 'model_response' and not self._event_has_structured_429(rpayload)
+                    ):
+                        last_cleared_seq = max(last_cleared_seq, int(row['event_seq']))
+                rate_limit_seqs: list[int] = []
+                quota_event_seqs: list[int] = []
+                for row in candidate_rows:
+                    seq = int(row['event_seq'])
                     if self._event_matches_rate_limit(row):
-                        rate_limit_seqs.append(seq)
+                        if seq > last_cleared_seq:
+                            rate_limit_seqs.append(seq)
                     elif (row.get('source') not in {'agent_claim', 'orphaned_runtime'}
                           and row.get('kind') in self._QUOTA_PRESSURE_KINDS):
                         quota_event_seqs.append(seq)
@@ -726,10 +823,12 @@ class Supervisor:
                     if self.gateway is not None and hasattr(self.gateway, "close_agent_session"):
                         try:
                             loop = asyncio.get_running_loop()
-                            loop.create_task(
+                            iso_task = loop.create_task(
                                 self.gateway.close_agent_session(agent, reason=f"agent_{status}"),
                                 name=f"isolate-disconnect-{agent}",
                             )
+                            self._isolate_tasks.add(iso_task)
+                            iso_task.add_done_callback(self._isolate_tasks.discard)
                         except RuntimeError:
                             pass
                     if observer is not None and hasattr(observer, "wakeup"):
@@ -1045,7 +1144,12 @@ class Supervisor:
             self.recorder.set_state("supervisor_pid", os.getpid())
             self.recorder.set_state("status", "starting")
             already_elapsed = self.recorder.get_state("active_wall_seconds", 0)
-            self.budget = Budget(self.config["budgets"], self.recorder, max_output_tokens=self.config["model"]["max_output_tokens"])
+            self.budget = Budget(
+                self.config["budgets"],
+                self.recorder,
+                max_output_tokens=self.config["model"]["max_output_tokens"],
+                max_request_bytes=self.config["model"].get("max_request_bytes"),
+            )
             agents = self.config["agents"]["ids"]
             self.gateway = ExecutionGateway(self.config["runtime"], self.recorder, agents, self.run_dir)
             engine = self._container_engine()
@@ -1413,6 +1517,17 @@ class Supervisor:
                             await recover_pending()
                         except Exception as exc:
                             self._record_error("budget_cleanup_failed", exc)
+                if self._isolate_tasks:
+                    pending_isolate = [task for task in list(self._isolate_tasks) if not task.done()]
+                    if pending_isolate:
+                        done_iso, remaining_iso = await asyncio.wait(pending_isolate, timeout=15)
+                        for task in remaining_iso:
+                            task.cancel()
+                        if remaining_iso:
+                            await asyncio.gather(*remaining_iso, return_exceptions=True)
+                        if done_iso:
+                            await asyncio.gather(*done_iso, return_exceptions=True)
+                    self._isolate_tasks.clear()
                 if self.gateway:
                     try:
                         await self.gateway.close(fence=owned)

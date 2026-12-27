@@ -99,7 +99,7 @@
           <div id="overview-stages" class="stage-hotbar"></div>
         </section>
         <div class="overview-primary">
-          <section class="card activity-card"><div class="card-heading"><div><h2>运行活动</h2><p>Supervisor 内存趋势（Book &amp; Quill 羊皮纸视图）</p></div><span id="activity-label" class="subtle">等待采样</span></div><div class="chart-legend"><span><i class="legend-dot green"></i>Python RSS</span><span id="activity-current" class="chart-current">— <small>MiB</small></span></div><div class="chart-wrap mc-parchment-plot"><canvas id="overview-chart" aria-label="Supervisor Python 内存趋势，单位MiB" role="img"></canvas><div id="overview-chart-empty" class="chart-empty">尚无资源采样</div></div><div class="chart-footer"><span id="chart-range">资源采样来自持久事件</span><span>点击右侧「资源与 LLM」查看 112K 上下文锯齿</span></div></section>
+          <section class="card activity-card"><div class="card-heading"><div><h2>运行活动</h2><p>Supervisor 内存趋势（Book &amp; Quill 羊皮纸视图）</p></div><span id="activity-label" class="subtle">等待采样</span></div><div class="chart-legend"><span><i class="legend-dot green"></i>Python RSS</span><span id="activity-current" class="chart-current">— <small>MiB</small></span></div><div class="chart-wrap mc-parchment-plot"><canvas id="overview-chart" aria-label="Supervisor Python 内存趋势，单位MiB" role="img"></canvas><div id="overview-chart-empty" class="chart-empty">尚无资源采样</div></div><div class="chart-footer"><span id="chart-range">资源采样来自持久事件</span><span>点击右侧「资源与 LLM」查看上下文锯齿</span></div></section>
           <section class="card health-card"><div class="card-heading"><div><h2>运行健康</h2><p>基础设施、记忆与证据的独立状态（点击跳转）</p></div><span id="health-indicator" class="mini-indicator"></span></div><div id="health-items" class="health-list"></div><div id="health-footnote" class="card-footnote">框架运行状态与游戏任务成败分别记录。</div></section>
         </div>
         <div class="overview-secondary">
@@ -253,14 +253,14 @@
           <section class="mc-book-card">
             <div class="mc-book-head">
               <div>
-                <div class="eyebrow mem-eyebrow">LLM CONTEXT · 112K SAWTOOTH</div>
+                <div id="sawtooth-eyebrow" class="eyebrow mem-eyebrow">LLM CONTEXT · SAWTOOTH</div>
                 <h2>上下文锯齿 &amp; 压缩健康</h2>
                 <p id="sawtooth-subtitle">追踪每次模型调用的 prompt_tokens 波动与 context_compacted 节点（点击菱形查看压缩摘要）</p>
               </div>
               <div id="sawtooth-actors" class="sawtooth-actors"></div>
             </div>
             <div id="sawtooth-wrap" class="mc-parchment-plot sawtooth-wrap"><div class="chart-empty">正在读取 LLM 上下文轨迹…</div></div>
-            <div id="sawtooth-footer" class="mc-book-foot">论文基线参考：均值 ~40K · 112K 触发压缩 · 每次压缩应显式回落至安全水位。</div>
+            <div id="sawtooth-footer" class="mc-book-foot">压缩触发阈值按当前运行配置动态读取；每次压缩应显式回落至安全水位。</div>
           </section>
           <section class="mc-book-card">
             <div class="mc-book-head">
