@@ -82,13 +82,46 @@ _PI_RUNNER_MODULE = "minecraft_harness.pi_runner"
 _PI_OBSERVER_RUNNER_MODULE = "minecraft_harness.pi_observer_runner"
 _CODEX_RUNNER_MODULE = "minecraft_harness.codex_runner"
 _CODEX_OBSERVER_RUNNER_MODULE = "minecraft_harness.codex_observer_runner"
+_DSH_RUNNER_MODULE = "minecraft_harness.dsh_runner"
+_DSH_OBSERVER_RUNNER_MODULE = "minecraft_harness.dsh_observer_runner"
 _PI_RUNNER_MODULES = (_PYTHON_RUNNER_MODULE, _PI_RUNNER_MODULE,
                       _PI_OBSERVER_RUNNER_MODULE, _CODEX_RUNNER_MODULE,
-                      _CODEX_OBSERVER_RUNNER_MODULE)
+                      _CODEX_OBSERVER_RUNNER_MODULE, _DSH_RUNNER_MODULE,
+                      _DSH_OBSERVER_RUNNER_MODULE)
 _DEFAULT_CODEX_PACKAGE_DIR = Path.home() / ".codex" / "packages" / "standalone" / "current"
 _DEFAULT_CODEX_MODELS_CACHE = Path.home() / ".codex" / "models_cache.json"
 _CODEX_CONTAINER_PACKAGE_DIR = "/opt/codex"
 _CODEX_CONTAINER_MODELS_CACHE = "/run/mc-codex/models_cache.json"
+_DSH_CONTAINER_PACKAGE_DIR = "/opt/dsh"
+_DSH_CONTAINER_NODE_DIR = "/opt/dsh-node"
+_DEFAULT_DSH_CONTEXT_WINDOW = 500_000
+_DEFAULT_DSH_AUTO_COMPACT_TOKEN_LIMIT = 280_000
+_DEFAULT_DSH_TOOL_MODE = "standard"
+
+
+def _discover_default_dsh_package_dir() -> Path:
+    npx_root = Path.home() / ".npm" / "_npx"
+    if npx_root.is_dir():
+        candidates = sorted(
+            (p.parents[2] for p in npx_root.glob("*/node_modules/@deepseek-ai/dsh/lib/bin.js") if p.is_file()),
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0].resolve()
+    return (npx_root / "missing-dsh").resolve()
+
+
+def _discover_default_dsh_node_dir() -> Path:
+    nvm_root = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_root.is_dir():
+        candidates = sorted(
+            (d for d in nvm_root.glob("v24*") if (d / "bin" / "node").is_file()),
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0].resolve()
+    return (nvm_root / "v24-missing").resolve()
 _PI_EXTENSION_FILES = {"player": "minecraft-tools.js",
                        "observer": "observer-tools.js"}
 # Runner-container egress policy (AUDIT_2026-10-23_POST_FIXES.md P1-3). The
@@ -145,7 +178,7 @@ def resolve_runner_egress(config):
                 "runtime.runner_egress must be bridge or model_only")
         return explicit
     if (runtime.get("runner_mode") == "container"
-            and runtime.get("runner_runtime", "python") in {"pi", "codex"}):
+            and runtime.get("runner_runtime", "python") in {"pi", "codex", "dsh"}):
         return _RUNNER_EGRESS_MODEL_ONLY
     return _RUNNER_EGRESS_BRIDGE
 _PI_CLI_ENVIRONMENT_KEYS = (
@@ -172,6 +205,8 @@ _SHARED_RUNNER_EVENT_KINDS = frozenset({
     "pi_session_sample", "pi_session_rotation_started",
     "pi_session_size_limit", "pi_session_rotation_failed",
     "pi_session_rotation_exhausted", "pi_cli_auth_redacted",
+    "codex_thread_resume_failed", "codex_app_restarted", "codex_state_retention",
+    "dsh_session_resume_failed", "dsh_app_restarted", "dsh_state_retention",
 })
 _PLAYER_RUNNER_EVENT_KINDS = _SHARED_RUNNER_EVENT_KINDS | frozenset({
     "agent_budget_exhausted", "agent_event_transport_error",
@@ -1888,10 +1923,38 @@ class RunnerManager:
             self.container_source_root)
         self.container_run_id = self.run_id
         self.runner_runtime = str(runtime.get("runner_runtime", "python"))
-        if self.runner_runtime not in {"python", "pi", "codex"}:
+        if self.runner_runtime not in {"python", "pi", "codex", "dsh"}:
             raise RunnerControlError(
-                "runtime.runner_runtime must be python, pi or codex, not " +
+                "runtime.runner_runtime must be python, pi, codex or dsh, not " +
                 repr(self.runner_runtime))
+        raw_dsh_pkg = runtime.get("dsh_package_dir")
+        if isinstance(raw_dsh_pkg, str) and raw_dsh_pkg.strip():
+            self.dsh_package_dir = Path(raw_dsh_pkg.strip()).expanduser().resolve()
+        else:
+            self.dsh_package_dir = _discover_default_dsh_package_dir()
+        raw_dsh_node = runtime.get("dsh_node_dir")
+        if isinstance(raw_dsh_node, str) and raw_dsh_node.strip():
+            self.dsh_node_dir = Path(raw_dsh_node.strip()).expanduser().resolve()
+        else:
+            self.dsh_node_dir = _discover_default_dsh_node_dir()
+        raw_dsh_ctx = runtime.get("dsh_context_window", _DEFAULT_DSH_CONTEXT_WINDOW)
+        if isinstance(raw_dsh_ctx, bool) or not isinstance(raw_dsh_ctx, int) or not 16384 <= raw_dsh_ctx <= 4_000_000:
+            raise RunnerControlError("runtime.dsh_context_window must be an integer between 16384 and 4000000")
+        self.dsh_context_window = raw_dsh_ctx
+        raw_dsh_compact = runtime.get("dsh_auto_compact_token_limit", _DEFAULT_DSH_AUTO_COMPACT_TOKEN_LIMIT)
+        if raw_dsh_compact is None:
+            self.dsh_auto_compact_token_limit = min(_DEFAULT_DSH_AUTO_COMPACT_TOKEN_LIMIT, self.dsh_context_window - 32768)
+        else:
+            if isinstance(raw_dsh_compact, bool) or not isinstance(raw_dsh_compact, int):
+                raise RunnerControlError("runtime.dsh_auto_compact_token_limit must be an integer")
+            if not 16384 <= raw_dsh_compact <= self.dsh_context_window - 1024:
+                raise RunnerControlError(
+                    "runtime.dsh_auto_compact_token_limit must be between 16384 and dsh_context_window - 1024")
+            self.dsh_auto_compact_token_limit = raw_dsh_compact
+        raw_dsh_mode = str(runtime.get("dsh_tool_mode", _DEFAULT_DSH_TOOL_MODE)).strip().lower()
+        if raw_dsh_mode not in {"standard", "ptc"}:
+            raise RunnerControlError("runtime.dsh_tool_mode must be 'standard' or 'ptc'")
+        self.dsh_tool_mode = raw_dsh_mode
         raw_codex_pkg = runtime.get("codex_package_dir")
         if isinstance(raw_codex_pkg, str) and raw_codex_pkg.strip():
             self.codex_package_dir = Path(raw_codex_pkg.strip()).expanduser().resolve()
@@ -1941,9 +2004,9 @@ class RunnerManager:
             if self.runner_mode != "container":
                 raise RunnerControlError(
                     "runtime.runner_egress=model_only requires container runner mode")
-            if self.runner_runtime not in {"pi", "codex"}:
+            if self.runner_runtime not in {"pi", "codex", "dsh"}:
                 raise RunnerControlError(
-                    "runtime.runner_egress=model_only requires runner_runtime=pi or codex")
+                    "runtime.runner_egress=model_only requires runner_runtime=pi, codex or dsh")
             if self.model_forwarder_socket is None:
                 raise RunnerControlError(
                     "runtime.runner_egress=model_only requires the Supervisor to "
@@ -2064,7 +2127,7 @@ class RunnerManager:
 
     def _agent_egress(self, agent):
         """Per-agent egress mode (restricted only for Pi/Codex runtimes)."""
-        if self.runner_egress == _RUNNER_EGRESS_MODEL_ONLY and self._agent_runtime(agent) in {"pi", "codex"}:
+        if self.runner_egress == _RUNNER_EGRESS_MODEL_ONLY and self._agent_runtime(agent) in {"pi", "codex", "dsh"}:
             return _RUNNER_EGRESS_MODEL_ONLY
         return _RUNNER_EGRESS_BRIDGE
 
@@ -2270,6 +2333,52 @@ class RunnerManager:
             "models_cache_size": len(cache_bytes),
         }
 
+    def _dsh_runtime_hashes(self) -> dict[str, Any]:
+        """Hash the resolved DSH entry files and Node 24 binary for multi-slice pinning."""
+        if self.runner_runtime != "dsh":
+            return {}
+        dsh_pkg_json = (self.dsh_package_dir / "node_modules" / "@deepseek-ai" / "dsh" / "package.json").resolve()
+        dsh_bin = (self.dsh_package_dir / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js").resolve()
+        node_bin = (self.dsh_node_dir / "bin" / "node").resolve()
+        if not dsh_pkg_json.is_file() or not dsh_bin.is_file():
+            raise RunnerControlError(
+                "DSH package entry is missing under: " + str(self.dsh_package_dir) +
+                " (set runtime.dsh_package_dir)")
+        if not node_bin.is_file() or not os.access(node_bin, os.X_OK):
+            raise RunnerControlError(
+                "DSH Node 24 binary is missing or not executable: " + str(node_bin) +
+                " (set runtime.dsh_node_dir)")
+        try:
+            pkg_bytes = dsh_pkg_json.read_bytes()
+            pkg_meta = json.loads(pkg_bytes.decode("utf-8"))
+            bin_bytes = dsh_bin.read_bytes()
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise RunnerControlError(
+                "DSH package metadata is unreadable: " + str(exc)) from None
+        node_hasher = hashlib.sha256()
+        node_size = 0
+        try:
+            with node_bin.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    node_hasher.update(chunk)
+                    node_size += len(chunk)
+        except OSError as exc:
+            raise RunnerControlError(
+                "could not hash DSH Node binary " + str(node_bin) + ": " +
+                (exc.strerror or type(exc).__name__)) from None
+        return {
+            "package_dir": str(self.dsh_package_dir),
+            "dsh_version": pkg_meta.get("version") if isinstance(pkg_meta, dict) else None,
+            "package_json_sha256": hashlib.sha256(pkg_bytes).hexdigest(),
+            "bin_path": str(dsh_bin),
+            "bin_sha256": hashlib.sha256(bin_bytes).hexdigest(),
+            "node_dir": str(self.dsh_node_dir),
+            "node_path": str(node_bin),
+            "node_sha256": node_hasher.hexdigest(),
+            "node_size": node_size,
+            "tool_mode": self.dsh_tool_mode,
+        }
+
     def _codex_models_cache_for_mount(self) -> Path:
         """Prefer the frozen models_cache.json snapshot copy when present."""
         snapshot_cache = self.source_snapshot_root / "codex_models_cache.json"
@@ -2374,6 +2483,7 @@ class RunnerManager:
                 "ignored": ["__pycache__/", "*.pyc"],
                 "pi_runtime": self._pi_runtime_hashes(),
                 "codex_runtime": codex_runtime,
+                "dsh_runtime": self._dsh_runtime_hashes(),
             }
             try:
                 os.replace(staging, self.source_snapshot_root)
@@ -2491,6 +2601,29 @@ class RunnerManager:
                     raise RunnerControlError(
                         "Frozen Codex models_cache.json snapshot no longer matches its manifest hash; "
                         "refusing to resume.")
+        expected_dsh = manifest.get("dsh_runtime")
+        if self.runner_runtime == "dsh":
+            if not isinstance(expected_dsh, dict) or not expected_dsh.get("bin_sha256") or not expected_dsh.get("node_sha256"):
+                raise RunnerControlError(
+                    "Source snapshot is missing pinned dsh_runtime hashes; "
+                    "refusing to resume DSH run without binary pinning.")
+            actual_dsh = self._dsh_runtime_hashes()
+            if actual_dsh["bin_sha256"] != expected_dsh["bin_sha256"]:
+                raise RunnerControlError(
+                    "Pinned DSH entry changed since the run started "
+                    f"(expected sha256={expected_dsh['bin_sha256']}, "
+                    f"found sha256={actual_dsh['bin_sha256']} at {actual_dsh['bin_path']}); "
+                    "refusing to resume with a different DSH version.")
+            if actual_dsh["node_sha256"] != expected_dsh["node_sha256"]:
+                raise RunnerControlError(
+                    "Pinned DSH Node binary changed since the run started "
+                    f"(expected sha256={expected_dsh['node_sha256']}, "
+                    f"found sha256={actual_dsh['node_sha256']} at {actual_dsh['node_path']}); "
+                    "refusing to resume with a different Node binary.")
+            if actual_dsh["package_json_sha256"] != expected_dsh.get("package_json_sha256"):
+                raise RunnerControlError(
+                    "Pinned DSH package.json changed since the run started; "
+                    "refusing to resume with a mutated DSH package.")
         return self._apply_source_snapshot(manifest, frozen_hashes, created=False,
                                            live_source_sha256=live_sha256,
                                            live_source_drift=drift)
@@ -2508,10 +2641,15 @@ class RunnerManager:
         codex_runtime = manifest.get("codex_runtime") if isinstance(manifest, dict) else None
         self.codex_binary_sha256 = (codex_runtime or {}).get("binary_sha256") if isinstance(codex_runtime, dict) else None
         self.codex_models_cache_sha256 = (codex_runtime or {}).get("models_cache_sha256") if isinstance(codex_runtime, dict) else None
+        dsh_runtime = manifest.get("dsh_runtime") if isinstance(manifest, dict) else None
+        self.dsh_bin_sha256 = (dsh_runtime or {}).get("bin_sha256") if isinstance(dsh_runtime, dict) else None
+        self.dsh_node_sha256 = (dsh_runtime or {}).get("node_sha256") if isinstance(dsh_runtime, dict) else None
         return {"created": bool(created), "source_sha256": self.source_sha256,
                 "pi_runtime_sha256": self.pi_runtime_sha256,
                 "codex_binary_sha256": self.codex_binary_sha256,
                 "codex_models_cache_sha256": self.codex_models_cache_sha256,
+                "dsh_bin_sha256": self.dsh_bin_sha256,
+                "dsh_node_sha256": self.dsh_node_sha256,
                 "source_files": self.source_snapshot_files,
                 "live_source_sha256": live_source_sha256,
                 "live_source_drift": bool(live_source_drift)}
@@ -2604,7 +2742,7 @@ class RunnerManager:
             if api_key is not None:
                 envelope["upstream_api_key"] = api_key
                 envelope["upstream_api_key_env"] = api_key_env
-        if self._agent_runtime(agent) in {"pi", "codex"} and self.roles.get(agent) != "observer":
+        if self._agent_runtime(agent) in {"pi", "codex", "dsh"} and self.roles.get(agent) != "observer":
             cli_secrets = self._pi_cli_secret_environment(agent)
             if cli_secrets:
                 envelope["cli_secrets"] = cli_secrets
@@ -2664,20 +2802,23 @@ class RunnerManager:
                 # Only non-secret game CLI routing keys enter the environment;
                 # MC_AGENT_TOKEN / MC_SUBMISSION_AUTHORITY arrive via stdin.
                 environment.update(self._pi_cli_public_environment(agent))
-        elif self._agent_runtime(agent) == "codex":
+        elif self._agent_runtime(agent) in {"codex", "dsh"}:
             if self.roles.get(agent) != "observer":
                 environment.update(self._pi_cli_public_environment(agent))
         return environment
 
-    # ---- Pi / Codex runtime selection ----------------------------------
+    # ---- Pi / Codex / DSH runtime selection ---------------------------
     def _agent_runtime(self, agent):
         """Effective runner implementation for one agent.
 
         ``runtime.runner_runtime`` switches both player agents and the Observer to
-        the Pi runtimes (``pi_runner`` / ``pi_observer_runner``) or native Codex
-        CLI runtimes (``codex_runner`` / ``codex_observer_runner``); the python
-        runtime remains the default for every agent.
+        the Pi runtimes (``pi_runner`` / ``pi_observer_runner``), native Codex
+        CLI runtimes (``codex_runner`` / ``codex_observer_runner``), or DSH SDK
+        runtimes (``dsh_runner`` / ``dsh_observer_runner``); the python runtime
+        remains the default for every agent.
         """
+        if self.runner_runtime == "dsh":
+            return "dsh"
         if self.runner_runtime == "codex":
             return "codex"
         if self.runner_runtime != "pi":
@@ -2688,6 +2829,9 @@ class RunnerManager:
         if self.runner_module is not None:
             return self.runner_module
         runtime = self._agent_runtime(agent)
+        if runtime == "dsh":
+            return (_DSH_OBSERVER_RUNNER_MODULE if self.roles.get(agent) == "observer"
+                    else _DSH_RUNNER_MODULE)
         if runtime == "codex":
             return (_CODEX_OBSERVER_RUNNER_MODULE if self.roles.get(agent) == "observer"
                     else _CODEX_RUNNER_MODULE)
@@ -2999,6 +3143,78 @@ class RunnerManager:
         spec.update(self._pi_retention_limits())
         return spec
 
+    def _dsh_spec(self, agent):
+        """Mode-specific spec keys consumed by ``dsh_runner`` / ``dsh_observer_runner``."""
+        container = self.runner_mode == "container"
+        shared_memory = self._shared_memory_enabled()
+        web_enabled = self._web_enabled() and not self._web_native_deepseek()
+        pkg_dir = _DSH_CONTAINER_PACKAGE_DIR if container else str(self.dsh_package_dir)
+        node_dir = _DSH_CONTAINER_NODE_DIR if container else str(self.dsh_node_dir)
+        model = self._pi_model_with_forwarder(agent)
+        if self.roles.get(agent) == "observer":
+            observer_config = self._pi_observer_config(agent)
+            obs_compact = model.get("dsh_auto_compact_token_limit") or self.dsh_auto_compact_token_limit
+            obs_tool_mode = model.get("dsh_tool_mode") or _DEFAULT_DSH_TOOL_MODE
+            spec = {
+                "schema_version": 1,
+                "runner_runtime": "dsh",
+                "run_id": self.run_id,
+                "agent_id": _OBSERVER_AGENT_ID,
+                "role": "observer",
+                "state_root": "/state" if container else str(self.run_dir / "agents" / agent),
+                "dsh_package_dir": pkg_dir,
+                "dsh_node_dir": node_dir,
+                "dsh_context_window": self.dsh_context_window,
+                "dsh_auto_compact_token_limit": obs_compact,
+                "dsh_tool_mode": obs_tool_mode,
+                "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
+                "reference_root": "/reference" if container else str(self._pi_host_reference()),
+                "shared_memory": shared_memory,
+                "team_memory_root": (
+                    ("/memory/team" if container else str(self._pi_host_team_memory()))
+                    if shared_memory else None
+                ),
+                "team_memory_readonly": True,
+                "web_enabled": web_enabled,
+                "pi_model": model,
+                "observer": observer_config,
+            }
+            spec.update(self._pi_retention_limits())
+            if isinstance(observer_config.get("interval_s"), (int, float)) and not isinstance(
+                    observer_config.get("interval_s"), bool):
+                spec["interval_s"] = observer_config["interval_s"]
+            for key in ("max_reviews", "max_turns", "max_review_tool_calls"):
+                if type(observer_config.get(key)) is int:
+                    spec[key] = observer_config[key]
+            if type(observer_config.get("fresh_session_per_review")) is bool:
+                spec["fresh_session_per_review"] = observer_config["fresh_session_per_review"]
+            return spec
+        public_cli_environment = self._pi_cli_public_environment(agent)
+        supplied_memory_tools = self.specs[agent].get("memory_tools_enabled", False)
+        spec = {
+            "runner_runtime": "dsh",
+            "dsh_package_dir": pkg_dir,
+            "dsh_node_dir": node_dir,
+            "dsh_context_window": self.dsh_context_window,
+            "dsh_auto_compact_token_limit": self.dsh_auto_compact_token_limit,
+            "dsh_tool_mode": self.dsh_tool_mode,
+            "workspace_root": "/workspace" if container else str(self._pi_host_workspace(agent)),
+            "reference_root": "/reference" if container else str(self._pi_host_reference()),
+            "shared_memory": shared_memory,
+            "team_memory_root": (
+                ("/memory/team" if container else str(self._pi_host_team_memory()))
+                if shared_memory else None
+            ),
+            "team_memory_hints": bool(shared_memory and self._shared_memory_hints_enabled()),
+            "web_enabled": web_enabled,
+            "memory_tools_enabled": bool(supplied_memory_tools),
+            "broker_socket": public_cli_environment.get("MC_RUNTIME_SOCKET"),
+            "cli_environment": public_cli_environment,
+            "pi_model": model,
+        }
+        spec.update(self._pi_retention_limits())
+        return spec
+
     def _runner_spec(self, agent):
         """Full runner spec: existing keys plus the effective runtime contract."""
         spec = dict(self.specs[agent])
@@ -3029,6 +3245,16 @@ class RunnerManager:
                 spec["broker_socket"] = None
                 if not self._shared_memory_enabled():
                     spec.pop("team_memory_root", None)
+        elif runtime == "dsh":
+            spec.update(self._dsh_spec(agent))
+            if self.roles.get(agent) == "observer":
+                spec["agent_id"] = _OBSERVER_AGENT_ID
+                spec["role"] = "observer"
+                spec["shell_enabled"] = True
+                spec["cli_environment"] = {}
+                spec["broker_socket"] = None
+                if not self._shared_memory_enabled():
+                    spec.pop("team_memory_root", None)
         elif isinstance(spec.get("cli_environment"), dict):
             spec["cli_environment"] = {
                 key: value for key, value in spec["cli_environment"].items()
@@ -3037,8 +3263,8 @@ class RunnerManager:
         return spec
 
     def _process_cwd(self, agent):
-        """Process-mode cwd: the Pi/Codex workspace, or run_dir for the Python runner."""
-        if self._agent_runtime(agent) in {"pi", "codex"}:
+        """Process-mode cwd: the Pi/Codex/DSH workspace, or run_dir for the Python runner."""
+        if self._agent_runtime(agent) in {"pi", "codex", "dsh"}:
             return self._pi_host_workspace(agent)
         return self.run_dir
 
@@ -3122,6 +3348,23 @@ class RunnerManager:
                 "Codex models_cache.json is missing: " + str(self.codex_models_cache) +
                 " (set runtime.codex_models_cache)")
 
+    def _validate_dsh_runtime(self):
+        """Fail closed before spawning DSH runners when package or Node 24 is absent."""
+        dsh_agents = [agent for agent in self.agents
+                      if self._agent_runtime(agent) == "dsh"]
+        if not dsh_agents:
+            return
+        dsh_bin = self.dsh_package_dir / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+        if not dsh_bin.is_file():
+            raise RunnerControlError(
+                "DSH CLI entry is missing: " + str(dsh_bin) +
+                " (set runtime.dsh_package_dir)")
+        node_bin = self.dsh_node_dir / "bin" / "node"
+        if not node_bin.is_file() or not os.access(node_bin, os.X_OK):
+            raise RunnerControlError(
+                "DSH Node 24 binary is missing or not executable: " + str(node_bin) +
+                " (set runtime.dsh_node_dir)")
+
     # ---- lifecycle ----------------------------------------------------
     async def start(self):
         if self._started:
@@ -3131,6 +3374,7 @@ class RunnerManager:
         await asyncio.to_thread(self.freeze_source_snapshot)
         await asyncio.to_thread(self._validate_pi_runtime)
         await asyncio.to_thread(self._validate_codex_runtime)
+        await asyncio.to_thread(self._validate_dsh_runtime)
         await asyncio.to_thread(self._validate_model_forwarder)
         if self.runner_mode == "container":
             await self._validate_container_runtime()
@@ -3336,7 +3580,7 @@ class RunnerManager:
                 # and MC_SUBMISSION_AUTHORITY arrive via the one-shot stdin pipe.
                 environment["PATH"] = "/state/bin" + os.pathsep + environment["PATH"]
                 environment.update(self._pi_cli_public_environment(agent))
-        elif self._agent_runtime(agent) == "codex":
+        elif self._agent_runtime(agent) in {"codex", "dsh"}:
             if self.roles.get(agent) != "observer":
                 environment["PATH"] = "/state/bin" + os.pathsep + environment["PATH"]
                 environment.update(self._pi_cli_public_environment(agent))
@@ -3367,7 +3611,7 @@ class RunnerManager:
             "--label", f"minecraft-harness.run={self.run_id}",
             "--label", f"minecraft-harness.agent={agent}",
             "--network", self._container_network_for(agent),
-            "--pids-limit", "512" if self._agent_runtime(agent) == "codex" else "256",
+            "--pids-limit", "512" if self._agent_runtime(agent) in {"codex", "dsh"} else "256",
             "--ulimit", "nofile=65536:65536",
             "--memory", f"{self.container_memory_mb}m",
             "--cpus", str(self.container_cpus),
@@ -3437,6 +3681,29 @@ class RunnerManager:
             if self.roles.get(agent) != "observer" and codex.get("broker_socket"):
                 args += ["--mount", f"type=bind,src={self._pi_host_broker_dir()},"
                                    "dst=/run/mc-broker,readonly"]
+        elif self._agent_runtime(agent) == "dsh":
+            self._ensure_pi_roots(agent)
+            dsh = self._dsh_spec(agent)
+            args += [
+                "--mount", f"type=bind,src={self._pi_host_workspace(agent)},"
+                           f"dst={dsh['workspace_root']}",
+                "--mount", f"type=bind,src={self._pi_host_reference()},"
+                           f"dst={dsh['reference_root']},readonly",
+                "--mount", f"type=bind,src={self.dsh_package_dir},"
+                           f"dst={_DSH_CONTAINER_PACKAGE_DIR},readonly",
+                "--mount", f"type=bind,src={self.dsh_node_dir},"
+                           f"dst={_DSH_CONTAINER_NODE_DIR},readonly",
+            ]
+            if self._shared_memory_enabled() and dsh.get("team_memory_root"):
+                if self.roles.get(agent) == "observer":
+                    args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
+                                       f"dst={dsh['team_memory_root']},readonly"]
+                else:
+                    args += ["--mount", f"type=bind,src={self._pi_host_team_memory()},"
+                                       f"dst={dsh['team_memory_root']}"]
+            if self.roles.get(agent) != "observer" and dsh.get("broker_socket"):
+                args += ["--mount", f"type=bind,src={self._pi_host_broker_dir()},"
+                                   "dst=/run/mc-broker,readonly"]
         if self.container_site_packages is not None:
             args += ["--mount", f"type=bind,src={self.container_site_packages},"
                                f"dst={self.container_site_packages},readonly"]
@@ -3493,7 +3760,7 @@ class RunnerManager:
         await asyncio.to_thread(self._ensure_frozen_source)
         state = self.states[agent]
         spec_path = self.runners_dir / f"{agent}.json"
-        if self._agent_runtime(agent) in {"pi", "codex"}:
+        if self._agent_runtime(agent) in {"pi", "codex", "dsh"}:
             await asyncio.to_thread(self._ensure_pi_roots, agent)
         spec = self._runner_spec(agent)
         await asyncio.to_thread(atomic_json, spec_path, spec)

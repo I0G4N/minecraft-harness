@@ -151,6 +151,7 @@ class Supervisor:
                 refs[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
         runner_runtime = self.config["runtime"].get("runner_runtime", "python")
         codex_runtime_pin = {}
+        dsh_runtime_pin = {}
         if runner_runtime == "codex":
             rt = self.config["runtime"]
             pkg_raw = rt.get("codex_package_dir") or str(Path.home() / ".codex/packages/standalone/current")
@@ -170,9 +171,39 @@ class Supervisor:
                     codex_runtime_pin["models_cache_sha256"] = hashlib.sha256(cache_path.read_bytes()).hexdigest()
             except OSError:
                 pass
+        elif runner_runtime == "dsh":
+            rt = self.config["runtime"]
+            pkg_raw = rt.get("dsh_package_dir")
+            node_raw = rt.get("dsh_node_dir")
+            try:
+                if pkg_raw:
+                    pkg_dir = Path(str(pkg_raw)).expanduser().resolve()
+                    dsh_pkg_json = (pkg_dir / "node_modules/@deepseek-ai/dsh/package.json").resolve()
+                    dsh_bin = (pkg_dir / "node_modules/@deepseek-ai/dsh/lib/bin.js").resolve()
+                    dsh_runtime_pin["package_dir"] = str(pkg_dir)
+                    if dsh_pkg_json.is_file():
+                        pkg_meta = json.loads(dsh_pkg_json.read_text(encoding="utf-8"))
+                        if isinstance(pkg_meta, dict) and pkg_meta.get("version"):
+                            dsh_runtime_pin["dsh_version"] = pkg_meta["version"]
+                    if dsh_bin.is_file():
+                        dsh_runtime_pin["bin_sha256"] = hashlib.sha256(dsh_bin.read_bytes()).hexdigest()
+                if node_raw:
+                    node_bin = (Path(str(node_raw)).expanduser().resolve() / "bin" / "node").resolve()
+                    if node_bin.is_file():
+                        h = hashlib.sha256()
+                        with node_bin.open("rb") as fh:
+                            while chunk := fh.read(1024 * 1024):
+                                h.update(chunk)
+                        dsh_runtime_pin["node_path"] = str(node_bin)
+                        dsh_runtime_pin["node_sha256"] = h.hexdigest()
+                dsh_runtime_pin["tool_mode"] = rt.get("dsh_tool_mode", "standard")
+            except (OSError, ValueError):
+                pass
         manifest_doc = {"schema_version": 1, "run_id": uuid.uuid4().hex, "harness_version": __version__, "git_sha": _git_sha(), "python": platform.python_version(), "created_at": datetime.now(timezone.utc).isoformat(), "config": self.config, "config_sha256": hashlib.sha256(encoded).hexdigest(), "source_hashes": refs, "python_dependencies": {name: importlib.metadata.version(name) for name in ("httpx", "PyYAML")}, "runtime_mode": self.config["runtime"]["mode"], "model_kind": self.config["model"]["kind"], "runner_mode": self.config["runtime"].get("runner_mode", "inprocess"), "runner_runtime": runner_runtime, "runner_egress": _effective_runner_egress(self.config), "diagnostic_only": self.config["runtime"]["mode"] == "fake" or self.config["model"]["kind"] == "fake", "background_jobs": self.config['runtime']['lifecycle'] == 'paper_aligned' and not self.config['agents'].get('paper_single_program', False), "world_seed_operator_only": self.config["experiment"].get("seed")}
         if codex_runtime_pin:
             manifest_doc["codex_runtime"] = codex_runtime_pin
+        if dsh_runtime_pin:
+            manifest_doc["dsh_runtime"] = dsh_runtime_pin
         return manifest_doc
 
     async def _log_guard(self, collector):
@@ -1189,7 +1220,7 @@ class Supervisor:
             workspace_agents = agents + (['observer'] if self.config['observer']['mode'] == 'llm' else [])
             runner_mode = self.config['runtime'].get('runner_mode', 'inprocess')
             runner_runtime = self.config['runtime'].get('runner_runtime', 'python')
-            if runner_runtime in {'pi', 'codex'} and runner_mode in {'process', 'container'}:
+            if runner_runtime in {'pi', 'codex', 'dsh'} and runner_mode in {'process', 'container'}:
                 coding_containers = await self._provision_pi_workspaces(
                     workspaces, workspace_agents, runner_mode=runner_mode)
             else:
@@ -1641,7 +1672,7 @@ class Supervisor:
 
         runner_mode = self.config["runtime"].get("runner_mode", "process")
         runner_runtime = self.config["runtime"].get("runner_runtime", "python")
-        pi_mode = runner_runtime in {"pi", "codex"}
+        pi_mode = runner_runtime in {"pi", "codex", "dsh"}
         shared_memory = bool(self.config["collaboration"]["shared_memory"])
         reference_root = (
             "/reference" if runner_mode == "container"
@@ -1699,8 +1730,8 @@ class Supervisor:
                 "model": observer_model_cfg,
                 "cli_environment": {},
                 "pi_model": json.loads(json.dumps(observer_model_cfg)),
-                # Pi/Codex observer tuning (interval_s/max_reviews/max_turns) is read
-                # from here by RunnerManager when runtime.runner_runtime in {pi, codex};
+                # Pi/Codex/DSH observer tuning (interval_s/max_reviews/max_turns) is read
+                # from here by RunnerManager when runtime.runner_runtime in {pi, codex, dsh};
                 # the Python ObserverAgent ignores this extra spec key.
                 "observer": dict(self.config["observer"]),
             }
@@ -1799,7 +1830,9 @@ class Supervisor:
                 'observer_degraded', False, 'observer_started',
                 {'mode': 'llm',
                  'required': self.config['experiment']['profile'] == 'paper_aligned',
-                 'transport': ('codex_observer'
+                 'transport': ('dsh_observer'
+                               if self.config['runtime'].get('runner_runtime') == 'dsh'
+                               else 'codex_observer'
                                if self.config['runtime'].get('runner_runtime') == 'codex'
                                else 'pi_observer'
                                if self.config['runtime'].get('runner_runtime') == 'pi'

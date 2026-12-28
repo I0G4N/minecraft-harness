@@ -65,6 +65,11 @@ DEFAULTS = {
                 "codex_package_dir": None,
                 "codex_models_cache": None,
                 "codex_auto_compact_token_limit": None,
+                "dsh_package_dir": None,
+                "dsh_node_dir": None,
+                "dsh_context_window": 500000,
+                "dsh_auto_compact_token_limit": 280000,
+                "dsh_tool_mode": "standard",
                 # Durable RPC calls must not wait forever when a runner process
                 # dies mid-request; the Supervisor retries/reconciles instead.
                 "runner_rpc_timeout_s": 120},
@@ -173,9 +178,9 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("runtime.lifecycle must be strict or paper_aligned")
     if rt["runner_mode"] not in {"inprocess", "process", "container"}:
         raise ValueError("runtime.runner_mode must be inprocess, process or container")
-    if rt["runner_runtime"] not in {"python", "pi", "codex"}:
-        raise ValueError("runtime.runner_runtime must be python, pi or codex")
-    for key in ("codex_package_dir", "codex_models_cache"):
+    if rt["runner_runtime"] not in {"python", "pi", "codex", "dsh"}:
+        raise ValueError("runtime.runner_runtime must be python, pi, codex or dsh")
+    for key in ("codex_package_dir", "codex_models_cache", "dsh_package_dir", "dsh_node_dir"):
         val = rt.get(key)
         if val is not None:
             if not isinstance(val, str) or not val.strip() or "\x00" in val:
@@ -185,6 +190,14 @@ def validate_config(raw: dict) -> dict:
         _integer(rt["codex_auto_compact_token_limit"],
                  "runtime.codex_auto_compact_token_limit",
                  minimum=16384, maximum=500000)
+    _integer(rt["dsh_context_window"], "runtime.dsh_context_window",
+             minimum=16384, maximum=4_000_000)
+    if rt.get("dsh_auto_compact_token_limit") is not None:
+        _integer(rt["dsh_auto_compact_token_limit"],
+                 "runtime.dsh_auto_compact_token_limit",
+                 minimum=16384, maximum=rt["dsh_context_window"] - 1024)
+    if rt.get("dsh_tool_mode") not in {"standard", "ptc"}:
+        raise ValueError("runtime.dsh_tool_mode must be 'standard' or 'ptc'")
     pi_cli = rt.get("pi_cli")
     if (not isinstance(pi_cli, str) or not pi_cli.strip() or "\x00" in pi_cli
             or not pi_cli.strip().endswith(".js")):
@@ -413,7 +426,7 @@ def validate_config(raw: dict) -> dict:
         allowed_obs_model_keys = {
             "model", "reasoning_effort", "max_output_tokens", "timeout_s",
             "codex_auto_compact_token_limit", "base_url", "api_key_env",
-            "codex_auth_path",
+            "codex_auth_path", "dsh_auto_compact_token_limit", "dsh_tool_mode",
         }
         unknown = sorted(set(obs_model) - allowed_obs_model_keys)
         if unknown:
@@ -435,6 +448,14 @@ def validate_config(raw: dict) -> dict:
             _integer(obs_model["codex_auto_compact_token_limit"],
                      "observer.model.codex_auto_compact_token_limit",
                      minimum=16384, maximum=500000)
+        if ("dsh_auto_compact_token_limit" in obs_model
+                and obs_model["dsh_auto_compact_token_limit"] is not None):
+            _integer(obs_model["dsh_auto_compact_token_limit"],
+                     "observer.model.dsh_auto_compact_token_limit",
+                     minimum=16384, maximum=rt["dsh_context_window"] - 1024)
+        if "dsh_tool_mode" in obs_model and obs_model["dsh_tool_mode"] is not None:
+            if obs_model["dsh_tool_mode"] not in {"standard", "ptc"}:
+                raise ValueError("observer.model.dsh_tool_mode must be 'standard' or 'ptc'")
         if "base_url" in obs_model and obs_model["base_url"] is not None:
             _endpoint(obs_model["base_url"], "observer.model.base_url")
         if "api_key_env" in obs_model and obs_model["api_key_env"] is not None:

@@ -1196,6 +1196,13 @@ def _compaction_trigger_from_manifest(manifest):
             or cfg.get('codex_auto_compact_token_limit')
         )
         trigger_tokens = int(raw_trigger) if raw_trigger is not None else None
+    elif runner_runtime == 'dsh':
+        raw_trigger = (
+            ee.get('dsh_auto_compact_token_limit')
+            or cfg_rt.get('dsh_auto_compact_token_limit')
+            or cfg.get('dsh_auto_compact_token_limit')
+        )
+        trigger_tokens = int(raw_trigger) if raw_trigger is not None else 280000
     else:
         raw_trigger = (
             ee.get('pi_compaction_trigger_tokens')

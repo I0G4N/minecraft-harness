@@ -152,13 +152,16 @@ RUNTIME_KIND="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYR
 import sys, yaml
 data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
 rt = str((data.get("runtime") or {}).get("runner_runtime") or "python").strip()
-print(rt if rt in {"python", "pi", "codex"} else "python")
+print(rt if rt in {"python", "pi", "codex", "dsh"} else "python")
 PYRT
 )"
 PI_CLI="${HARNESS_PI_CLI:-$PI_RUNTIME_ROOT/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js}"
 CODEX_PACKAGE_DIR=""
 CODEX_MODELS_CACHE=""
 CODEX_AUTH_PATH=""
+CODEX_MODEL_KIND=""
+DSH_PACKAGE_DIR=""
+DSH_NODE_DIR=""
 if [ "$RUNTIME_KIND" = "codex" ]; then
   codex_paths="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYCODEX' || true
 import sys, yaml
@@ -172,6 +175,7 @@ auth = model.get("codex_auth_path") or str(Path.home() / ".codex/auth.json")
 print("CODEX_PACKAGE_DIR=" + str(Path(pkg).expanduser().resolve()))
 print("CODEX_MODELS_CACHE=" + str(Path(cache).expanduser().resolve()))
 print("CODEX_AUTH_PATH=" + str(Path(auth).expanduser()))
+print("CODEX_MODEL_KIND=" + str(model.get("kind") or ""))
 PYCODEX
 )"
   while IFS='=' read -r k v; do
@@ -179,6 +183,7 @@ PYCODEX
       CODEX_PACKAGE_DIR) CODEX_PACKAGE_DIR="$v" ;;
       CODEX_MODELS_CACHE) CODEX_MODELS_CACHE="$v" ;;
       CODEX_AUTH_PATH) CODEX_AUTH_PATH="$v" ;;
+      CODEX_MODEL_KIND) CODEX_MODEL_KIND="$v" ;;
     esac
   done <<< "$codex_paths"
   if [ -z "$CODEX_PACKAGE_DIR" ] || [ ! -x "$CODEX_PACKAGE_DIR/bin/codex" ]; then
@@ -193,8 +198,42 @@ PYCODEX
     echo "run-paper.sh: Codex models_cache.json is not valid JSON object: ${CODEX_MODELS_CACHE}" >&2
     exit 2
   fi
-  if [ -z "$CODEX_AUTH_PATH" ] || [ ! -r "$CODEX_AUTH_PATH" ]; then
-    echo "run-paper.sh: Codex runtime selected but auth.json is missing/unreadable: ${CODEX_AUTH_PATH:-<unset>}" >&2
+  if [ "$CODEX_MODEL_KIND" = "codex_responses" ] && { [ -z "$CODEX_AUTH_PATH" ] || [ ! -r "$CODEX_AUTH_PATH" ]; }; then
+    echo "run-paper.sh: Codex OAuth runtime selected but auth.json is missing/unreadable: ${CODEX_AUTH_PATH:-<unset>}" >&2
+    exit 2
+  fi
+elif [ "$RUNTIME_KIND" = "dsh" ]; then
+  dsh_paths="$(PYTHONPATH="$H/src" "$PYTHON_BIN" - "$CONFIG" 2>/dev/null <<'PYDSH' || true
+import sys, yaml
+from pathlib import Path
+data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+rt = data.get("runtime") or {}
+pkg = rt.get("dsh_package_dir") or ""
+node_dir = rt.get("dsh_node_dir") or ""
+if pkg:
+    pkg = str(Path(pkg).expanduser().resolve())
+if node_dir:
+    node_dir = str(Path(node_dir).expanduser().resolve())
+print("DSH_PACKAGE_DIR=" + pkg)
+print("DSH_NODE_DIR=" + node_dir)
+PYDSH
+)"
+  while IFS='=' read -r k v; do
+    case "$k" in
+      DSH_PACKAGE_DIR) DSH_PACKAGE_DIR="$v" ;;
+      DSH_NODE_DIR) DSH_NODE_DIR="$v" ;;
+    esac
+  done <<< "$dsh_paths"
+  if [ -z "$DSH_NODE_DIR" ] || [ ! -x "$DSH_NODE_DIR/bin/node" ]; then
+    echo "run-paper.sh: DSH runtime selected but Node 24 binary is missing/non-executable: ${DSH_NODE_DIR:-<unset>}/bin/node" >&2
+    exit 2
+  fi
+  if ! "$DSH_NODE_DIR/bin/node" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' >/dev/null 2>&1; then
+    echo "run-paper.sh: DSH runtime requires Node >= 24 at $DSH_NODE_DIR/bin/node" >&2
+    exit 2
+  fi
+  if [ -z "$DSH_PACKAGE_DIR" ] || [ ! -f "$DSH_PACKAGE_DIR/node_modules/@deepseek-ai/dsh/lib/bin.js" ]; then
+    echo "run-paper.sh: DSH runtime selected but bin.js is missing under: ${DSH_PACKAGE_DIR:-<unset>}" >&2
     exit 2
   fi
 elif [ "$RUNTIME_KIND" = "pi" ]; then
@@ -325,7 +364,7 @@ import sys, yaml
 
 data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
 model = data.get("model") or {}
-if model.get("kind") == "chat_completions":
+if model.get("kind") in ("chat_completions", "openai_responses"):
     env_name = model.get("api_key_env")
     if isinstance(env_name, str) and env_name.strip():
         print(env_name.strip())
@@ -395,6 +434,9 @@ probe_runner_image() {
     mounts+=("--mount" "type=bind,src=$PI_RUNTIME_ROOT,dst=$PI_RUNTIME_ROOT,readonly")
   elif [ "$RUNTIME_KIND" = codex ]; then
     mounts+=("--mount" "type=bind,src=$CODEX_PACKAGE_DIR,dst=/opt/codex,readonly")
+  elif [ "$RUNTIME_KIND" = dsh ]; then
+    mounts+=("--mount" "type=bind,src=$DSH_PACKAGE_DIR,dst=/opt/dsh,readonly")
+    mounts+=("--mount" "type=bind,src=$DSH_NODE_DIR,dst=/opt/dsh-node,readonly")
   fi
   if [ -n "$site_packages" ]; then
     mounts+=("--mount" "type=bind,src=$site_packages,dst=$site_packages,readonly")
@@ -418,10 +460,19 @@ if [ "${PROBE_RUNTIME_KIND:-python}" = "pi" ]; then
 elif [ "${PROBE_RUNTIME_KIND:-python}" = "codex" ]; then
   [ -x /opt/codex/bin/codex ] || { echo "codex binary missing or not executable under /opt/codex/bin/codex"; exit 1; }
   codex_version="$(/opt/codex/bin/codex --version 2>/dev/null)" || { echo "codex --version failed"; exit 1; }
+elif [ "${PROBE_RUNTIME_KIND:-python}" = "dsh" ]; then
+  [ -x /opt/dsh-node/bin/node ] || { echo "dsh node binary missing or not executable under /opt/dsh-node/bin/node"; exit 1; }
+  node_version="$(/opt/dsh-node/bin/node --version 2>/dev/null)" || { echo "dsh node --version failed"; exit 1; }
+  node_major="${node_version#v}"
+  node_major="${node_major%%.*}"
+  case "$node_major" in ""|*[!0-9]*) echo "cannot parse dsh node version: $node_version"; exit 1 ;; esac
+  if [ "$node_major" -lt 24 ]; then echo "dsh node $node_version is older than 24"; exit 1; fi
+  [ -f /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js ] || { echo "dsh bin.js missing under /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"; exit 1; }
+  dsh_version="$(/opt/dsh-node/bin/node /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js --version 2>/dev/null)" || { echo "dsh --version failed"; exit 1; }
 fi
 if [ ! -x "$PROBE_PYTHON" ]; then echo "container python is missing or not executable: $PROBE_PYTHON"; exit 1; fi
 PYTHONPATH="$PROBE_PYTHONPATH" "$PROBE_PYTHON" -c "import sys, httpx, yaml" || { echo "container python cannot import sys/httpx/yaml"; exit 1; }
-echo "ok engine=${PROBE_ENGINE:-unknown} runtime=${PROBE_RUNTIME_KIND:-python} python=$PROBE_PYTHON node=${node_version:-n/a} codex=${codex_version}"
+echo "ok engine=${PROBE_ENGINE:-unknown} runtime=${PROBE_RUNTIME_KIND:-python} python=$PROBE_PYTHON node=${node_version:-n/a} codex=${codex_version} dsh=${dsh_version:-n/a}"
 '
   local output
   if ! output="$(timeout "${PAPER_IMAGE_PROBE_TIMEOUT_S:-120}" "$CTR_BIN" run --rm --network none \
