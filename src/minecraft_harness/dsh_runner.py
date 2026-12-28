@@ -365,8 +365,10 @@ def dsh_patch_document(
                     "retryPolicy": {
                         "mode": "normal",
                         "maxRetries": 2,
-                        "initialDelayMs": 1_000,
-                        "maxDelayMs": 10_000,
+                        "backoff": {
+                            "initialDelayMs": 1_000,
+                            "maxDelayMs": 10_000,
+                        },
                     },
                     "models": [
                         {

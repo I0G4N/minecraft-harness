@@ -178,6 +178,12 @@ class DshRuntimeTests(unittest.TestCase):
             provider = by_id["llm-pi-ai"]["config"]["providers"]["harness"]
             self.assertEqual(provider["api"], "openai-responses")
             self.assertEqual(provider["apiKeyEnv"], "HARNESS_DSH_API_KEY")
+            self.assertEqual(
+                provider["retryPolicy"]["backoff"],
+                {"initialDelayMs": 1000, "maxDelayMs": 10000},
+            )
+            self.assertNotIn("initialDelayMs", provider["retryPolicy"])
+            self.assertNotIn("maxDelayMs", provider["retryPolicy"])
             self.assertNotIn("apiKey\"", json.dumps(ptc_patch))
             self.assertNotIn("api_key", json.dumps(ptc_patch))
 
