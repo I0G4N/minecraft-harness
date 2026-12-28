@@ -526,10 +526,12 @@ PYWEB
     if podman inspect -f '{{.State.Running}}' "$server_container" 2>/dev/null | grep -q true; then
       if command -v timeout >/dev/null 2>&1; then
         timeout 20 podman exec "$server_container" harness-control save >/dev/null 2>&1 || true
+        timeout 55 podman exec "$server_container" harness-control stop >/dev/null 2>&1 || true
       else
         podman exec "$server_container" harness-control save >/dev/null 2>&1 || true
+        podman exec "$server_container" harness-control stop >/dev/null 2>&1 || true
       fi
-      podman stop --time 30 "$server_container" >/dev/null 2>&1 || true
+      podman stop --time 60 "$server_container" >/dev/null 2>&1 || true
     fi
     if [ "$SHUTDOWN_REQUESTED" -eq 1 ] && [ "${MC_BACKUP_ON_TERM:-0}" != "1" ]; then
       echo "[INFO] Skipping synchronous world tar backup during SIGTERM shutdown to stay within B:TERM@300 grace window"

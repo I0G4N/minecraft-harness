@@ -833,9 +833,15 @@ def stack_down(
             check=False,
         )
         _run_cmd(
-            [resolved_engine.binary, "stop", "--time", "45", server_name],
+            [resolved_engine.binary, "exec", server_name, "harness-control", "stop"],
             env=podman_env,
             timeout_s=60.0,
+            check=False,
+        )
+        _run_cmd(
+            [resolved_engine.binary, "stop", "--time", "60", server_name],
+            env=podman_env,
+            timeout_s=75.0,
             check=False,
         )
 

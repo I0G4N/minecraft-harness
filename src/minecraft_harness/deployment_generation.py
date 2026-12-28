@@ -40,6 +40,10 @@ MAX_AGENTS = 16
 BOT_PORT_BASE = 3100
 WORKER_SANDBOX_RUNTIME = "runsc"
 WORKER_SANDBOX_IMAGE = "minecraft-harness-worker:research"
+REPLAY_SERVER_IMAGE = "minecraft-harness-server:1.20.4-replay"
+REPLAY_JAVA_XMX = "4G"
+_REPLAY_FILE_SIZE_RE = re.compile(r"[0-9]+(?:B|KB|MB|GB)")
+_REPLAY_DURATION_RE = re.compile(r"[0-9]+(?:s|m|h)")
 PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 _STATIC_IDENTITY_HOST = 10
 _STATIC_WORKER_HOST = 11
@@ -322,6 +326,9 @@ def render_compose(
     *,
     allow_paper_scale: bool = False,
     enable_viewer: bool = False,
+    enable_replay: bool = False,
+    replay_max_file_size: str | None = None,
+    replay_max_duration: str | None = None,
     engine: str = "docker",
     slot: int | None = None,
     slot_base: int | None = None,
@@ -347,6 +354,20 @@ def render_compose(
     validate_agent_count(agents)
     validate_project(project)
     validate_slot(slot)
+    if type(enable_replay) is not bool:
+        raise DeploymentGenerationError("enable_replay must be a boolean")
+    if replay_max_file_size is not None and not (
+        isinstance(replay_max_file_size, str) and _REPLAY_FILE_SIZE_RE.fullmatch(replay_max_file_size)
+    ):
+        raise DeploymentGenerationError(
+            "replay_max_file_size must match ^[0-9]+(B|KB|MB|GB)$"
+        )
+    if replay_max_duration is not None and not (
+        isinstance(replay_max_duration, str) and _REPLAY_DURATION_RE.fullmatch(replay_max_duration)
+    ):
+        raise DeploymentGenerationError(
+            "replay_max_duration must match ^[0-9]+(s|m|h)$"
+        )
     if engine not in {"docker", "podman"}:
         raise DeploymentGenerationError("engine must be 'docker' or 'podman'")
     mode = resolve_mode(agents, mode, allow_paper_scale=allow_paper_scale)
@@ -381,7 +402,15 @@ def render_compose(
     rendered_server = copy.deepcopy(server)
     _strip_podman_incompatible(rendered_server)
     rendered_server["container_name"] = f"{project}-server"
-    _environment(rendered_server)["MAX_PLAYERS"] = str(agents)
+    server_env = _environment(rendered_server)
+    server_env["MAX_PLAYERS"] = str(agents)
+    if enable_replay:
+        rendered_server["image"] = REPLAY_SERVER_IMAGE
+        server_env["JAVA_XMX"] = REPLAY_JAVA_XMX
+        if replay_max_file_size is not None:
+            server_env["MC_REPLAY_MAX_FILE_SIZE"] = replay_max_file_size
+        if replay_max_duration is not None:
+            server_env["MC_REPLAY_MAX_DURATION"] = replay_max_duration
     rendered_server["networks"] = {"world": {"ipv4_address": server_ip}}
     rendered_server["restart"] = "no"
     rendered["services"]["server"] = rendered_server
@@ -567,6 +596,7 @@ def render_config(
     total_model_calls: int | None = None,
     max_cost_usd: float | None = None,
     enable_viewer: bool = False,
+    enable_replay: bool = False,
     engine: str = "auto",
     slot: int | None = None,
     slot_base: int | None = None,
@@ -637,6 +667,10 @@ def render_config(
             runtime.get("program_timeout_max_s", 600), 600)
     server = data.setdefault("server", {})
     server["managed_container"] = f"{project}-server"
+    if type(enable_replay) is not bool:
+        raise DeploymentGenerationError("enable_replay must be a boolean")
+    if enable_replay:
+        server["replay_recording"] = True
     if server_data_dir is not None:
         root = Path(server_data_dir).resolve()
         base = Path(config_path).resolve().parent if config_path is not None else Path.cwd()

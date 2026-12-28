@@ -51,8 +51,28 @@ case "${1:-}" in
         echo 'Timed out waiting for save-all flush acknowledgement' >&2
         exit 70
         ;;
+    stop)
+        ready || { echo 'Minecraft server is not ready' >&2; exit 69; }
+        exec 9> "$control/save.guard"
+        flock -n 9 || { echo 'A save/stop request is already running' >&2; exit 75; }
+        trap 'exit 143' TERM HUP
+        trap 'exit 130' INT
+        java_pid=$(cat "$control/java.pid")
+        timeout 5 /bin/sh -c 'printf "%s\n" "stop" > "$1"' sh "$control/console" 9>&-
+        count=0
+        while [ "$count" -lt 55 ]; do
+            if ! kill -0 "$java_pid" 2>/dev/null; then
+                printf 'Stopped\n'
+                exit 0
+            fi
+            count=$((count + 1))
+            sleep 1 9>&-
+        done
+        echo 'Timed out waiting for Minecraft process exit after stop' >&2
+        exit 70
+        ;;
     *)
-        echo 'Usage: harness-control ready|save' >&2
+        echo 'Usage: harness-control ready|save|stop' >&2
         exit 64
         ;;
 esac

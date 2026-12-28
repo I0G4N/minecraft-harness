@@ -60,6 +60,10 @@ $CTR build -f infra/worker-sandbox.Dockerfile -t minecraft-harness-worker:resear
 $CTR build -f infra/workspace.Dockerfile -t minecraft-harness-workspace:local .
 $CTR build -f infra/server.Dockerfile -t minecraft-harness-server:1.20.4-research infra
 
+# Optional: Fabric 1.20.4 + ServerReplay (.mcpr packet recorder, strictly opt-in)
+python3 infra/fetch_replay_server.py
+$CTR build -f infra/server.replay.Dockerfile -t minecraft-harness-server:1.20.4-replay infra
+
 # Docker-only launcher & rpc-relay images (not needed on daemonless Podman)
 docker build -f infra/launcher-base.Dockerfile -t minecraft-harness-launcher-base:docker-cli-20261021 .
 docker build -f infra/launcher.Dockerfile -t minecraft-harness-launcher:research .
@@ -146,3 +150,24 @@ control-plane / worker / identity-proxy separation.
   network isolation (`isolated` on Docker / `isolated_cni` on Podman), and
   non-secret `server.properties` before any model is constructed, stripping all
   credentials and API keys.
+
+---
+
+## 6. Optional Native `.mcpr` Recording (`--enable-replay`)
+
+For showcase or forensic runs that need bit-exact Replay Mod (`.mcpr`)
+recordings playable in a native Minecraft 1.20.4 client, pass `--enable-replay`
+to `scripts/prepare_deployment.py` (optionally with `--replay-max-file-size`
+and `--replay-max-duration`, defaulting to `512MB` and `1h`).
+
+- Uses `minecraft-harness-server:1.20.4-replay` (`infra/server.replay.Dockerfile`,
+  Temurin 21 + pre-baked Fabric Loader `0.20.1` + ServerReplay `1.1.3+mc1.20.4`,
+  pinned in `infra/replay-server-lock.json`).
+- Runs 100% offline with `--read-only`, `cap_drop: [ALL]`,
+  `no-new-privileges`, and zero extra ports (`allow_downloading_replays: false`).
+- Passively records each joining player (`player_predicate: {"type": "all"}`)
+  with zero extra spectator entities and zero chat/status notifications
+  (`pause_notify_players: false`, `notify_admins_of_status: false`).
+- Outputs finalized `.mcpr` segments under `<server-data>/recordings/players/`.
+  Verify recorded archives with `python3 scripts/inspect_mcpr.py <recordings-dir>`.
+

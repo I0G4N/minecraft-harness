@@ -1,6 +1,11 @@
 *
 !.cache/
 !.cache/server-1.20.4.jar
+!.cache/replay/
+!.cache/replay/**
+!replay-server-lock.json
+!patch_server_replay.py
 !server.properties
 !server-entrypoint.sh
+!server-replay-entrypoint.sh
 !harness-control

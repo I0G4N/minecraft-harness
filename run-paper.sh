@@ -924,10 +924,12 @@ fg_cleanup() {
   if "$CTR_BIN" inspect -f '{{.State.Running}}' "$SERVER_CONTAINER" 2>/dev/null | grep -q true; then
     if command -v timeout >/dev/null 2>&1; then
       timeout 20 "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control save >/dev/null 2>&1 || true
+      timeout 55 "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control stop >/dev/null 2>&1 || true
     else
       "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control save >/dev/null 2>&1 || true
+      "$CTR_BIN" exec "$SERVER_CONTAINER" harness-control stop >/dev/null 2>&1 || true
     fi
-    "$CTR_BIN" stop --time 30 "$SERVER_CONTAINER" >/dev/null 2>&1 || true
+    "$CTR_BIN" stop --time 60 "$SERVER_CONTAINER" >/dev/null 2>&1 || true
   fi
   if { [ "$rc" = "130" ] || [ "$rc" = "143" ]; } && [ "${PAPER_BACKUP_ON_TERM:-${MC_BACKUP_ON_TERM:-0}}" != "1" ]; then
     echo "WORLD_ARCHIVE skipped_on_signal rc=$rc"

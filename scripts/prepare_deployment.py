@@ -88,6 +88,12 @@ def _parser() -> argparse.ArgumentParser:
                         help="optional podman-wt-env file (default: ./.env.worktree if present)")
     parser.add_argument("--enable-viewer", action="store_true",
                         help="OPT-IN ONLY: expose untrusted worker prismarine-viewer HTTP ports on loopback (default: OFF)")
+    parser.add_argument("--enable-replay", action="store_true",
+                        help="OPT-IN ONLY: use minecraft-harness-server:1.20.4-replay (Fabric + ServerReplay) to passively record per-player .mcpr files (default: OFF)")
+    parser.add_argument("--replay-max-file-size", default=None,
+                        help="optional MC_REPLAY_MAX_FILE_SIZE override when --enable-replay is set (e.g. 512MB, 1GB; image default: 512MB)")
+    parser.add_argument("--replay-max-duration", default=None,
+                        help="optional MC_REPLAY_MAX_DURATION override when --enable-replay is set (e.g. 30m, 1h; image default: 1h)")
     parser.add_argument("--runner-mode", choices=("container", "process", "inprocess"),
                         default="container",
                         help="runtime.runner_mode written into the config (default: container)")
@@ -189,6 +195,7 @@ def main(argv=None) -> int:
             total_model_calls=args.max_calls,
             max_cost_usd=args.max_cost,
             enable_viewer=args.enable_viewer,
+            enable_replay=args.enable_replay,
             engine=engine,
             slot=slot,
             slot_base=wt_slot_base,
@@ -204,6 +211,9 @@ def main(argv=None) -> int:
             compose_template, agents, project, mode,
             allow_paper_scale=args.allow_paper_scale,
             enable_viewer=args.enable_viewer,
+            enable_replay=args.enable_replay,
+            replay_max_file_size=args.replay_max_file_size,
+            replay_max_duration=args.replay_max_duration,
             engine=engine,
             slot=slot,
             slot_base=wt_slot_base,
@@ -244,6 +254,7 @@ def main(argv=None) -> int:
     runners = agents + (1 if observer else 0)
     print(f"agents={agents} mode={mode} project={project} engine={engine} "
           f"viewer={'on' if args.enable_viewer else 'off'} "
+          f"replay={'on' if args.enable_replay else 'off'} "
           f"runner_mode={config_data['runtime']['runner_mode']}")
     print(f"runner containers per run: {runners}"
           f" ({agents} player + {'1 Observer' if observer else 'rules Observer'})")

@@ -79,7 +79,8 @@ DEFAULTS = {
                 "max_web_calls": None},
     "server": {"world_dir": None, "log_path": None, "save_interval_s": 300, "managed_container": None,
                "control_timeout_s": 90, "startup_timeout_s": 120, "log_interval_s": 1,
-               "properties_path": None, "require_fresh_world": False, "log_timezone": "UTC"},
+               "properties_path": None, "require_fresh_world": False, "replay_recording": False,
+               "log_timezone": "UTC"},
     "storage": {"min_free_disk_bytes": 256 * 1024 ** 2, "max_artifact_bytes": 16 * 1024 ** 3,
                 "max_run_bytes": 100 * 1024 ** 3, "max_event_bytes": 4 * 1024 ** 2,
                 # Pi session JSONL and model/tool artifact retention. Sessions
@@ -528,6 +529,8 @@ def validate_config(raw: dict) -> dict:
         raise ValueError('workspace.docs_dir is not supported; locked reference documents are prepared automatically')
     if type(server['require_fresh_world']) is not bool:
         raise ValueError('server.require_fresh_world must be boolean')
+    if type(server['replay_recording']) is not bool:
+        raise ValueError('server.replay_recording must be boolean')
     if type(experiment.get("paper_scale_override", False)) is not bool:
         raise ValueError("experiment.paper_scale_override must be boolean")
     if experiment["profile"] == "paper_aligned":
