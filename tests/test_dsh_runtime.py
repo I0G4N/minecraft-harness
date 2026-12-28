@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -171,6 +172,7 @@ class DshRuntimeTests(unittest.TestCase):
                 by_id["ptc-runtime"]["config"]["timeoutMs"],
             )
             self.assertEqual(by_id["compaction-basic"]["config"]["thresholdRatio"], 0.56)
+            self.assertIs(by_id["system-prompt"]["config"]["includeHarnessIdentity"], True)
             self.assertEqual(by_id["sandbox-policy"]["config"]["mode"], "danger-full-access")
             self.assertEqual(by_id["approval"]["config"]["policy"], "never")
             self.assertEqual(by_id["tool-jobs"]["config"]["completionDelivery"], "wakeup")
@@ -215,10 +217,137 @@ class DshRuntimeTests(unittest.TestCase):
                 workspace_root=ws,
                 dsh_node_bin=node_bin,
                 tool_mode="ptc",
+                enable_compaction_memory_hook=True,
+                private_memory_dir=tmp_path / "priv",
+                team_memory_dir=tmp_path / "team",
+                include_team_memory=True,
             )
             self.assertTrue(dsh_home.is_dir())
             self.assertTrue(patch_path.is_file())
             self.assertEqual(stat.S_IMODE(patch_path.stat().st_mode), 0o600)
+            hook_path = dsh_home / "compaction-memory-hook.mjs"
+            self.assertTrue(hook_path.is_file())
+            self.assertEqual(stat.S_IMODE(hook_path.stat().st_mode), 0o600)
+            written_patch = json.loads(patch_path.read_text(encoding="utf-8"))
+            inserts = [entry for entry in written_patch if "insert" in entry]
+            self.assertEqual(len(inserts), 1)
+            hook_entry = inserts[0]["insert"][0]
+            self.assertEqual(hook_entry["id"], "harness-compaction-memory")
+            self.assertEqual(hook_entry["name"], hook_path.resolve().as_uri())
+            self.assertEqual(hook_entry["config"]["includeTeam"], True)
+            self.assertEqual(hook_entry["config"]["maxPinnedBytes"], 6 * 1024)
+
+            std_home, std_patch_path = prepare_dsh_home(
+                tmp_path / "std_state",
+                model_id="deepseek-v4.1-flash",
+                model_kind="openai_responses",
+                effort="low",
+                proxy_base_url="http://127.0.0.1:41234/v1",
+                system_prompt="SYS",
+                workspace_root=ws,
+                dsh_node_bin=node_bin,
+                tool_mode="standard",
+            )
+            self.assertFalse((std_home / "compaction-memory-hook.mjs").exists())
+            std_written = json.loads(std_patch_path.read_text(encoding="utf-8"))
+            self.assertFalse(any("insert" in entry for entry in std_written))
+
+    def test_compaction_memory_hook_behavior_node24(self) -> None:
+        node24 = Path.home() / ".nvm" / "versions" / "node" / "v24.24.0" / "bin" / "node"
+        if not node24.is_file():
+            self.skipTest("Node 24 not installed")
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            priv = tmp_path / "priv"
+            team = tmp_path / "team"
+            priv.mkdir()
+            team.mkdir()
+            (priv / "notes.md").write_text("private notes", encoding="utf-8")
+            (priv / ".hidden").write_text("ignored", encoding="utf-8")
+            (team / "PINNED.md").write_text("HEAD_SENTINEL\n" + ("X" * 8000) + "\nTAIL_SENTINEL", encoding="utf-8")
+            (team / "other.md").write_text("other team doc", encoding="utf-8")
+
+            dsh_home, _ = prepare_dsh_home(
+                tmp_path / "state",
+                model_id="deepseek-v4.1-flash",
+                model_kind="openai_responses",
+                effort="medium",
+                proxy_base_url="http://127.0.0.1:41234/v1",
+                system_prompt="SYS",
+                workspace_root=tmp_path / "ws",
+                dsh_node_bin=node24,
+                enable_compaction_memory_hook=True,
+                private_memory_dir=priv,
+                team_memory_dir=team,
+                include_team_memory=True,
+            )
+            hook_uri = (dsh_home / "compaction-memory-hook.mjs").resolve().as_uri()
+            driver = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+const mod = await import({json.dumps(hook_uri)});
+const handlers = new Map();
+const ctx = {{ on(ev, fn) {{ handlers.set(ev, fn); }} }};
+mod.apply(ctx, {{ privateDir: {json.dumps(str(priv))}, teamDir: {json.dumps(str(team))}, includeTeam: true, maxPinnedBytes: 6144 }});
+const onEvent = handlers.get("session/event");
+const onPreStep = handlers.get("agent/pre-step");
+const base = async () => ({{ kind: "enter", messages: [{{ role: "user", content: [] }}] }});
+const agent = {{ session: {{ id: "s1" }} }};
+
+// 1. Normal step: no injection.
+let d = await onPreStep({{ agent }}, base);
+assert.equal(d.messages.length, 1);
+
+// 2. Errored compaction/end: no injection.
+onEvent({{ id: "s1" }}, {{ type: "compaction/end", data: {{ compactionId: "c-err", error: "boom" }} }});
+d = await onPreStep({{ agent }}, base);
+assert.equal(d.messages.length, 1);
+
+// 3. Successful compaction/end: injects snapshot with index, PINNED.md, truncation.
+onEvent({{ id: "s1" }}, {{ type: "compaction/end", data: {{ compactionId: "c-ok" }} }});
+d = await onPreStep({{ agent }}, base);
+assert.equal(d.messages.length, 2);
+const msg = d.messages[1];
+assert.equal(msg.role, "user");
+assert.equal(msg.source.kind, "harness-compaction-memory");
+const text = msg.content[0].text;
+assert.match(text, /^\\[Post-compaction memory snapshot\\]/);
+assert.match(text, /Private memory index \\(~\\/memory\\/private\\): notes\\.md/);
+assert.doesNotMatch(text, /\\.hidden/);
+assert.match(text, /Team memory index \\(~\\/memory\\/team\\): PINNED\\.md, other\\.md/);
+assert.match(text, /HEAD_SENTINEL/);
+assert.match(text, /\\.\\.\\.\\[truncated\\]\\.\\.\\./);
+assert.match(text, /TAIL_SENTINEL/);
+assert.equal(Object.isFrozen(msg), true);
+
+// 4. Subsequent step & duplicate compactionId: no duplicate injection.
+d = await onPreStep({{ agent }}, base);
+assert.equal(d.messages.length, 1);
+onEvent({{ id: "s1" }}, {{ type: "compaction/end", data: {{ compactionId: "c-ok" }} }});
+d = await onPreStep({{ agent }}, base);
+assert.equal(d.messages.length, 1);
+
+// 5. Fallback to newest top-level .md when PINNED.md removed.
+fs.unlinkSync(path.join({json.dumps(str(team))}, "PINNED.md"));
+const newer = path.join({json.dumps(str(team))}, "LATEST.md");
+fs.writeFileSync(newer, "FALLBACK_LATEST_DOC", "utf8");
+const now = new Date();
+fs.utimesSync(newer, now, new Date(now.getTime() + 5000));
+onEvent({{ id: "s1" }}, {{ type: "compaction/end", data: {{ compactionId: "c-fallback" }} }});
+d = await onPreStep({{ agent }}, base);
+assert.equal(d.messages.length, 2);
+assert.match(d.messages[1].content[0].text, /Team memory \\(LATEST\\.md\\):\\nFALLBACK_LATEST_DOC/);
+console.log("HOOK_NODE24_OK");
+"""
+            res = subprocess.run(
+                [str(node24), "--input-type=module", "-e", driver],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            self.assertIn("HOOK_NODE24_OK", res.stdout)
 
     def test_dsh_child_env(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -464,7 +593,9 @@ for line in sys.stdin:
             self.assertEqual(len(prompts), 2)
             self.assertEqual(prompts[0]["resumed"], ["saved-player1-session"])
             self.assertIn("BASE_COORDS: 10 64 20", prompts[0]["text"])
-            self.assertIn("BASE_COORDS: 10 64 20", prompts[1]["text"])
+            # Mid-turn compaction snapshot re-injection is handled by compaction-memory-hook.mjs;
+            # the outer turn loop must not duplicate it in the next turn prompt.
+            self.assertNotIn("BASE_COORDS: 10 64 20", prompts[1]["text"])
 
             kinds = [k for k, _ in rpc.events]
             self.assertEqual(kinds.count("context_compacted"), 1)

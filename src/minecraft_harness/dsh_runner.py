@@ -215,6 +215,177 @@ def _dsh_node_bin_path(dsh_node_dir: Path) -> Path:
     return dsh_node_dir / "bin" / "node"
 
 
+def _compaction_memory_hook_js() -> str:
+    """Return the secret-free Cordis ESM plugin that injects memory snapshots after compaction."""
+    return """import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export const name = "harness-compaction-memory";
+
+const MAX_SEEN_COMPACTION_IDS = 500;
+const TRUNCATION_MARKER = "\\n...[truncated]...\\n";
+
+function listVisibleNames(dirPath) {
+  if (!dirPath) return [];
+  try {
+    const st = fs.statSync(dirPath);
+    if (!st.isDirectory()) return [];
+    return fs
+      .readdirSync(dirPath)
+      .filter((entry) => entry && !entry.startsWith("."))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  } catch {
+    return [];
+  }
+}
+
+function truncateUtf8HeadTail(fullText, maxBytes) {
+  const encoded = Buffer.from(fullText, "utf8");
+  if (encoded.length <= maxBytes) return fullText;
+  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
+  const budget = Math.max(0, maxBytes - markerBytes);
+  const headBytes = Math.floor(budget / 2);
+  const tailBytes = budget - headBytes;
+  const head = encoded.subarray(0, headBytes).toString("utf8").replace(/\\uFFFD+$/g, "").trimEnd();
+  const tail =
+    tailBytes > 0
+      ? encoded.subarray(encoded.length - tailBytes).toString("utf8").replace(/^\\uFFFD+/g, "").trimStart()
+      : "";
+  return `${head}${TRUNCATION_MARKER}${tail}`;
+}
+
+function selectTeamDoc(teamDir) {
+  const pinnedPath = path.join(teamDir, "PINNED.md");
+  try {
+    if (fs.statSync(pinnedPath).isFile()) return pinnedPath;
+  } catch {
+    // Fall back to newest top-level .md/.txt file.
+  }
+  try {
+    const candidates = [];
+    for (const entry of fs.readdirSync(teamDir)) {
+      if (!entry || entry.startsWith(".")) continue;
+      const lower = entry.toLowerCase();
+      if (!lower.endsWith(".md") && !lower.endsWith(".txt")) continue;
+      const fullPath = path.join(teamDir, entry);
+      let st;
+      try {
+        st = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isFile()) candidates.push({ fullPath, mtimeMs: st.mtimeMs });
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return candidates[0].fullPath;
+  } catch {
+    return null;
+  }
+}
+
+export function buildMemorySnapshot({
+  privateDir = "",
+  teamDir = "",
+  includeTeam = false,
+  maxPinnedBytes = 6144,
+} = {}) {
+  const sections = [];
+  const privEntries = listVisibleNames(privateDir);
+  if (privEntries.length > 0) {
+    sections.push(`Private memory index (~/memory/private): ${privEntries.join(", ")}`);
+  }
+  if (includeTeam && teamDir) {
+    const teamEntries = listVisibleNames(teamDir);
+    if (teamEntries.length > 0) {
+      sections.push(`Team memory index (~/memory/team): ${teamEntries.join(", ")}`);
+      const candidate = selectTeamDoc(teamDir);
+      if (candidate) {
+        try {
+          const fullText = fs.readFileSync(candidate, "utf8").trim();
+          if (fullText) {
+            const text = truncateUtf8HeadTail(fullText, Math.max(256, Number(maxPinnedBytes) || 6144));
+            sections.push(`Team memory (${path.basename(candidate)}):\\n${text}`);
+          }
+        } catch {
+          // Ignore unreadable memory doc; keep index snapshot.
+        }
+      }
+    }
+  }
+  return sections.join("\\n\\n");
+}
+
+export function apply(ctx, config = {}) {
+  const privateDir = typeof config.privateDir === "string" ? config.privateDir : "";
+  const teamDir = typeof config.teamDir === "string" ? config.teamDir : "";
+  const includeTeam = Boolean(config.includeTeam);
+  const maxPinnedBytes = Number(config.maxPinnedBytes) > 0 ? Number(config.maxPinnedBytes) : 6144;
+
+  const pendingSessions = new Set();
+  const seenCompactionIds = new Set();
+
+  const rememberCompactionId = (compactionId) => {
+    if (typeof compactionId !== "string" || compactionId.length === 0) return true;
+    if (seenCompactionIds.has(compactionId)) return false;
+    seenCompactionIds.add(compactionId);
+    if (seenCompactionIds.size > MAX_SEEN_COMPACTION_IDS) {
+      const oldest = seenCompactionIds.values().next().value;
+      if (oldest !== undefined) seenCompactionIds.delete(oldest);
+    }
+    return true;
+  };
+
+  ctx.on("session/event", (session, event) => {
+    if (!session || typeof session.id !== "string" || !event) return;
+    if (event.type !== "compaction/end") return;
+    const data = event.data;
+    if (data && data.error !== undefined && data.error !== null) return;
+    if (!rememberCompactionId(data?.compactionId)) return;
+    pendingSessions.add(session.id);
+  });
+
+  ctx.on("agent/pre-step", async ({ agent }, next) => {
+    const decision = await next();
+    const sessionId = agent?.session?.id;
+    if (!decision || decision.kind !== "enter" || typeof sessionId !== "string") {
+      return decision;
+    }
+    if (!pendingSessions.delete(sessionId)) {
+      return decision;
+    }
+    let snapshot = "";
+    try {
+      snapshot = buildMemorySnapshot({
+        privateDir,
+        teamDir,
+        includeTeam,
+        maxPinnedBytes,
+      });
+    } catch {
+      return decision;
+    }
+    if (!snapshot) {
+      return decision;
+    }
+    const text = `[Post-compaction memory snapshot]\\n\\n${snapshot}`;
+    const msg = Object.freeze({
+      id: randomUUID(),
+      role: "user",
+      content: Object.freeze([Object.freeze({ type: "text", text })]),
+      source: Object.freeze({ kind: "harness-compaction-memory" }),
+    });
+    const prevMessages = Array.isArray(decision.messages) ? decision.messages : [];
+    return {
+      ...decision,
+      messages: [...prevMessages, msg],
+    };
+  });
+}
+"""
+
+
 def dsh_patch_document(
     *,
     model_id: str,
@@ -234,6 +405,10 @@ def dsh_patch_document(
     bash_timeout_ms: int = DSH_BASH_TIMEOUT_MS,
     ptc_timeout_ms: int = DSH_PTC_TIMEOUT_MS,
     max_timeout_ms: int = DSH_MAX_TIMEOUT_MS,
+    compaction_memory_hook_path: Path | None = None,
+    private_memory_dir: Path | None = None,
+    team_memory_dir: Path | None = None,
+    include_team_memory: bool = False,
 ) -> list[dict[str, Any]]:
     """Build the secret-free Cordis patch overlay list for ``dsh --profile sdk``."""
     clean_mode = str(tool_mode or DEFAULT_DSH_TOOL_MODE).strip().lower()
@@ -285,7 +460,7 @@ def dsh_patch_document(
         {
             "id": "system-prompt",
             "config": {
-                "includeHarnessIdentity": False,
+                "includeHarnessIdentity": True,
                 "includeRuntimeContext": True,
                 "personaPrefix": str(system_prompt),
             },
@@ -383,6 +558,21 @@ def dsh_patch_document(
             },
         },
     })
+    if compaction_memory_hook_path is not None:
+        patch.append({
+            "insert": [
+                {
+                    "id": "harness-compaction-memory",
+                    "name": compaction_memory_hook_path.resolve().as_uri(),
+                    "config": {
+                        "privateDir": str(private_memory_dir) if private_memory_dir is not None else "",
+                        "teamDir": str(team_memory_dir) if team_memory_dir is not None else "",
+                        "includeTeam": bool(include_team_memory),
+                        "maxPinnedBytes": 6 * 1024,
+                    },
+                }
+            ]
+        })
     return patch
 
 
@@ -404,10 +594,18 @@ def prepare_dsh_home(
     python_executable: str | None = None,
     bash_timeout_ms: int = DSH_BASH_TIMEOUT_MS,
     ptc_timeout_ms: int = DSH_PTC_TIMEOUT_MS,
+    enable_compaction_memory_hook: bool = False,
+    private_memory_dir: Path | None = None,
+    team_memory_dir: Path | None = None,
+    include_team_memory: bool = False,
 ) -> tuple[Path, Path]:
     """Create ``<state_root>/dsh`` outside ``TMPDIR`` and write ``harness.patch.yml``."""
     dsh_home = state_root / "dsh"
     dsh_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    hook_path: Path | None = None
+    if enable_compaction_memory_hook:
+        hook_path = dsh_home / "compaction-memory-hook.mjs"
+        _write_private_atomic(hook_path, _compaction_memory_hook_js(), mode=0o600)
     mcp_env = {k: os.environ[k] for k in ("PYTHONPATH", "PYTHONHOME") if os.environ.get(k)}
     patch_doc = dsh_patch_document(
         model_id=model_id,
@@ -426,6 +624,10 @@ def prepare_dsh_home(
         mcp_env=mcp_env,
         bash_timeout_ms=bash_timeout_ms,
         ptc_timeout_ms=ptc_timeout_ms,
+        compaction_memory_hook_path=hook_path,
+        private_memory_dir=private_memory_dir,
+        team_memory_dir=team_memory_dir,
+        include_team_memory=include_team_memory,
     )
     patch_path = dsh_home / "harness.patch.yml"
     # JSON is strictly valid YAML 1.2 and avoids YAML formatting/escaping ambiguity.
@@ -1393,6 +1595,10 @@ def _prepare(
         tool_mode=spec.dsh_tool_mode,
         mcp_config_path=mcp_config_path,
         python_executable=sys.executable if mcp_config_path is not None else None,
+        enable_compaction_memory_hook=True,
+        private_memory_dir=spec.workspace_root / "memory" / "private",
+        team_memory_dir=spec.team_memory_root,
+        include_team_memory=bool(spec.shared_memory and spec.team_memory_root is not None),
     )
 
     prompt_sha256 = _sha256_text(system_prompt)
@@ -1816,8 +2022,10 @@ async def _run_prepared(
                 prompt = _prompt_with_snapshot(RESUME_PROMPT if resumed else INITIAL_PROMPT)
                 first_turn = False
             elif state.get("compacted_pending"):
+                # Mid-turn post-compaction snapshots are injected directly by
+                # compaction-memory-hook.mjs on the next agent/pre-step.
                 state["compacted_pending"] = False
-                prompt = _prompt_with_snapshot(CONTINUATION_PROMPT)
+                prompt = CONTINUATION_PROMPT
             else:
                 prompt = CONTINUATION_PROMPT
 
