@@ -277,8 +277,8 @@ def validate_config(raw: dict) -> dict:
         _integer(result["budgets"]["max_web_calls"], "budgets.max_web_calls", minimum=0)
     if rt["mode"] not in ("fake", "minecraft"):
         raise ValueError("runtime.mode must be fake or minecraft")
-    if model["kind"] not in ("fake", "chat_completions", "codex_responses"):
-        raise ValueError("model.kind must be fake, chat_completions or codex_responses")
+    if model["kind"] not in ("fake", "chat_completions", "codex_responses", "openai_responses"):
+        raise ValueError("model.kind must be fake, chat_completions, codex_responses or openai_responses")
     from .evaluation.scoring import _configuration, SUPPORTED_TASKS
     task_name, _, _ = _configuration(result["experiment"]["task"])
     if task_name not in SUPPORTED_TASKS:
@@ -305,6 +305,20 @@ def validate_config(raw: dict) -> dict:
         if auth_path is not None:
             if not isinstance(auth_path, str) or not auth_path.strip() or "\x00" in auth_path:
                 raise ValueError("model.codex_auth_path must be a non-empty path string")
+        effort = model.get("reasoning_effort")
+        if effort is not None:
+            if (not isinstance(effort, str)
+                    or effort.strip().lower() not in {"low", "medium", "high", "xhigh", "max", "ultra"}):
+                raise ValueError("model.reasoning_effort must be one of low, medium, high, xhigh, max, ultra")
+            model["reasoning_effort"] = effort.strip().lower()
+    elif model["kind"] == "openai_responses":
+        if not isinstance(model.get("model"), str) or not model["model"].strip() or not model.get("base_url"):
+            raise ValueError("model.model and model.base_url are required for openai_responses")
+        _endpoint(model["base_url"], "model.base_url")
+        if not isinstance(model.get("api_key_env"), str) or not model["api_key_env"].strip():
+            raise ValueError("model.api_key_env is required for openai_responses")
+        if "max_response_bytes" not in ((raw or {}).get("model") or {}) and model.get("max_response_bytes") == DEFAULTS["model"]["max_response_bytes"]:
+            model["max_response_bytes"] = 16 * 1024 ** 2
         effort = model.get("reasoning_effort")
         if effort is not None:
             if (not isinstance(effort, str)
@@ -433,7 +447,7 @@ def validate_config(raw: dict) -> dict:
     if observer_context is not None:
         _integer(observer_context, "observer.context_chars", minimum=4000)
     observer_context = result["observer"].get("context_chars", agents["context_chars"])
-    if model["kind"] in ("chat_completions", "codex_responses"):
+    if model["kind"] in ("chat_completions", "codex_responses", "openai_responses"):
         # A request necessarily carries more than the context budget; a byte
         # limit below the context budget can only fail at runtime, so reject it
         # during configuration instead of losing the Observer mid-run.

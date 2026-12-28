@@ -23,6 +23,7 @@ contracts as ``pi_runner``:
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -1140,14 +1141,33 @@ def prepare_codex_home(
     dst_cache = codex_home / "models_cache.json"
     if models_cache_src.is_file():
         try:
-            if strip_persistent_instructions:
-                data = json.loads(models_cache_src.read_text(encoding="utf-8"))
-                models = data.get("models") if isinstance(data, dict) else None
-                if isinstance(models, list):
+            data = json.loads(models_cache_src.read_text(encoding="utf-8"))
+            models = data.get("models") if isinstance(data, dict) else None
+            modified = False
+            if isinstance(models, list) and models:
+                has_model = any(
+                    isinstance(entry, dict) and entry.get("slug") == model_id
+                    for entry in models
+                )
+                if not has_model:
+                    template = (
+                        next((e for e in models if isinstance(e, dict) and e.get("slug") == "gpt-6.2-sol"), None)
+                        or next((e for e in models if isinstance(e, dict) and e.get("tool_mode") == "code_mode_only"), None)
+                        or next((e for e in models if isinstance(e, dict)), None)
+                    )
+                    if template is not None:
+                        cloned = copy.deepcopy(template)
+                        cloned["slug"] = model_id
+                        cloned["display_name"] = model_id
+                        models.append(cloned)
+                        modified = True
+                if strip_persistent_instructions:
                     for entry in models:
                         msgs = entry.get("model_messages") if isinstance(entry, dict) else None
-                        if isinstance(msgs, dict):
+                        if isinstance(msgs, dict) and "persistent_instructions" in msgs:
                             msgs.pop("persistent_instructions", None)
+                            modified = True
+            if modified or strip_persistent_instructions:
                 _write_private(dst_cache, json.dumps(data, ensure_ascii=False), mode=0o600)
             else:
                 shutil.copyfile(models_cache_src, dst_cache)
@@ -1382,7 +1402,11 @@ def _prepare(
         runtime_label="codex",
     )
     proxy_v1_url = proxy.start()  # http://127.0.0.1:<port>/v1
-    proxy_base = proxy_v1_url.rsplit("/v1", 1)[0] + "/backend-api/codex"
+    proxy_base = (
+        proxy_v1_url
+        if str(spec.pi_model.get("kind") or "") == "openai_responses"
+        else proxy_v1_url.rsplit("/v1", 1)[0] + "/backend-api/codex"
+    )
 
     enabled_tools = _player_tools_for_spec(spec)
     bridge: PiToolBridge | None = None

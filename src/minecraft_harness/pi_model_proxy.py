@@ -185,6 +185,7 @@ MODEL_FORWARDER_ENDPOINT = "http://model-forwarder" + MODEL_FORWARDER_ALLOWED_PA
 MODEL_FORWARDER_CODEX_PATH = "/backend-api/codex/responses"
 MODEL_FORWARDER_CODEX_ENDPOINT = "http://model-forwarder" + MODEL_FORWARDER_CODEX_PATH
 DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+RESPONSES_MODEL_KINDS = frozenset({"codex_responses", "openai_responses"})
 _CODEX_FORWARDED_HEADER_PREFIXES = ("x-codex-", "x-openai-internal-")
 _CODEX_FORWARDED_HEADERS = frozenset({
     "x-client-request-id", "session-id", "thread-id", "user-agent", "openai-beta",
@@ -1125,9 +1126,11 @@ class PiModelProxy:
         self.model_id = str(model.get("model") or "")
         if not self.model_id:
             raise ValueError("Pi model config needs a model id")
-        self.is_codex = str(model.get("kind") or "") == "codex_responses"
+        kind = str(model.get("kind") or "")
+        self.is_codex = kind in RESPONSES_MODEL_KINDS
+        self.uses_codex_oauth = kind == "codex_responses"
         self.runtime_label = str(runtime_label or "pi")
-        self._codex_auth = codex_auth
+        self._codex_auth = codex_auth if self.uses_codex_oauth else None
         self.server_tools = (
             [] if self.is_codex else normalize_server_tools(model.get("server_tools"))
         )
@@ -1151,13 +1154,18 @@ class PiModelProxy:
         else:
             self.forwarder_socket = None
             self.forwarder_token = None
-            if self.is_codex:
+            if self.uses_codex_oauth:
                 self.upstream_url = _upstream_codex_responses_url(
                     str(model.get("base_url") or DEFAULT_CODEX_BASE_URL)
                 )
                 if self._codex_auth is None:
                     from .codex_auth import CodexOAuthManager
                     self._codex_auth = CodexOAuthManager(model.get("codex_auth_path"))
+            elif self.is_codex:
+                raw_base = str(model.get("base_url") or "").strip()
+                if not raw_base:
+                    raise ProxyInfraError("model base_url is required for openai_responses")
+                self.upstream_url = _upstream_codex_responses_url(raw_base)
             else:
                 self.upstream_url = _upstream_chat_url(str(model.get("base_url") or ""))
         self.rpc = rpc_client
@@ -1988,12 +1996,12 @@ class PiModelProxy:
                 return
             self._clear_proxy_errors()
 
-            headers = _extract_codex_headers(handler.headers)
+            headers = _extract_codex_headers(handler.headers) if self.uses_codex_oauth else {}
             headers["content-type"] = "application/json"
             headers["accept"] = "text/event-stream"
             if self.forwarder_socket is not None:
                 headers[FORWARDER_TOKEN_HEADER] = self.forwarder_token
-            else:
+            elif self.uses_codex_oauth:
                 if self._codex_auth is None:
                     raise ProxyInfraError("Codex OAuth manager is unavailable")
                 try:
@@ -2013,6 +2021,20 @@ class PiModelProxy:
                 headers["authorization"] = "Bearer " + access_token
                 headers["chatgpt-account-id"] = account_id
                 headers["originator"] = "codex_cli_rs"
+            else:
+                api_key = (
+                    self.upstream_api_key
+                    or (os.environ.get(str(self.api_key_env)) if self.api_key_env else None)
+                )
+                if not api_key:
+                    self._note_upstream_error(401)
+                    upstream_error_status = 401
+                    upstream_error_excerpt = "missing upstream API key"
+                    handler._send_json(401, {
+                        "error": {"message": "missing upstream API key",
+                                  "type": "authentication_error"}})
+                    return
+                headers["authorization"] = "Bearer " + api_key
 
             try:
                 with contextlib.nullcontext(self._upstream_client()) as client:
@@ -2026,6 +2048,7 @@ class PiModelProxy:
                             content_type = response.headers.get("content-type", "")
                             if (
                                 response.status_code == 401
+                                and self.uses_codex_oauth
                                 and self.forwarder_socket is None
                                 and self._codex_auth is not None
                                 and attempt == 1
@@ -2144,7 +2167,7 @@ class PiModelProxy:
                                 except (UnicodeDecodeError, ValueError):
                                     parsed = None
                                 raw_bytes = bytes(payload)
-                                if parsed is None and raw_bytes.lstrip().startswith((b"event:", b"data:", b":")):
+                                if parsed is None and raw_bytes.lstrip().startswith((b"event:", b"data:", b":", b"id:")):
                                     capture = _ResponsesSSECapture()
                                     capture.feed(raw_bytes)
                                     capture.finish()
@@ -2499,7 +2522,9 @@ class PiModelForwarder:
             raise ValueError("Model forwarder needs a model configuration object")
         if not isinstance(token, str) or len(token) < 16 or "\x00" in token:
             raise ValueError("Model forwarder token must be a non-trivial string")
-        self.is_codex = str(model.get("kind") or "") == "codex_responses"
+        kind = str(model.get("kind") or "")
+        self.is_codex = kind in RESPONSES_MODEL_KINDS
+        self.uses_codex_oauth = kind == "codex_responses"
         effective_path = (
             allowed_path
             if allowed_path is not None
@@ -2507,7 +2532,7 @@ class PiModelForwarder:
         )
         if not isinstance(effective_path, str) or not effective_path.startswith("/"):
             raise ValueError("Model forwarder path must be absolute")
-        if self.is_codex:
+        if self.uses_codex_oauth:
             self.upstream_url = _upstream_codex_responses_url(
                 str(model.get("base_url") or DEFAULT_CODEX_BASE_URL)
             )
@@ -2515,6 +2540,12 @@ class PiModelForwarder:
                 from .codex_auth import CodexOAuthManager
                 codex_auth = CodexOAuthManager(model.get("codex_auth_path"))
             self._codex_auth = codex_auth
+        elif self.is_codex:
+            raw_base = str(model.get("base_url") or "").strip()
+            if not raw_base:
+                raise ProxyInfraError("model base_url is required for openai_responses")
+            self.upstream_url = _upstream_codex_responses_url(raw_base)
+            self._codex_auth = None
         else:
             self.upstream_url = _upstream_chat_url(str(model.get("base_url") or ""))
             self._codex_auth = None
@@ -2670,7 +2701,7 @@ class PiModelForwarder:
                 "message": "request body size is invalid" if read_status == 413 else "malformed request body",
                 "type": "invalid_request_error"}})
             return
-        if self.is_codex:
+        if self.is_codex and self.uses_codex_oauth:
             headers = _extract_codex_headers(handler.headers)
             headers["content-type"] = "application/json"
             headers["accept"] = "text/event-stream"
@@ -2688,6 +2719,16 @@ class PiModelForwarder:
             headers["authorization"] = "Bearer " + access_token
             headers["chatgpt-account-id"] = account_id
             headers["originator"] = "codex_cli_rs"
+        elif self.is_codex:
+            headers = {"content-type": "application/json",
+                       "accept": "text/event-stream"}
+            api_key = os.environ.get(str(self.api_key_env)) if self.api_key_env else None
+            if not api_key:
+                handler._send_json(401, {
+                    "error": {"message": "missing upstream API key",
+                              "type": "authentication_error"}})
+                return
+            headers["authorization"] = "Bearer " + api_key
         else:
             headers = {"content-type": "application/json",
                        "accept": handler.headers.get("accept", "text/event-stream, application/json")}
@@ -2704,7 +2745,7 @@ class PiModelForwarder:
                                        headers=headers) as response:
                         content_type = response.headers.get("content-type", "")
                         if (
-                            self.is_codex
+                            self.uses_codex_oauth
                             and response.status_code == 401
                             and self._codex_auth is not None
                             and attempt == 1

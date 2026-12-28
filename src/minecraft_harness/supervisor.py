@@ -1766,7 +1766,7 @@ class Supervisor:
                                          MODEL_FORWARDER_CONTAINER_SOCKET)
             allowed_path = (
                 MODEL_FORWARDER_CODEX_PATH
-                if self.config["model"].get("kind") == "codex_responses"
+                if self.config["model"].get("kind") in {"codex_responses", "openai_responses"}
                 else MODEL_FORWARDER_ALLOWED_PATH
             )
             manifest['model_forwarder'] = {

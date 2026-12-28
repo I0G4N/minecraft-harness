@@ -301,7 +301,11 @@ def _prepare(
         runtime_label="codex-observer",
     )
     proxy_v1_url = proxy.start()
-    proxy_base = proxy_v1_url.rsplit("/v1", 1)[0] + "/backend-api/codex"
+    proxy_base = (
+        proxy_v1_url
+        if str(spec.pi_model.get("kind") or "") == "openai_responses"
+        else proxy_v1_url.rsplit("/v1", 1)[0] + "/backend-api/codex"
+    )
 
     ipc_sock = make_pi_ipc_socket_path("obs", fallback_dir=spec.state_root)
     bridge = PiObserverBridge(
@@ -630,6 +634,31 @@ async def _run_prepared(
     )
     app_restarts = 0
 
+    async def _close_thread(tid: str | None) -> None:
+        if not tid or app.is_closed:
+            return
+        try:
+            await app.request("thread/unsubscribe", {"threadId": tid}, timeout_s=5.0)
+        except Exception:
+            pass
+
+    async def _teardown_app_between_reviews() -> None:
+        nonlocal current_thread_id
+        tid = current_thread_id
+        await _close_thread(tid)
+        current_thread_id = None
+        state["pi_pid"] = None
+        app_ref["app"] = None
+        await app.stop()
+        apply_codex_state_retention(
+            prepared.codex_home,
+            max_bytes=prepared.spec.pi_session_max_bytes,
+            active_thread_id=None,
+            is_observer=True,
+            event_fn=prepared.append_event,
+            alerted_thresholds=alerted_state_thresholds,
+        )
+
     async def _start_thread() -> str:
         res = await app.request(
             "thread/start",
@@ -918,10 +947,75 @@ async def _run_prepared(
         failures = 0
 
         async def _ensure_thread_for_review() -> tuple[bool, dict[str, Any] | None]:
-            nonlocal current_thread_id, failures
+            nonlocal app, current_thread_id, failures
+            if prepared.spec.fresh_session_per_review and not app.is_closed:
+                await _teardown_app_between_reviews()
             for _attempt in range(max_failures + 1):
                 if stop_event.is_set():
                     return False, None
+                if prepared.spec.fresh_session_per_review:
+                    if app.is_closed:
+                        app = _make_app()
+                        app_ref["app"] = app
+                        try:
+                            await app.start()
+                        except Exception as exc:
+                            state["pi_pid"] = None
+                            app_ref["app"] = None
+                            await app.stop()
+                            failures += 1
+                            prepared.append_event("observer_review_session_reset_failed", {
+                                "runtime": "codex-observer",
+                                "review": int(state["reviews"]) + 1,
+                                "error": type(exc).__name__,
+                            })
+                            if prepared.proxy.fatal_upstream_error or failures > max_failures:
+                                return False, {
+                                    "agent_id": prepared.spec.agent_id,
+                                    "status": "infra_failed",
+                                    "reason": "codex_observer_thread_start_failed",
+                                    "error": type(exc).__name__,
+                                    "turns": state["turns"],
+                                    "reviews": state["reviews"],
+                                    "reports": state["reports"],
+                                    "runtime": "codex-observer",
+                                }
+                            delay = min(retry_max, retry_base * (2 ** min(failures - 1, 6)))
+                            try:
+                                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                            except asyncio.TimeoutError:
+                                pass
+                            continue
+                    try:
+                        current_thread_id = await _start_thread()
+                        return True, None
+                    except Exception as exc:
+                        state["pi_pid"] = None
+                        app_ref["app"] = None
+                        await app.stop()
+                        failures += 1
+                        prepared.append_event("observer_review_session_reset_failed", {
+                            "runtime": "codex-observer",
+                            "review": int(state["reviews"]) + 1,
+                            "error": type(exc).__name__,
+                        })
+                        if prepared.proxy.fatal_upstream_error or failures > max_failures:
+                            return False, {
+                                "agent_id": prepared.spec.agent_id,
+                                "status": "infra_failed",
+                                "reason": "codex_observer_thread_start_failed",
+                                "error": type(exc).__name__,
+                                "turns": state["turns"],
+                                "reviews": state["reviews"],
+                                "reports": state["reports"],
+                                "runtime": "codex-observer",
+                            }
+                        delay = min(retry_max, retry_base * (2 ** min(failures - 1, 6)))
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
                 if app.is_closed:
                     new_tid, restart_err = await _restart_app(current_thread_id, "closed_before_review")
                     if restart_err is not None:
@@ -931,6 +1025,7 @@ async def _run_prepared(
                     current_thread_id = new_tid
                     return True, None
                 try:
+                    await _close_thread(current_thread_id)
                     current_thread_id = await _start_thread()
                     return True, None
                 except Exception as exc:
@@ -1186,6 +1281,14 @@ async def _run_prepared(
 
             state["pending_new_events"] = 0
             state["reviews"] = int(state.get("reviews", 0)) + 1
+            try:
+                _save_cursors(prepared.cursor_path, int(state["event_cursor"]), int(state["read_cursor"]))
+            except Exception:
+                pass
+            if (prepared.spec.fresh_session_per_review
+                    and not stop_event.is_set()
+                    and state["reviews"] < prepared.spec.max_reviews):
+                await _teardown_app_between_reviews()
 
         return_value["turns"] = state["turns"]
         return_value["reviews"] = state["reviews"]

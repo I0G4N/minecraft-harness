@@ -1418,6 +1418,329 @@ for raw in sys.stdin:
         self.assertIsNotNone(codex_runner._write_private_atomic)
         self.assertIsNotNone(codex_observer_runner.apply_codex_state_retention)
 
+    def test_openai_responses_config_validation(self) -> None:
+        from minecraft_harness.config import load_config
+
+        root = Path(__file__).resolve().parents[1]
+        cfg_path = root / "configs" / "minecraft-paper-codex-deepseek-v41-flash.yaml"
+        cfg = load_config(cfg_path)
+        self.assertEqual(cfg["model"]["kind"], "openai_responses")
+        self.assertEqual(cfg["model"]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(cfg["model"]["api_key_env"], "ZHIZENGZENG_API_KEY")
+        self.assertEqual(cfg["model"]["base_url"], "https://api.zhizengzeng.com/v1")
+        self.assertEqual(cfg["model"]["reasoning_effort"], "medium")
+        self.assertEqual(cfg["runtime"]["codex_auto_compact_token_limit"], 280000)
+        self.assertEqual(cfg["observer"]["model"]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(cfg["observer"]["model"]["reasoning_effort"], "low")
+        self.assertTrue(cfg["observer"]["fresh_session_per_review"])
+
+        import copy
+        import yaml
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_no_key = copy.deepcopy(raw)
+            bad_no_key["model"].pop("api_key_env", None)
+            p1 = Path(tmp) / "no_key.yaml"
+            p1.write_text(yaml.safe_dump(bad_no_key), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "api_key_env"):
+                load_config(p1)
+
+            bad_no_url = copy.deepcopy(raw)
+            bad_no_url["model"].pop("base_url", None)
+            p2 = Path(tmp) / "no_url.yaml"
+            p2.write_text(yaml.safe_dump(bad_no_url), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "base_url"):
+                load_config(p2)
+
+    def test_openai_responses_proxy_and_forwarder_relay(self) -> None:
+        import httpx
+        from unittest.mock import patch
+        from minecraft_harness.pi_model_proxy import PiModelForwarder, PiModelProxy
+
+        captured_reqs: list[httpx.Request] = []
+        sse_body = (
+            b"id:1\n"
+            b"event:response.created\n"
+            b":HTTP_STATUS/200\n"
+            b'data:{"type":"response.created","response":{"id":"r1","model":"deepseek-v4.1-flash","status":"in_progress","output":[]}}\n\n'
+            b"event:response.output_item.done\n"
+            b'data:{"type":"response.output_item.done","item":{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"text(1+1)"}}\n\n'
+            b"event:response.completed\n"
+            b'data:{"type":"response.completed","response":{"id":"r1","model":"deepseek-v4.1-flash","status":"completed","output":[{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"text(1+1)"}],"usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135,"input_tokens_details":{"cached_tokens":64},"output_tokens_details":{"reasoning_tokens":5}}}}\n\n'
+        )
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured_reqs.append(request)
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/octet-stream"},
+                content=sse_body,
+            )
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        purposes: list[str] = []
+
+        class _FakeRpc:
+            def call_sync(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                params = params or {}
+                if method == "budget.wait_admission":
+                    return {"admitted": True}
+                if method == "budget.validate_request":
+                    return {"ok": True}
+                if method == "budget.reserve":
+                    purposes.append(str(params.get("purpose")))
+                    return f"res-{len(purposes)}"
+                if method == "budget.settle":
+                    return {"ok": True}
+                if method == "recorder.append":
+                    events.append((str(params.get("kind")), dict(params.get("payload") or {})))
+                    return {"seq": len(events)}
+                if method == "recorder.put_artifact":
+                    return {"sha256": "c" * 64, "bytes": len(str(params.get("text", "")))}
+                return {}
+
+        model_cfg = {
+            "kind": "openai_responses",
+            "base_url": "https://api.zhizengzeng.com/v1",
+            "model": "deepseek-v4.1-flash",
+            "api_key_env": "TEST_OPENAI_RESP_KEY",
+            "max_response_bytes": 16 * 1024 * 1024,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "fwd.sock"
+            fwd_token = "f" * 24
+            client_key = "c" * 24
+            with patch.dict(os.environ, {"TEST_OPENAI_RESP_KEY": "sk-test-secret-123"}, clear=False):
+                forwarder = PiModelForwarder(
+                    model_cfg,
+                    socket_path=sock_path,
+                    token=fwd_token,
+                    transport=httpx.MockTransport(_handler),
+                )
+                forwarder.start()
+                proxy_cfg = {**model_cfg, "model_forwarder_socket": str(sock_path)}
+                proxy = PiModelProxy(
+                    proxy_cfg,
+                    _FakeRpc(),
+                    agent_id="player1",
+                    role="player",
+                    purpose="agent_decision",
+                    socket_path=None,
+                    client_api_key=client_key,
+                    forwarder_token=fwd_token,
+                    runtime_label="codex",
+                )
+                self.assertIsNone(proxy._codex_auth)
+                self.assertIsNone(forwarder._codex_auth)
+                self.assertEqual(forwarder.upstream_url, "https://api.zhizengzeng.com/v1/responses")
+                proxy_v1_url = proxy.start()
+                try:
+                    with httpx.Client(trust_env=False, timeout=10.0) as client:
+                        resp = client.post(
+                            proxy_v1_url + "/responses",
+                            json={"model": "deepseek-v4.1-flash", "input": [], "stream": True},
+                            headers={
+                                "Authorization": f"Bearer {client_key}",
+                                "x-codex-turn-metadata": json.dumps({"request_kind": "compaction"}),
+                            },
+                        )
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn(b"response.completed", resp.content)
+                    self.assertEqual(len(captured_reqs), 1)
+                    up_req = captured_reqs[0]
+                    self.assertEqual(str(up_req.url), "https://api.zhizengzeng.com/v1/responses")
+                    self.assertEqual(up_req.headers.get("authorization"), "Bearer sk-test-secret-123")
+                    self.assertIsNone(up_req.headers.get("chatgpt-account-id"))
+                    self.assertIsNone(up_req.headers.get("originator"))
+                    self.assertEqual(purposes, ["context_compaction"])
+                    resp_events = [p for k, p in events if k == "model_response"]
+                    self.assertEqual(len(resp_events), 1)
+                    self.assertEqual(resp_events[0]["usage"]["input_tokens"], 120)
+                    self.assertEqual(resp_events[0]["usage"]["input_tokens_details"]["cached_tokens"], 64)
+                    self.assertEqual(resp_events[0]["usage"]["output_tokens_details"]["reasoning_tokens"], 5)
+                    self.assertEqual(resp_events[0]["purpose"], "compaction")
+                finally:
+                    proxy.stop()
+                    forwarder.stop()
+
+    def test_prepare_codex_home_clones_sol_metadata_for_custom_model(self) -> None:
+        from minecraft_harness.codex_runner import prepare_codex_home
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "models_cache.json"
+            src.write_text(json.dumps({
+                "models": [{
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "context_window": 500000,
+                    "max_context_window": 872000,
+                    "effective_context_window_percent": 95,
+                    "tool_mode": "code_mode_only",
+                    "shell_type": "unified_exec",
+                    "apply_patch_tool_type": "freeform",
+                    "truncation_policy": {"mode": "tokens", "limit": 10000},
+                    "model_messages": {
+                        "instructions_template": "keep me",
+                        "persistent_instructions": "strip me",
+                    },
+                }]
+            }), encoding="utf-8")
+            codex_home = prepare_codex_home(
+                tmp_path / "state",
+                models_cache_src=src,
+                model_id="deepseek-v4.1-flash",
+                effort="medium",
+                proxy_base_url="http://127.0.0.1:9999/v1",
+                auto_compact_token_limit=280000,
+                strip_persistent_instructions=True,
+            )
+            staged = json.loads((codex_home / "models_cache.json").read_text(encoding="utf-8"))
+            cloned = next((m for m in staged["models"] if m["slug"] == "deepseek-v4.1-flash"), None)
+            self.assertIsNotNone(cloned)
+            self.assertEqual(cloned["display_name"], "deepseek-v4.1-flash")
+            self.assertEqual(cloned["context_window"], 500000)
+            self.assertEqual(cloned["max_context_window"], 872000)
+            self.assertEqual(cloned["effective_context_window_percent"], 95)
+            self.assertEqual(cloned["tool_mode"], "code_mode_only")
+            self.assertEqual(cloned["shell_type"], "unified_exec")
+            self.assertEqual(cloned["apply_patch_tool_type"], "freeform")
+            self.assertEqual(cloned["truncation_policy"], {"mode": "tokens", "limit": 10000})
+            self.assertNotIn("persistent_instructions", cloned["model_messages"])
+            self.assertEqual(cloned["model_messages"]["instructions_template"], "keep me")
+
+    def test_codex_observer_fresh_session_tears_down_between_reviews(self) -> None:
+        import asyncio
+        import threading
+        from minecraft_harness import codex_observer_runner
+        from minecraft_harness.pi_runner import PiEnvironment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trace_log = tmp_path / "trace.jsonl"
+            obs_bin = tmp_path / "fake_obs_fresh.py"
+            obs_bin.write_text(
+                f"""#!{sys.executable}
+import json, os, sys
+TRACE = {str(trace_log)!r}
+def log(entry):
+    with open(TRACE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"pid": os.getpid(), **entry}}) + "\\n")
+log({{"event": "spawn"}})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"userAgent": "fake"}}}}) + "\\n")
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": f"th-{{os.getpid()}}"}}}}}}) + "\\n")
+    elif method == "thread/unsubscribe":
+        log({{"event": "unsubscribe", "thread_id": (msg.get("params") or {{}}).get("threadId")}})
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": f"t-{{os.getpid()}}"}}}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"item": {{"id": "rep", "type": "mcpToolCall", "tool": "observer_report", "result": {{"isError": False, "content": [{{"type": "text", "text": "ok"}}]}}}}}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": f"t-{{os.getpid()}}", "status": "completed"}}}}}}) + "\\n")
+    elif mid is not None:
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+    sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            os.chmod(obs_bin, 0o755)
+            pkg = tmp_path / "pkg"
+            (pkg / "bin").mkdir(parents=True)
+            os.symlink(obs_bin, pkg / "bin" / "codex")
+            cache = tmp_path / "models_cache.json"
+            cache.write_text(json.dumps({"models": [{"slug": "gpt-6.2-sol", "tool_mode": "code_mode_only"}]}), encoding="utf-8")
+            ref_root = tmp_path / "ref"
+            ref_root.mkdir()
+            obs_state = tmp_path / "obs_state"
+            obs_ws = tmp_path / "obs_ws"
+            obs_spec = tmp_path / "obs_spec.json"
+            obs_spec.write_text(json.dumps({
+                "run_id": "r-fresh",
+                "agent_id": "observer",
+                "role": "observer",
+                "state_root": str(obs_state),
+                "workspace_root": str(obs_ws),
+                "reference_root": str(ref_root),
+                "codex_package_dir": str(pkg),
+                "codex_models_cache": str(cache),
+                "pi_model": {
+                    "kind": "openai_responses",
+                    "model": "deepseek-v4.1-flash",
+                    "base_url": "https://api.zhizengzeng.com/v1",
+                    "api_key_env": "ZHIZENGZENG_API_KEY",
+                },
+                "observer": {
+                    "max_reviews": 2,
+                    "max_review_tool_calls": 5,
+                    "interval_s": 0.5,
+                    "fresh_session_per_review": True,
+                },
+                "agent_config": {"agent_id": "observer", "profile": "paper_aligned"},
+            }), encoding="utf-8")
+            obs_events: list[tuple[str, dict[str, Any]]] = []
+            obs_finished: list[dict[str, Any]] = []
+
+            class _FakeObsRpc:
+                def call_sync(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                    params = params or {}
+                    if method == "recorder.append":
+                        obs_events.append((str(params.get("kind")), dict(params.get("payload") or {})))
+                        return {"seq": len(obs_events)}
+                    if method == "recorder.put_artifact":
+                        return {"sha256": "d" * 64, "bytes": len(str(params.get("text", "")))}
+                    if method == "pi.budget.snapshot":
+                        return {"self": {"used_bytes": 0, "limit_bytes": 1000000}, "limits": {"per_agent_bytes": 1000000}}
+                    if method == "pi.budget.take":
+                        return {"allowed": True, "used_bytes": int(params.get("bytes", 0)), "limit_bytes": 1000000}
+                    return {}
+
+                async def call(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+                    if method == "runner.finished":
+                        obs_finished.append(dict(params or {}))
+                        return {"ok": True}
+                    if method == "budget.stop_requested":
+                        return False
+                    if method == "observer.peek_updates":
+                        return {"new_events_count": 3}
+                    return self.call_sync(method, params)
+
+            obs_env = PiEnvironment(
+                socket_path=tmp_path / "obs_rpc.sock",
+                token="o" * 24,
+                agent_id="observer",
+                role="observer",
+                spec_path=obs_spec,
+                run_id="r-fresh",
+            )
+            obs_prepared = codex_observer_runner._prepare(obs_env, _FakeObsRpc())
+            try:
+                rc = asyncio.run(codex_observer_runner._run_prepared(obs_prepared, threading.Event(), sys.stderr))
+                self.assertEqual(rc, 0)
+                trace = [json.loads(line) for line in trace_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                spawn_pids = [row["pid"] for row in trace if row["event"] == "spawn"]
+                unsubs = [row for row in trace if row["event"] == "unsubscribe"]
+                self.assertEqual(len(spawn_pids), 2)
+                self.assertNotEqual(spawn_pids[0], spawn_pids[1])
+                self.assertGreaterEqual(len(unsubs), 1)
+                self.assertTrue(any(k == "observer_review_session_reset" for k, _ in obs_events))
+                self.assertFalse(any(k == "codex_app_restarted" for k, _ in obs_events))
+                self.assertEqual(len(obs_finished), 1)
+                fin = obs_finished[0]["result"]
+                self.assertEqual(fin["reviews"], 2)
+                self.assertEqual(fin["reports"], 2)
+                self.assertEqual(fin["status"], "turns_exhausted")
+            finally:
+                obs_prepared.proxy.stop()
+                obs_prepared.bridge.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
