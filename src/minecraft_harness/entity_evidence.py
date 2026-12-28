@@ -25,6 +25,17 @@ def _is_main_island_chunk(chunk_x: int, chunk_z: int) -> bool:
             and _MAIN_ISLAND_MIN_CHUNK <= chunk_z <= _MAIN_ISLAND_MAX_CHUNK)
 
 
+def _region_overlaps_main_island(region_x: int | None, region_z: int | None) -> bool:
+    if region_x is None or region_z is None:
+        return True
+    min_cx = region_x * 32
+    max_cx = min_cx + 31
+    min_cz = region_z * 32
+    max_cz = min_cz + 31
+    return (min_cx <= _MAIN_ISLAND_MAX_CHUNK and max_cx >= _MAIN_ISLAND_MIN_CHUNK
+            and min_cz <= _MAIN_ISLAND_MAX_CHUNK and max_cz >= _MAIN_ISLAND_MIN_CHUNK)
+
+
 def end_crystal_summary(world_dir: str | Path) -> dict:
     world = Path(world_dir)
     candidates = [world / "DIM1" / "entities"]
@@ -41,6 +52,8 @@ def end_crystal_summary(world_dir: str | Path) -> dict:
     corrupt_chunks = 0
     main_island_chunks = 0
     region_errors = 0
+    main_island_region_errors = 0
+    main_island_corrupt_chunks = 0
     errors = []
 
     def note_error(message: str) -> None:
@@ -49,18 +62,33 @@ def end_crystal_summary(world_dir: str | Path) -> dict:
 
     for directory in existing:
         for path in sorted(directory.glob("*.mca")):
-            if path.is_symlink():
-                region_errors += 1
-                note_error(f"{path.name}: entity region is a symlink")
-                continue
             match = _REGION_NAME.fullmatch(path.name)
             region_x = int(match.group(1)) if match else None
             region_z = int(match.group(2)) if match else None
+            overlaps_main = _region_overlaps_main_island(region_x, region_z)
+            if path.is_symlink():
+                region_errors += 1
+                if overlaps_main:
+                    main_island_region_errors += 1
+                note_error(f"{path.name}: entity region is a symlink")
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError as exc:
+                region_errors += 1
+                if overlaps_main:
+                    main_island_region_errors += 1
+                note_error(f"{path.name}: {exc}")
+                continue
+            if size == 0:
+                continue
             region = None
             try:
                 region = _Region(path)
             except (OSError, ValueError, EOFError) as exc:
                 region_errors += 1
+                if overlaps_main:
+                    main_island_region_errors += 1
                 note_error(f"{path.name}: {exc}")
                 continue
             try:
@@ -77,6 +105,9 @@ def end_crystal_summary(world_dir: str | Path) -> dict:
                             document = parser.value(10)
                         except (OSError, ValueError, EOFError) as exc:
                             corrupt_chunks += 1
+                            if (region_x is None or region_z is None
+                                    or _is_main_island_chunk(region_x * 32 + local_x, region_z * 32 + local_z)):
+                                main_island_corrupt_chunks += 1
                             note_error(f"{path.name}[{local_x},{local_z}]: {exc}")
                             continue
                         chunks += 1
@@ -110,7 +141,9 @@ def end_crystal_summary(world_dir: str | Path) -> dict:
                         region.close()
                     except Exception:
                         pass
-    main_island_complete = main_island_chunks > 0 and region_errors == 0 and corrupt_chunks == 0
+    main_island_complete = (main_island_chunks > 0
+                            and main_island_region_errors == 0
+                            and main_island_corrupt_chunks == 0)
     if chunks == 0:
         return {"available": False, "count": None, "positions": [], "errors": errors,
                 "chunks_read": 0, "corrupt_chunks": corrupt_chunks,

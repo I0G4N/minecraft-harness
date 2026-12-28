@@ -19,7 +19,27 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from .entity_evidence import _is_main_island_chunk, _region_overlaps_main_island
 from .evaluation.collector import artifact_bytes
+
+_REGION_ERROR_RE = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca(?:\[(\d+),(\d+)\])?:")
+
+
+def _errors_affect_main_island(errors) -> bool:
+    if not errors:
+        return False
+    for err in errors:
+        match = _REGION_ERROR_RE.match(str(err).strip())
+        if not match:
+            return True
+        rx, rz = int(match.group(1)), int(match.group(2))
+        if match.group(3) is not None and match.group(4) is not None:
+            lx, lz = int(match.group(3)), int(match.group(4))
+            if _is_main_island_chunk(rx * 32 + lx, rz * 32 + lz):
+                return True
+        elif _region_overlaps_main_island(rx, rz):
+            return True
+    return False
 
 SCHEMA_VERSION = 1
 MAX_SERIES = 4000
@@ -733,12 +753,24 @@ def build_figures(run_dir, *, max_series=MAX_SERIES):
 
         valid_server_zero = []
         for item in server_crystals_pre:
-            if item.get("count") != 0 or item.get("_unix_t") is None or item.get("errors"):
+            if item.get("count") != 0 or item.get("_unix_t") is None:
+                continue
+            errors = item.get("errors") or []
+            if _errors_affect_main_island(errors):
                 continue
             mic = item.get("main_island_complete")
+            after_positive = (
+                earliest_positive_key is not None
+                and (item["_unix_t"], item.get("event_seq") or 0) > earliest_positive_key
+            )
             if mic is True:
                 valid_server_zero.append(item)
-            elif mic is None and earliest_positive_key is not None and (item["_unix_t"], item.get("event_seq") or 0) > earliest_positive_key:
+            elif (mic is False and errors
+                  and isinstance(item.get("main_island_chunks"), int)
+                  and item["main_island_chunks"] > 0
+                  and after_positive):
+                valid_server_zero.append(item)
+            elif mic is None and not errors and after_positive:
                 valid_server_zero.append(item)
         if valid_server_zero:
             first = min(valid_server_zero, key=lambda item: (item["_unix_t"], item.get("event_seq") or 0))

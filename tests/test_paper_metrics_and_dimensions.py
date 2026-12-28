@@ -197,6 +197,37 @@ class EndCrystalEvidenceTests(unittest.TestCase):
         self.assertTrue(summary["pillars_scanned"])
         self.assertEqual(summary["errors"], [])
 
+    def test_empty_outer_island_region_is_ignored_cleanly(self):
+        entities_dir = self.world / "DIM1" / "entities"
+        _write_mca(entities_dir, 0, 0, {(0, 0): _entity_chunk_nbt(0, 0, [])})
+        (entities_dir / "r.-2.2.mca").write_bytes(b"")
+        summary = end_crystal_summary(self.world)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["count"], 0)
+        self.assertEqual(summary["errors"], [])
+        self.assertTrue(summary["main_island_complete"])
+        self.assertTrue(summary["pillars_scanned"])
+
+    def test_corrupt_outer_island_region_keeps_main_island_complete(self):
+        entities_dir = self.world / "DIM1" / "entities"
+        _write_mca(entities_dir, 0, 0, {(0, 0): _entity_chunk_nbt(0, 0, [])})
+        (entities_dir / "r.-2.2.mca").write_bytes(b"corrupt")
+        summary = end_crystal_summary(self.world)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["count"], 0)
+        self.assertTrue(any(e.startswith("r.-2.2.mca:") for e in summary["errors"]))
+        self.assertTrue(summary["main_island_complete"])
+
+    def test_corrupt_main_island_region_marks_incomplete(self):
+        entities_dir = self.world / "DIM1" / "entities"
+        _write_mca(entities_dir, 0, 0, {(0, 0): _entity_chunk_nbt(0, 0, [])})
+        (entities_dir / "r.-1.0.mca").write_bytes(b"corrupt")
+        summary = end_crystal_summary(self.world)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["count"], 0)
+        self.assertTrue(any(e.startswith("r.-1.0.mca:") for e in summary["errors"]))
+        self.assertFalse(summary["main_island_complete"])
+
 
 class FiguresMilestonesAndPreWinTests(unittest.TestCase):
     def setUp(self):
@@ -395,6 +426,80 @@ class FiguresMilestonesAndPreWinTests(unittest.TestCase):
         figs = build_figures(self.run)
         stages = {stage["key"]: stage for stage in figs["stages"]}
         self.assertNotEqual(stages["ten_crystals"]["state"], "reached")
+
+    def test_ten_crystals_accepts_historical_zero_with_outer_island_error_only(self):
+        pos_snap = self.add_artifact({
+            "kind": "world_snapshot",
+            "end_crystals": {
+                "available": True, "count": 9, "positions": [[42.5, 90.0, 0.5]],
+                "errors": ["r.-2.2.mca: region file size is out of bounds: /world/DIM1/entities/r.-2.2.mca"],
+                "main_island_chunks": 32, "main_island_complete": False,
+            },
+            "files": {},
+        })
+        zero_snap = self.add_artifact({
+            "kind": "world_snapshot",
+            "end_crystals": {
+                "available": True, "count": 0, "positions": [],
+                "errors": ["r.-2.2.mca: region file size is out of bounds: /world/DIM1/entities/r.-2.2.mca"],
+                "main_island_chunks": 31, "main_island_complete": False,
+            },
+            "files": {},
+        })
+        self.make_ledger([
+            {"event_seq": 1, "kind": "execution_accepted", "actor_id": "janesick", "received_at": self.stamp(0),
+             "payload": {"record": {"execution_id": "e1", "agent_id": "janesick", "started_at": self.stamp(0)}}},
+            {"event_seq": 2, "kind": "server_world_snapshot", "actor_id": "server_collector", "received_at": self.stamp(10),
+             "payload": {"artifact_sha256": pos_snap}},
+            {"event_seq": 3, "kind": "server_world_snapshot", "actor_id": "server_collector", "received_at": self.stamp(40),
+             "payload": {"artifact_sha256": zero_snap}},
+        ], status="running")
+        figs = build_figures(self.run)
+        stages = {stage["key"]: stage for stage in figs["stages"]}
+        self.assertEqual(stages["ten_crystals"]["state"], "reached")
+        self.assertAlmostEqual(stages["ten_crystals"]["t"], 40.0, places=2)
+        self.assertEqual(stages["ten_crystals"]["source"], "server_save:end_crystals")
+
+    def test_ten_crystals_rejects_historical_zero_with_main_island_error(self):
+        for err in (
+            "r.-1.0.mca: region file size is out of bounds: /world/DIM1/entities/r.-1.0.mca",
+            "r.0.0.mca[0,0]: corrupt chunk",
+        ):
+            with self.subTest(err=err):
+                run_dir = Path(self.temp.name) / f"run_{hashlib.sha256(err.encode()).hexdigest()[:8]}"
+                (run_dir / "artifacts").mkdir(parents=True)
+                orig_run = self.run
+                self.run = run_dir
+                try:
+                    pos_snap = self.add_artifact({
+                        "kind": "world_snapshot",
+                        "end_crystals": {
+                            "available": True, "count": 9, "positions": [[42.5, 90.0, 0.5]],
+                            "errors": [err], "main_island_chunks": 32, "main_island_complete": False,
+                        },
+                        "files": {},
+                    })
+                    zero_snap = self.add_artifact({
+                        "kind": "world_snapshot",
+                        "end_crystals": {
+                            "available": True, "count": 0, "positions": [],
+                            "errors": [err], "main_island_chunks": 31, "main_island_complete": False,
+                        },
+                        "files": {},
+                    })
+                    self.make_ledger([
+                        {"event_seq": 1, "kind": "execution_accepted", "actor_id": "janesick", "received_at": self.stamp(0),
+                         "payload": {"record": {"execution_id": "e1", "agent_id": "janesick", "started_at": self.stamp(0)}}},
+                        {"event_seq": 2, "kind": "server_world_snapshot", "actor_id": "server_collector", "received_at": self.stamp(10),
+                         "payload": {"artifact_sha256": pos_snap}},
+                        {"event_seq": 3, "kind": "server_world_snapshot", "actor_id": "server_collector", "received_at": self.stamp(40),
+                         "payload": {"artifact_sha256": zero_snap}},
+                    ], status="running")
+                    figs = build_figures(self.run)
+                    stages = {stage["key"]: stage for stage in figs["stages"]}
+                    self.assertNotEqual(stages["ten_crystals"]["state"], "reached")
+                finally:
+                    self.run = orig_run
 
     def test_totals_computed_before_max_series_truncation_and_cache_respects_status_change(self):
         seg = self.add_artifact({
