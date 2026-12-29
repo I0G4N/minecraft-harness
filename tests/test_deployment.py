@@ -355,7 +355,7 @@ class PaperScaleOverrideTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = render_config(
-                ROOT / "configs" / "minecraft-paper-runner-20261022.yaml",
+                ROOT / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml",
                 8, "paper8-test", mode="paper", allow_paper_scale=True,
                 server_data_dir=root / "data",
                 config_path=root / "config.yaml",

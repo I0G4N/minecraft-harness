@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 
-_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "paper_lifecycle_soak.py"
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "validation" / "paper_lifecycle_soak.py"
 _spec = importlib.util.spec_from_file_location("paper_lifecycle_fixture", _SCRIPT)
 _fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_fixture)

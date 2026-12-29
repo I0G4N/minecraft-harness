@@ -56,7 +56,7 @@ asyncio.run(main())
 
 class RunnerSupervisorIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_process_mode_runs_agents_in_independent_os_processes(self):
-        config = load_config(REPO / "configs" / "offline-smoke.yaml")
+        config = load_config(REPO / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "process"
         config["agents"]["count"] = 2
         config["agents"]["ids"] = ["player1", "player2"]
@@ -110,7 +110,7 @@ class RunnerSupervisorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_process_mode_runs_the_observer_as_a_fifth_runner(self):
-        config = load_config(REPO / "configs" / "offline-smoke.yaml")
+        config = load_config(REPO / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "process"
         config["agents"]["count"] = 1
         config["agents"]["ids"] = ["player1"]
@@ -134,7 +134,7 @@ class RunnerSupervisorIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_process_mode_pause_gate_freezes_runner_model_calls(self):
-        config = load_config(REPO / "configs" / "offline-smoke.yaml")
+        config = load_config(REPO / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "process"
         config["agents"]["count"] = 1
         config["agents"]["ids"] = ["player1"]
@@ -486,7 +486,7 @@ CONTAINER_TESTS = os.environ.get("HARNESS_CONTAINER_TESTS") == "1"
 @unittest.skipUnless(CONTAINER_TESTS, "set HARNESS_CONTAINER_TESTS=1 with Docker socket and host paths mounted")
 class ContainerRunnerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_container_runners_complete_a_fake_run_and_are_removed(self):
-        config = load_config(REPO / "configs" / "offline-smoke.yaml")
+        config = load_config(REPO / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "container"
         config["agents"]["count"] = 2
         config["agents"]["ids"] = ["player1", "player2"]
@@ -529,7 +529,7 @@ class ContainerRunnerIntegrationTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(CONTAINER_TESTS, "set HARNESS_CONTAINER_TESTS=1 with Docker socket and host paths mounted")
 class ContainerObserverIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_observer_and_player_run_as_separate_containers(self):
-        config = load_config(REPO / "configs" / "offline-smoke.yaml")
+        config = load_config(REPO / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "container"
         config["agents"]["count"] = 1
         config["agents"]["ids"] = ["player1"]
@@ -571,7 +571,7 @@ class ContainerObserverIntegrationTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(CONTAINER_TESTS, "set HARNESS_CONTAINER_TESTS=1 with Docker socket and host paths mounted")
 class ContainerRunnerIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_container_mounts_are_isolated_and_one_kill_restarts_only_victim(self):
-        config = load_config(REPO / "configs" / "offline-smoke.yaml")
+        config = load_config(REPO / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "container"
         config["agents"]["count"] = 2
         config["agents"]["ids"] = ["player1", "player2"]

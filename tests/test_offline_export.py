@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_SCRIPT_PATH = _REPO_ROOT / "scripts" / "export_offline_dashboard.py"
+_SCRIPT_PATH = _REPO_ROOT / "scripts" / "tools" / "export_offline_dashboard.py"
 _SPEC = importlib.util.spec_from_file_location("export_offline_dashboard", _SCRIPT_PATH)
 assert _SPEC and _SPEC.loader
 _EXP = importlib.util.module_from_spec(_SPEC)

@@ -36,7 +36,7 @@ LOG="${PAPER_LOG:-$DEST/mc-logs/four-agent-paper-container-next.log}"
 BACKUP_DIR="${PAPER_BACKUP_DIR:-$DEST/server-data-backups}"
 mkdir -p "$RUN_DIR" "$(dirname "$LOG")" "$BACKUP_DIR"
 cd "$H"
-CONFIG="${PAPER_CONFIG:-configs/minecraft-paper-runner-20261022.yaml}"
+CONFIG="${PAPER_CONFIG:-configs/paper/minecraft-paper-runner-20261022.yaml}"
 case "$CONFIG" in
   /*) ;;
   *) CONFIG="$H/$CONFIG" ;;
@@ -748,7 +748,7 @@ start_container_supervisor() {
     echo "SUPERVISOR_DETACHED engine=podman log=$LOG"
     setsid env CONTAINER_ENGINE=podman PYTHONUNBUFFERED=1 \
       PYTHONPATH="$H/src${site_packages:+:$site_packages}" \
-      "$H/scripts/container_supervisor.sh" \
+      "$H/scripts/ops/container_supervisor.sh" \
       "$CONFIG" "$RUN_DIR" "$COMPOSE_FILE" "$STACK_PROJECT" \
       "${ENV_FILE:-}" "$LOG" "$DEST" "$H" "$PYTHON_BIN" </dev/null >/dev/null 2>&1 &
     local sup_pid=$!
@@ -759,7 +759,7 @@ start_container_supervisor() {
 
   local name="${PAPER_SUPERVISOR_CONTAINER_NAME:-${STACK_PROJECT}-supervisor}"
   [ -S /var/run/docker.sock ] || fail "docker socket unavailable for container supervisor"
-  [ -f "$H/scripts/container_supervisor.sh" ] || fail "missing $H/scripts/container_supervisor.sh"
+  [ -f "$H/scripts/ops/container_supervisor.sh" ] || fail "missing $H/scripts/ops/container_supervisor.sh"
   if "$CTR_BIN" inspect "$name" >/dev/null 2>&1; then
     fail "supervisor container already exists: $name (stop/remove it first)"
   fi
@@ -795,7 +795,7 @@ start_container_supervisor() {
     --user "$(id -u):$(id -g)" --group-add "$docker_gid" \
     "${mounts[@]}" --env-file "$temp_env" \
     --entrypoint /bin/bash "$image" \
-    "$H/scripts/container_supervisor.sh" \
+    "$H/scripts/ops/container_supervisor.sh" \
     "$CONFIG" "$RUN_DIR" "$COMPOSE_FILE" "$STACK_PROJECT" \
     "${ENV_FILE:-}" "$LOG" "$DEST" "$H" /usr/bin/python3 || rc=$?
   rm -f "$temp_env"

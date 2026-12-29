@@ -6,7 +6,6 @@ FROM ${BASE}
 USER root
 COPY bot_runtime/src /app/src
 COPY bot_runtime/test /app/test
-COPY bot_runtime/tests /app/tests
 COPY bot_runtime/package.json /app/package.json
 WORKDIR /app
 USER node

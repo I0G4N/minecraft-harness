@@ -6,15 +6,15 @@ They are preserved for audit traceability and should **not** be treated as
 current operational documentation or architecture contracts.
 
 For the current, maintained architecture, paper-alignment matrix, and operating
-instructions, see the living documents in the repository root:
+instructions, see the living documents indexed in [`docs/README.md`](../README.md):
 
 - [`README.md`](../../README.md) — Quickstart, CLI, Rootless Podman & Docker deployment, testing, and layout
-- [`PAPER_ALIGNMENT.md`](../../PAPER_ALIGNMENT.md) — Exact `arXiv:2610.22319v1` alignment, transparent engineering divergences, and explicitly paper-unspecified parameters
-- [`PI_METHOD_ALIGNMENT.md`](../../PI_METHOD_ALIGNMENT.md) — Pi coding-agent RPC runtime, security boundaries, Observer §2.1 parity, retention, and memory architecture
-- [`DASHBOARD.md`](../../DASHBOARD.md) — Local operator dashboard, 9 views, paper figures, and multi-dimension 3D world map
-- [`ARCHITECTURE_MULTIPROCESS.md`](../../ARCHITECTURE_MULTIPROCESS.md) & [`RUNNER_ARCH_CONTRACT.md`](../../RUNNER_ARCH_CONTRACT.md) — Supervisor / AF_UNIX ServiceHub / isolated runner contract
-- [`PERSISTENT_SUPERVISOR.md`](../../PERSISTENT_SUPERVISOR.md) — Detached Supervisor lifecycle (Docker & Rootless Podman / Slurm)
-- [`RESOURCE_PATHS.md`](../../RESOURCE_PATHS.md) — Data disk, venv, and run artifact paths
+- [`docs/architecture/PAPER_ALIGNMENT.md`](../architecture/PAPER_ALIGNMENT.md) — Exact `arXiv:2610.22319v1` alignment, transparent engineering divergences, and explicitly paper-unspecified parameters
+- [`docs/architecture/PI_METHOD_ALIGNMENT.md`](../architecture/PI_METHOD_ALIGNMENT.md) — Pi coding-agent RPC runtime, security boundaries, Observer §2.1 parity, retention, and memory architecture
+- [`docs/architecture/DASHBOARD.md`](../architecture/DASHBOARD.md) — Local operator dashboard, 9 views, paper figures, and multi-dimension 3D world map
+- [`docs/architecture/ARCHITECTURE_MULTIPROCESS.md`](../architecture/ARCHITECTURE_MULTIPROCESS.md) & [`docs/architecture/RUNNER_ARCH_CONTRACT.md`](../architecture/RUNNER_ARCH_CONTRACT.md) — Supervisor / AF_UNIX ServiceHub / isolated runner contract
+- [`docs/operations/PERSISTENT_SUPERVISOR.md`](../operations/PERSISTENT_SUPERVISOR.md) — Detached Supervisor lifecycle (Docker & Rootless Podman / Slurm)
+- [`docs/operations/RESOURCE_PATHS.md`](../operations/RESOURCE_PATHS.md) — Data disk, venv, and run artifact paths
 - [`infra/README.md`](../../infra/README.md) — Minecraft 1.20.4 Vanilla server, Compose topologies, and Rootless Podman stack
 
 ## Archived Snapshots
@@ -34,4 +34,6 @@ instructions, see the living documents in the repository root:
 | `SIX_AGENT_SMOKE_2026-10-23.md` | 6-agent scale smoke report (2026-10-23) |
 | `EIGHT_AGENT_PAPER_PERF_2026-10-23.md` | 8-agent scale performance check (2026-10-23) |
 | `P1_SOFT_RESET_REPORT_2026-10-25.md` | P1 in-process `softReset` implementation report (2026-10-25) |
+| `IMPLEMENTATION_STATUS.md` | Historical October 2026 implementation & validation status snapshot |
+| `LONG_RUN_VALIDATION.md` | Historical October 2026 long-run stability validation log |
 | `DSH_MC_AGENT_COMPARISON.md` | Historical design comparison with `dsh-mc-agent` |

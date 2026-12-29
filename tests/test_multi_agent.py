@@ -23,7 +23,7 @@ from minecraft_harness.supervisor import Supervisor
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_COMPOSE = ROOT / "infra" / "compose.paper.yaml"
-TEMPLATE_CONFIG = ROOT / "configs" / "minecraft-paper-runner-20261022.yaml"
+TEMPLATE_CONFIG = ROOT / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml"
 
 
 def _docker_compose_available():
@@ -410,7 +410,7 @@ class PrepareDeploymentCliTests(unittest.TestCase):
 
 class DynamicRunnerCountTests(unittest.IsolatedAsyncioTestCase):
     async def test_three_configured_agents_start_three_independent_runners(self):
-        config = load_config(ROOT / "configs" / "offline-smoke.yaml")
+        config = load_config(ROOT / "configs" / "smoke" / "offline-smoke.yaml")
         config["runtime"]["runner_mode"] = "process"
         config["agents"]["count"] = 3
         config["agents"]["ids"] = ["player1", "player2", "player3"]

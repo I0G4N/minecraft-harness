@@ -415,7 +415,7 @@ RPC requests retain their shorter deadline; heartbeat requests have an independe
 short lease-derived deadline and cannot wait behind a session's journal drain.
 
 The Python descriptor check is reproducible with
-`python -W always::ResourceWarning scripts/gateway_fd_check.py` from the harness
+`python -W always::ResourceWarning scripts/validation/gateway_fd_check.py` from the harness
 root. It performs 12 local start/close cycles and eight real Node SIGKILL/recovery
 cycles, without forcing garbage collection or filtering warnings, and writes
 `validation/gateway-fd.json`. Some complete Python test-suite runs have emitted
@@ -462,7 +462,7 @@ docker build --network=none -f infra/control.Dockerfile -t minecraft-harness-con
 docker build --network=none -f infra/launcher.Dockerfile -t minecraft-harness-launcher:research .
 cc -Wall -Wextra -Werror -shared -fPIC -O2 -o infra/.cache/sandbox.so infra/sandbox.c
 docker build --network=none -f infra/worker-sandbox.Dockerfile -t minecraft-harness-worker:research .
-uv run python scripts/image_manifest.py
+uv run python scripts/validation/image_manifest.py
 ```
 
 For this delivery the already installed Docker-client launcher image

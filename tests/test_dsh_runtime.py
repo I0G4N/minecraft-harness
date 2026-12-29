@@ -34,7 +34,7 @@ from minecraft_harness.runners import RunnerControlError, RunnerManager, resolve
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = REPO_ROOT / "configs" / "minecraft-paper-dsh-deepseek-v41-flash.yaml"
+CONFIG_PATH = REPO_ROOT / "configs" / "paper" / "minecraft-paper-dsh-deepseek-v41-flash.yaml"
 
 
 def _make_fake_dsh_tree(tmp_path: Path) -> tuple[Path, Path]:

@@ -456,7 +456,7 @@ class CodexRuntimeTests(unittest.TestCase):
             self.assertIn('state["rounds"] = state["turns"]', src)
 
     def test_config_validation_codex_and_paper_template(self) -> None:
-        template = Path(__file__).resolve().parents[1] / "configs" / "minecraft-paper-codex-gpt62-sol.yaml"
+        template = Path(__file__).resolve().parents[1] / "configs" / "paper" / "minecraft-paper-codex-gpt62-sol.yaml"
         cfg = load_config(template)
         self.assertEqual(cfg["runtime"]["runner_runtime"], "codex")
         self.assertEqual(cfg["runtime"]["runner_egress"], "model_only")
@@ -1422,7 +1422,7 @@ for raw in sys.stdin:
         from minecraft_harness.config import load_config
 
         root = Path(__file__).resolve().parents[1]
-        cfg_path = root / "configs" / "minecraft-paper-codex-deepseek-v41-flash.yaml"
+        cfg_path = root / "configs" / "paper" / "minecraft-paper-codex-deepseek-v41-flash.yaml"
         cfg = load_config(cfg_path)
         self.assertEqual(cfg["model"]["kind"], "openai_responses")
         self.assertEqual(cfg["model"]["model"], "deepseek-v4.1-flash")

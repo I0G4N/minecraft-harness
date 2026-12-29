@@ -214,7 +214,7 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(soft_rows[0]["payload"]["globals_lost"])
         recorder.close()
 
-        script = Path(__file__).resolve().parents[1] / "scripts" / "analyze_stability.py"
+        script = Path(__file__).resolve().parents[1] / "scripts" / "tools" / "analyze_stability.py"
         spec = importlib.util.spec_from_file_location("analyze_stability_soft_reset", script)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)

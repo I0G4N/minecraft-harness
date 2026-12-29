@@ -25,7 +25,7 @@ from minecraft_harness.deployment_generation import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-INSPECT_PATH = ROOT / "scripts" / "inspect_mcpr.py"
+INSPECT_PATH = ROOT / "scripts" / "tools" / "inspect_mcpr.py"
 PATCH_PATH = ROOT / "infra" / "patch_server_replay.py"
 LOCK_PATH = ROOT / "infra" / "replay-server-lock.json"
 UPSTREAM_SR_JAR = ROOT / "infra" / ".cache" / "replay" / "upstream" / "ServerReplay-1.1.3+mc1.20.4.jar"
@@ -139,7 +139,7 @@ def _write_synthetic_mcpr(
 
 class ReplayServerTests(unittest.TestCase):
     def test_config_replay_recording_default_and_validation(self):
-        base = yaml.safe_load((ROOT / "configs" / "minecraft-paper-runner-20261022.yaml").read_text())
+        base = yaml.safe_load((ROOT / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml").read_text())
         cfg = validate_config(base)
         self.assertIs(cfg["server"]["replay_recording"], False)
 
@@ -154,7 +154,7 @@ class ReplayServerTests(unittest.TestCase):
 
     def test_render_compose_and_config_replay_opt_in(self):
         compose_tpl = ROOT / "infra" / "compose.paper.yaml"
-        cfg_tpl = ROOT / "configs" / "minecraft-paper-runner-20261022.yaml"
+        cfg_tpl = ROOT / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml"
 
         # Default OFF preserves original Vanilla server image and config.
         default_compose = render_compose(compose_tpl, 4, "mc-off", engine="podman", slot=3, uid=1004)

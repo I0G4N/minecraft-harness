@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-runner=runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/frozen_soak.py'),run_name='frozen_soak_test_module')
+runner=runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/validation/frozen_soak.py'),run_name='frozen_soak_test_module')
 
 
 def writable(root):
@@ -27,7 +27,7 @@ class FrozenSoakTests(unittest.TestCase):
                          'src/minecraft_harness/execution/__init__.py','src/minecraft_harness/execution/gateway.py',
                          'src/minecraft_harness/observer/__init__.py','src/minecraft_harness/observer/analysis.py',
                          'src/minecraft_harness/evaluation/__init__.py','src/minecraft_harness/evaluation/collector.py',
-                         'scripts/longrun_soak.py','bot_runtime/src/server.js','bot_runtime/node_modules/mineflayer/index.js']:
+                         'scripts/validation/longrun_soak.py','bot_runtime/src/server.js','bot_runtime/node_modules/mineflayer/index.js']:
             path=self.source/relative;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('')
         for relative in runner['FILES']:
             path=self.source/relative;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('{}')

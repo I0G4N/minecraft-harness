@@ -126,7 +126,7 @@ class DoctorCommandRegressionTests(unittest.TestCase):
         import sys
         if not shutil.which('node'):
             self.skipTest('requires Node for offline doctor')
-        config = Path(__file__).resolve().parents[1] / 'configs' / 'offline-smoke.yaml'
+        config = Path(__file__).resolve().parents[1] / 'configs' / 'smoke' / 'offline-smoke.yaml'
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run([sys.executable, '-m', 'minecraft_harness', 'doctor', '--config', str(config)],
                                     cwd=directory, text=True, capture_output=True, timeout=10)

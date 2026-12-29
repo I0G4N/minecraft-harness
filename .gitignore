@@ -1,41 +1,44 @@
+# Python & tooling caches
 .venv/
+.test-venv/
+.pytest_cache/
+.ruff_cache/
 __pycache__/
 *.pyc
 *.egg-info/
+
+# Node dependencies & build caches
+bot_runtime/node_modules/
+bot_runtime/.build-npm-cache/
+pi_runtime/node_modules/
+.npm-cache/
+
+# Experiment runtime outputs & local validation artifacts
 runs/
+validation/
+mc-runs/
+mc-logs/
+.browser/
+.baseline-*/
+.tmp-paper/
+.tmp-pi/
+.tmp-mf/
+.mc-s/
+
+# Infra runtime state & local secrets
 .env
 .env.local
 .env.worktree
-bot_runtime/node_modules/
-bot_runtime/.build-npm-cache/
+Caddyfile
 infra/data/
 infra/.cache/
 infra/.env
 # Exact-N generated token files; keep the example tracked for documentation.
 infra/.env.*
 !infra/.env.example
-validation/finalization-benchmark/*/events.jsonl
-validation/finalization-benchmark/*.pstats
-# Local session aids; never part of an experiment or deliverable.
-.test-venv/
-.baseline-*/
-.tmp-paper/
-.tmp-pi/
-.npm-cache/
-pi_runtime/node_modules/
-# DEST-specific ignored runtime/deployment files
-.test-venv/
-.pytest_cache/
-runs/
-validation/
-mc-runs/
-mc-logs/
-.browser/
-Caddyfile
-pi_runtime/node_modules/
-.venv
-.mc-s/
 
-# Local reference checkout / extracted tarball used during the dsh-mc-agent comparison.
+# Local reference checkout / extracted tarball (e.g. dsh-mc-agent comparison)
 reference/
-.tmp-mf/
+
+# Standalone local post-production workflows (kept on disk, not tracked)
+scripts/s24/

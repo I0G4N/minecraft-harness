@@ -15,7 +15,7 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="${SMOKE_RUN_DIR:-$DEST/mc-runs/four-agent-smoke-$STAMP}"
 LOG="${SMOKE_LOG:-$DEST/mc-logs/four-agent-smoke-$STAMP.log}"
 BACKUP_DIR="${SMOKE_BACKUP_DIR:-$DEST/server-data-backups}"
-CONFIG="${SMOKE_CONFIG:-configs/minecraft-paper-smoke-20261022.yaml}"
+CONFIG="${SMOKE_CONFIG:-configs/smoke/minecraft-paper-smoke-20261022.yaml}"
 SERVER_CONTAINER="${SMOKE_SERVER_CONTAINER:-minecraft-paper-server}"
 STACK_PROJECT="${SMOKE_STACK_PROJECT:-${SERVER_CONTAINER%-server}}"
 

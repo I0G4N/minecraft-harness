@@ -1,5 +1,5 @@
 PYTHON ?= python3
-CONFIG ?= configs/offline-smoke.yaml
+CONFIG ?= configs/smoke/offline-smoke.yaml
 RUNS_DIR ?= runs
 DASHBOARD_PORT ?= 8899
 

@@ -104,8 +104,8 @@ class PiConfigTests(unittest.TestCase):
 
     def test_paper_configs_stay_valid_with_python_default(self):
         for name, runner_mode, runner_runtime in (
-                ("minecraft-paper-runner-20261022.yaml", "container", "pi"),
-                ("minecraft-paper-whole-session.yaml", "process", "python")):
+                ("paper/minecraft-paper-runner-20261022.yaml", "container", "pi"),
+                ("paper/minecraft-paper-whole-session.yaml", "process", "python")):
             with self.subTest(config=name):
                 config = load_config(REPO / "configs" / name)
                 self.assertEqual(config["runtime"]["runner_runtime"], runner_runtime)
@@ -579,7 +579,7 @@ class PiRunnerEgressTests(_ManagerFixture):
                          "/run/mc-model/socket")
 
     def test_paper_runner_config_resolves_to_restricted_egress(self):
-        config_path = REPO / "configs" / "minecraft-paper-runner-20261022.yaml"
+        config_path = REPO / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml"
         if not config_path.is_file():
             self.skipTest("paper runner config is not present")
         import yaml

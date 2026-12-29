@@ -600,7 +600,7 @@ class PaperCapTests(unittest.TestCase):
     def test_paper_runner_caps_leave_run_wide_headroom(self):
         import yaml
 
-        path = REPO / "configs" / "minecraft-paper-runner-20261022.yaml"
+        path = REPO / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml"
         config = yaml.safe_load(path.read_text(encoding="utf-8"))
         storage = config["storage"]
         artifacts = storage["pi_artifact_max_bytes"]

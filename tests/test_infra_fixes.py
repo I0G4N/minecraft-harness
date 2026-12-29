@@ -339,7 +339,7 @@ class InfraFixesSyncTests(unittest.TestCase):
         self.assertEqual(defaults["supervision"]["quota_pause_cooldown_s"], 120.0)
         with self.assertRaises(ValueError):
             validate_config({"supervision": {"quota_pause_cooldown_s": -1}})
-        codex_cfg = load_config(ROOT / "configs" / "minecraft-paper-codex-gpt62-sol.yaml")
+        codex_cfg = load_config(ROOT / "configs" / "paper" / "minecraft-paper-codex-gpt62-sol.yaml")
         self.assertEqual(codex_cfg["storage"]["max_artifact_bytes"], 274877906944)
         self.assertEqual(codex_cfg["storage"]["max_run_bytes"], 549755813888)
 

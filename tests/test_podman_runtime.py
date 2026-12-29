@@ -474,11 +474,11 @@ class ConfigAndSlotGenerationTests(unittest.TestCase):
                 validate_config(bad)
 
         # P0-11: deepseek-api-smoke.yaml must now pass load_config()!
-        smoke = load_config(ROOT / "configs" / "deepseek-api-smoke.yaml")
+        smoke = load_config(ROOT / "configs" / "smoke" / "deepseek-api-smoke.yaml")
         self.assertGreaterEqual(smoke["model"]["max_request_bytes"], 32000 * 3 + 65536)
 
         # Paper runner config has viewer_ports OFF by default and 54h background TTL.
-        paper = load_config(ROOT / "configs" / "minecraft-paper-runner-20261022.yaml")
+        paper = load_config(ROOT / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml")
         self.assertEqual(paper["runtime"]["viewer_ports"], {})
         self.assertEqual(paper["runtime"]["max_background_ttl_ms"], 194400000)
 
@@ -661,8 +661,8 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
 
         for rel in (
             "run-paper.sh", "run-smoke.sh", "setup.sh",
-            "scripts/container_supervisor.sh", "scripts/start_8agent_round.sh",
-            "scripts/wait_round_analysis.sh", "scripts/monitor_containers.sh", "Makefile",
+            "scripts/ops/container_supervisor.sh", "scripts/ops/start_8agent_round.sh",
+            "scripts/ops/wait_round_analysis.sh", "scripts/ops/monitor_containers.sh", "Makefile",
         ):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertNotIn("/ssd_data/caizihao", text, rel)
@@ -670,7 +670,7 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
                 self.assertNotIn(nonexistent, text, f"{rel} still references {nonexistent}")
 
         # monitor_containers.sh must guard empty container ID list so `stats` never queries all host containers.
-        mon_text = (ROOT / "scripts" / "monitor_containers.sh").read_text(encoding="utf-8")
+        mon_text = (ROOT / "scripts" / "ops" / "monitor_containers.sh").read_text(encoding="utf-8")
         self.assertIn('if [ -n "$ids" ]; then', mon_text)
 
         # Published Mineflayer default: bot Dockerfiles & setup.sh only patch pathfinder when PATCH_PATHFINDER=1.
@@ -812,7 +812,7 @@ class HygieneAndOnboardingStaticTests(unittest.TestCase):
         self.assertIn('COMPOSE_FILE="$H/$COMPOSE_FILE"', run_paper)
         self.assertIn("CALLER_CONTAINER_ENGINE", run_paper)
 
-        ctr_sup = (ROOT / "scripts" / "container_supervisor.sh").read_text(encoding="utf-8")
+        ctr_sup = (ROOT / "scripts" / "ops" / "container_supervisor.sh").read_text(encoding="utf-8")
         self.assertIn('CONFIG="$H/$CONFIG"', ctr_sup)
         self.assertIn('COMPOSE_FILE="$H/$COMPOSE_FILE"', ctr_sup)
 

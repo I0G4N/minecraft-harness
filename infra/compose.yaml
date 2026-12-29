@@ -33,7 +33,7 @@ x-bot-environment: &bot-environment
   MC_HOST: server
   MC_PORT: "25565"
   MC_VERSION: "1.20.4"
-  # Keep in sync with configs/minecraft-longrun.yaml runtime.program_timeout_max_s.
+  # Keep in sync with configs/strict/minecraft-longrun.yaml runtime.program_timeout_max_s.
   MAX_TIMEOUT_MS: "600000"
   STARTUP_TIMEOUT_MS: "45000"
   SUPERVISOR_LEASE_MS: "30000"

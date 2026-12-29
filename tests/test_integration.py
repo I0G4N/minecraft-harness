@@ -138,7 +138,7 @@ class SupervisorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         second.close()
 
     async def test_four_agents_generate_auditable_diagnostic_without_capability_claim(self):
-        config = load_config(Path(__file__).resolve().parents[1] / "configs" / "offline-smoke.yaml")
+        config = load_config(Path(__file__).resolve().parents[1] / "configs" / "smoke" / "offline-smoke.yaml")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             result = await Supervisor(config, path).run()

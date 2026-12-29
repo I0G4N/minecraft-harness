@@ -21,7 +21,7 @@ class LongRunConfigurationTests(unittest.TestCase):
         self.assertEqual(config['storage']['max_event_bytes'], 4 * 1024 ** 2)
         self.assertEqual(config['storage']['max_run_bytes'], 100 * 1024 ** 3)
         self.assertEqual(config['agents']['model_request_timeout_s'], 95)
-        template = Path(__file__).resolve().parents[1] / 'configs/minecraft-longrun.yaml'
+        template = Path(__file__).resolve().parents[1] / 'configs/strict/minecraft-longrun.yaml'
         loaded = load_config(template)
         self.assertEqual(loaded['budgets']['wall_time_minutes'], 1440)
         self.assertEqual(loaded['storage']['max_run_bytes'], 100 * 1024 ** 3)
@@ -34,7 +34,7 @@ class LongRunConfigurationTests(unittest.TestCase):
         self.assertEqual(config['supervision']['observer_failure_policy'], 'degrade')
         self.assertEqual(config['runtime']['runner_rpc_timeout_s'], 120)
         template = load_config(Path(__file__).resolve().parents[1] /
-                               'configs/minecraft-paper-runner-20261022.yaml')
+                               'configs/paper/minecraft-paper-runner-20261022.yaml')
         self.assertEqual(template['model']['max_request_bytes'], 4_000_000)
         self.assertEqual(template['budgets']['max_web_calls'], 2000)
         self.assertEqual(template['supervision']['agent_failure_policy'], 'isolate')
@@ -47,27 +47,39 @@ class LongRunConfigurationTests(unittest.TestCase):
         self.assertTrue(template['experiment']['stop_on_success'])
 
     def test_all_checked_in_configs_load_and_paper_defaults_hold(self):
-        configs_dir = Path(__file__).resolve().parents[1] / 'configs'
-        yaml_files = sorted(configs_dir.glob('*.yaml'))
-        self.assertEqual(len(yaml_files), 14, [p.name for p in yaml_files])
+        repo_root = Path(__file__).resolve().parents[1]
+        configs_dir = repo_root / 'configs'
+        yaml_files = sorted(configs_dir.rglob('*.yaml'))
+        self.assertEqual(len(yaml_files), 16, [str(p.relative_to(configs_dir)) for p in yaml_files])
         for path in yaml_files:
-            with self.subTest(config=path.name):
+            with self.subTest(config=str(path.relative_to(configs_dir))):
                 loaded = load_config(path)
                 self.assertIn('experiment', loaded)
+                if loaded['runtime']['mode'] == 'minecraft':
+                    self.assertEqual(
+                        Path(loaded['server']['world_dir']),
+                        (repo_root / 'infra' / 'server-data' / 'world').resolve(),
+                    )
+                    self.assertEqual(
+                        Path(loaded['server']['log_path']),
+                        (repo_root / 'infra' / 'server-data' / 'logs' / 'latest.log').resolve(),
+                    )
         defaults = validate_config({})
         self.assertIsNone(defaults['experiment']['seed'])
         self.assertTrue(defaults['experiment']['stop_on_success'])
 
         paper_configs = [
-            'minecraft-paper-aligned.yaml',
-            'minecraft-paper-runner-20261022.yaml',
-            'minecraft-paper-replication-20261022.yaml',
-            'minecraft-paper-stable-20261022.yaml',
-            'minecraft-paper-whole-session.yaml',
-            'minecraft-paper-final-20261022.yaml',
-            'minecraft-paper-codex-gpt62-sol.yaml',
-            'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
-            'minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
+            'paper/minecraft-paper-aligned.yaml',
+            'paper/minecraft-paper-runner-20261022.yaml',
+            'legacy/minecraft-paper-replication-20261022.yaml',
+            'legacy/minecraft-paper-stable-20261022.yaml',
+            'paper/minecraft-paper-whole-session.yaml',
+            'legacy/minecraft-paper-final-20261022.yaml',
+            'paper/minecraft-paper-codex-gpt62-sol.yaml',
+            'paper/minecraft-paper-codex-deepseek-v41-flash.yaml',
+            'paper/minecraft-paper-dsh-deepseek-v41-flash.yaml',
+            'paper/minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
+            'smoke/minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
         ]
         for name in paper_configs:
             with self.subTest(paper_config=name):
@@ -77,18 +89,18 @@ class LongRunConfigurationTests(unittest.TestCase):
                 self.assertEqual(cfg['collaboration']['chat_delivery'], 'program_output')
                 self.assertEqual(cfg['runtime']['leftover_policy'], 'allow')
                 self.assertTrue(cfg['agents']['paper_single_program'])
-        final_cfg = load_config(configs_dir / 'minecraft-paper-final-20261022.yaml')
+        final_cfg = load_config(configs_dir / 'legacy/minecraft-paper-final-20261022.yaml')
         self.assertEqual(final_cfg['budgets']['max_web_calls'], 2000)
 
         for name, expected_wall, expected_calls, expected_turns, expected_reviews, expected_effort, expected_web_count, expected_need_content, expected_web_bytes, expected_hosts in (
             (
-                'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
+                'paper/minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml',
                 525600, 10000000, 100000, 100000, 'high',
                 5, True, 512000,
                 ['github.com', 'raw.githubusercontent.com', 'docs.github.com', 'prismarinejs.github.io', 'nodejs.org', 'minecraft.wiki', 'minecraft.fandom.com', 'www.minecraft.net'],
             ),
             (
-                'minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
+                'smoke/minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml',
                 4, 60, 8, 8, 'medium',
                 10, False, 128000,
                 ['github.com', 'prismarinejs.github.io', 'nodejs.org', 'minecraft.wiki', 'minecraft.fandom.com'],

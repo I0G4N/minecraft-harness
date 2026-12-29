@@ -15,7 +15,7 @@ imports ``Supervisor``, ``Recorder``, ``MemoryStore`` or ``workspaces`` and it
 never receives bot-runtime tokens, ledger/memory paths, a workspace host path or
 Docker access.
 
-Contract summary (see ``RUNNER_ARCH_CONTRACT.md``):
+Contract summary (see ``docs/architecture/RUNNER_ARCH_CONTRACT.md``):
 
 * Environment: ``HARNESS_RUNNER_SOCKET``, ``HARNESS_RUNNER_TOKEN``,
   ``HARNESS_RUNNER_AGENT``, ``HARNESS_RUNNER_ROLE``, ``HARNESS_RUNNER_SPEC`` (a

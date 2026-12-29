@@ -370,7 +370,7 @@ class WorldImageCacheTests(unittest.TestCase):
         from minecraft_harness.cli import _load_display_prices
         from minecraft_harness.dashboard import create_dashboard
         from minecraft_harness.recorder import Recorder
-        cfg_path = Path(__file__).resolve().parents[1] / 'configs' / 'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml'
+        cfg_path = Path(__file__).resolve().parents[1] / 'configs' / 'paper' / 'minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml'
         rates = _load_display_prices(cfg_path)
         self.assertEqual(rates, {'input': 0.30, 'cached_input': 0.006, 'output': 1.20})
         with tempfile.TemporaryDirectory() as tmp:

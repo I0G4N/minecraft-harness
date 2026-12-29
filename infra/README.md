@@ -169,5 +169,5 @@ and `--replay-max-duration`, defaulting to `512MB` and `1h`).
   with zero extra spectator entities and zero chat/status notifications
   (`pause_notify_players: false`, `notify_admins_of_status: false`).
 - Outputs finalized `.mcpr` segments under `<server-data>/recordings/players/`.
-  Verify recorded archives with `python3 scripts/inspect_mcpr.py <recordings-dir>`.
+  Verify recorded archives with `python3 scripts/tools/inspect_mcpr.py <recordings-dir>`.
 

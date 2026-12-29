@@ -9,14 +9,40 @@ tamper-evident server evidence scoring, and a local 9-view operator dashboard.
 
 ## Documentation Map
 
-- [**PAPER_ALIGNMENT.md**](PAPER_ALIGNMENT.md) — Section-by-section (§1–§9) and figure-by-figure (Figs. 1–14) mapping to `arXiv:2610.22319v1`, transparent engineering divergences, and the 10 explicitly paper-unspecified parameters
-- [**PI_METHOD_ALIGNMENT.md**](PI_METHOD_ALIGNMENT.md) — Pi coding-agent RPC runtime, `AF_UNIX` + `SO_PEERCRED` credential hygiene, unified `~/memory` filesystem memory, Observer §2.1 parity, and session/artifact retention
-- [**DASHBOARD.md**](DASHBOARD.md) — Local operator dashboard (9 views, paper figures, multi-dimension 3D world map, opt-in live viewer)
-- [**ARCHITECTURE_MULTIPROCESS.md**](ARCHITECTURE_MULTIPROCESS.md) & [**RUNNER_ARCH_CONTRACT.md**](RUNNER_ARCH_CONTRACT.md) — Control-plane Supervisor, authenticated `AF_UNIX` ServiceHub RPC, and per-agent isolated containers
-- [**PERSISTENT_SUPERVISOR.md**](PERSISTENT_SUPERVISOR.md) — Detached long-run Supervisor operation (Rootless Podman / Slurm and Docker)
-- [**RESOURCE_PATHS.md**](RESOURCE_PATHS.md) — Portable data-disk paths, memory/PID/nproc limits, and `podman-wt-env` slot conventions
-- [**infra/README.md**](infra/README.md) — Mojang Vanilla 1.20.4 server setup, Rootless Podman 3.4.4 stack orchestrator, Docker Compose topologies, and sandbox verification
-- [**docs/archive/README.md**](docs/archive/README.md) — Index of archived historical audit and smoke snapshots (October 2026)
+- [**docs/README.md**](docs/README.md) — Central documentation index and logical architecture map of `src/minecraft_harness/`
+- [**docs/architecture/PAPER_ALIGNMENT.md**](docs/architecture/PAPER_ALIGNMENT.md) — Section-by-section (§1–§9) and figure-by-figure (Figs. 1–14) mapping to `arXiv:2610.22319v1`, transparent engineering divergences, and the 10 explicitly paper-unspecified parameters
+- [**docs/architecture/PI_METHOD_ALIGNMENT.md**](docs/architecture/PI_METHOD_ALIGNMENT.md) — Pi coding-agent RPC runtime, `AF_UNIX` + `SO_PEERCRED` credential hygiene, unified `~/memory` filesystem memory, Observer §2.1 parity, and session/artifact retention
+- [**docs/architecture/DASHBOARD.md**](docs/architecture/DASHBOARD.md) — Local operator dashboard (9 views, paper figures, multi-dimension 3D world map, opt-in live viewer)
+- [**docs/architecture/ARCHITECTURE_MULTIPROCESS.md**](docs/architecture/ARCHITECTURE_MULTIPROCESS.md) & [**docs/architecture/RUNNER_ARCH_CONTRACT.md**](docs/architecture/RUNNER_ARCH_CONTRACT.md) — Control-plane Supervisor, authenticated `AF_UNIX` ServiceHub RPC, and per-agent isolated containers
+- [**docs/architecture/P1_SOFT_RESET_DESIGN.md**](docs/architecture/P1_SOFT_RESET_DESIGN.md) — In-process Mineflayer `softReset` design preserving VM `global`
+- [**docs/operations/PERSISTENT_SUPERVISOR.md**](docs/operations/PERSISTENT_SUPERVISOR.md) — Detached long-run Supervisor operation (Rootless Podman / Slurm and Docker)
+- [**docs/operations/RESOURCE_PATHS.md**](docs/operations/RESOURCE_PATHS.md) — Portable data-disk paths, memory/PID/nproc limits, and `podman-wt-env` slot conventions
+- [**configs/README.md**](configs/README.md) & [**scripts/README.md**](scripts/README.md) — Config tiers (`paper/`, `smoke/`, `strict/`, `legacy/`) and script layout (`ops/`, `tools/`, `validation/`)
+- [**infra/README.md**](infra/README.md) — Mojang Vanilla 1.20.4 server, optional ServerReplay (`.mcpr`), Rootless Podman 3.4.4 stack orchestrator, Docker Compose topologies, and sandbox verification
+- [**bot_runtime/README.md**](bot_runtime/README.md) & [**pi_runtime/README.md**](pi_runtime/README.md) — Mineflayer Node 22+ runtime and pinned Pi coding-agent runtime
+- [**docs/archive/README.md**](docs/archive/README.md) — Index of archived historical audit, status, and validation snapshots (October 2026)
+
+## Repository Structure
+
+```text
+minecraft-harness/
+├── README.md, Makefile, pyproject.toml, uv.lock, run-paper.sh, run-smoke.sh, setup.sh
+├── src/minecraft_harness/   # Control plane, Supervisor, Pi/Codex/DSH/Python runners, dashboard, 3D world
+│   ├── agents/              # In-process Python agent loop, context, prompts, tools, web
+│   ├── evaluation/          # Server evidence collector, log parser, win verification
+│   ├── execution/           # Player-scoped Unix broker & bot-runtime gateway
+│   ├── memory/              # SQLite memory store (legacy / non-Pi modes)
+│   ├── models/              # Model API client abstraction
+│   ├── observer/            # Observer agent, analysis, and reporting
+│   └── static/              # Dashboard & live viewer HTML/CSS/JS + sprite/font assets
+├── bot_runtime/             # Mineflayer Node 22+ service, stability guards, fixtures, and unified test/
+├── pi_runtime/              # Pinned Pi coding-agent CLI deps, extensions, and prctl_guard.c
+├── infra/                   # Vanilla 1.20.4 & ServerReplay Dockerfiles, Compose templates, sandbox.c, tests
+├── configs/                 # paper/, smoke/, strict/, legacy/ YAML experiment configs
+├── scripts/                 # Entrypoints (prepare_deployment.py, slurm_paper_run.sbatch) + ops/ tools/ validation/
+├── docs/                    # README.md + architecture/ operations/ archive/
+└── tests/                   # Python & .mjs unit/integration test suite
+```
 
 ---
 
@@ -30,8 +56,8 @@ Requires Linux (or WSL2), Python 3.11+, Node.js 22+, `cc` (for native seccomp /
 
 ```bash
 ./setup.sh --agents 4 --no-install   # or install venv + npm + native guards via ./setup.sh
-make doctor CONFIG=configs/offline-smoke.yaml
-PYTHONPATH=src python3 -m minecraft_harness.cli run --config configs/offline-smoke.yaml
+make doctor CONFIG=configs/smoke/offline-smoke.yaml
+PYTHONPATH=src python3 -m minecraft_harness.cli run --config configs/smoke/offline-smoke.yaml
 ```
 
 The offline smoke uses `FakeModel` and a synthetic bot runtime (`status:
@@ -104,7 +130,7 @@ On **Docker** hosts, pass `--engine docker` (or `--engine auto` when
   `gamemode=survival`, `difficulty=easy`, `hardcore=false`,
   `force-gamemode=true`, `enable-command-block=false`, `enable-rcon=false`,
   `op-permission-level=0`, `function-permission-level=0`, empty `ops.json`.
-- **Transparently disclosed deviations** (see `PAPER_ALIGNMENT.md`):
+- **Transparently disclosed deviations** (see `docs/architecture/PAPER_ALIGNMENT.md`):
   `allow-flight=true` (prevents Mineflayer `invalid_player_movement` kicks),
   `network-compression-threshold=-1` (avoids Mineflayer codec errors under load),
   `online-mode=false`, `enforce-secure-profile=false`, `spawn-protection=0`.
@@ -149,11 +175,16 @@ On **Docker** hosts, pass `--engine docker` (or `--engine auto` when
   truncation notices, and shares a durable SQLite submission ledger over the
   player's Unix broker socket.
 
-### Same-Host Multi-Runner & Pi RPC Runtime (`runner_runtime: pi`)
+### Same-Host Multi-Runner Support (`pi`, `codex`, `dsh`, `python`)
 
 - **Control-plane separation:** The Python Supervisor owns world/server control,
   the single-writer SQLite ledger (`events.sqlite3`), atomic team `Budget`,
-  `ExecutionGateway`, evaluator, and host-only `pi-budget.sqlite3`.
+  `ExecutionGateway`, evaluator, and host-only budget state.
+- **Pluggable coding-agent runtimes (`runtime.runner_runtime`):**
+  - **`pi`** (`pi_runner.py`, `pi_observer_runner.py`, `pi_model_proxy.py`, `pi_security.py`, `pi_tool_bridge.py`, `pi_observer_bridge.py`) — Pinned Pi coding-agent RPC runtime in isolated containers with `AF_UNIX` + `SO_PEERCRED` IPC and `prctl_guard.c`.
+  - **`codex`** (`codex_runner.py`, `codex_observer_runner.py`, `codex_auth.py`, `codex_mcp_server.py`) — Native Codex CLI (`codex app-server`) runtime supporting OAuth refresh and `openai_responses` backends (e.g., `gpt-6.2-sol`, `deepseek-v4.1-flash`).
+  - **`dsh`** (`dsh_runner.py`, `dsh_observer_runner.py`) — Hardened DSH `0.4.0-rc.1` runner bridge (PTC and standard modes, Node 24 pinned).
+  - **`python`** (`runner.py`, `agents/`) — Built-in Python coding-agent loop fallback (`inprocess` or `process` mode).
 - **Hardened per-agent containers (`runner_mode: container`):** Each player
   (`1..16`, `4` for `paper_aligned`) and the independent Observer run in
   isolated read-only containers (`--cap-drop=ALL`, `no-new-privileges`, host
@@ -238,27 +269,40 @@ mc-harness restore    runs/<run-id> --checkpoint-id <id>
   Jobs, Team Chat, Evidence & Evaluation, Observer Reviews, Resources & Cost,
   **Paper Figures** (Figs. 1/3/4/5/6/8/12/13/14 + **Multi-Dimension 3D World
   Map** for Overworld, Nether, and The End), and **Live First-Person Viewer**
-  (opt-in only; `viewer_ports: {}` by default). See [DASHBOARD.md](DASHBOARD.md).
+  (opt-in only; `viewer_ports: {}` by default). See [docs/architecture/DASHBOARD.md](docs/architecture/DASHBOARD.md).
+- **Offline Dashboard HTML export:** Export any run into a standalone single-file
+  HTML archive (full chat history with server-priority dedup, memory files,
+  programs, and embedded assets) with:
+  `PYTHONPATH=src python3 scripts/tools/export_offline_dashboard.py <run-dir> --output dashboard.html`
+- **Opt-in ServerReplay (`.mcpr`) recording:** Pass `--enable-replay` to
+  `scripts/prepare_deployment.py` to record passive per-player `.mcpr` packets
+  via `minecraft-harness-server:1.20.4-replay` (`infra/server.replay.Dockerfile`),
+  and verify archives with `python3 scripts/tools/inspect_mcpr.py <recordings-dir>`.
 
 ---
 
 ## Checked-In Experiment Configs
 
-All 11 configs under `configs/` pass `load_config()` cleanly:
+All 16 configs under `configs/` pass `load_config()` cleanly (see [configs/README.md](configs/README.md)):
 
 | Config | Profile | Runtime / Runner | Purpose |
 | --- | --- | --- | --- |
-| `configs/minecraft-paper-runner-20261022.yaml` | `paper_aligned` | `minecraft` / `container` + `pi` | Primary 4-player + Pi Observer template (`run-paper.sh` & `prepare_deployment.py` default) |
-| `configs/minecraft-paper-aligned.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | Minimal 4-player paper-aligned template (36 h, 30k calls, $1500 cap) |
-| `configs/minecraft-paper-whole-session.yaml` | `paper_aligned` | `minecraft` / `process` + `python` | Process-mode Python fallback template |
-| `configs/minecraft-paper-final-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | Legacy inprocess paper template (`max_web_calls: 2000`) |
-| `configs/minecraft-paper-replication-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | 36 h replication template (web disabled) |
-| `configs/minecraft-paper-stable-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | 36 h stable template (web disabled) |
-| `configs/minecraft-paper-smoke-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | 8 min / 80-call short real-Minecraft smoke |
-| `configs/minecraft-longrun.yaml` | `strict` | `minecraft` / `inprocess` + `python` | 24 h strict long-run template |
-| `configs/minecraft-example.yaml` | `strict` | `minecraft` / `inprocess` + `python` | Minimal `obtain_logs` strict example |
-| `configs/deepseek-api-smoke.yaml` | `paper_aligned` | `fake` / `inprocess` + `python` | Paid DeepSeek API + synthetic game 3-turn smoke |
-| `configs/offline-smoke.yaml` | `strict` | `fake` / `inprocess` + `python` | Zero-cost offline mechanism check |
+| `configs/paper/minecraft-paper-codex-gpt62-sol.yaml` | `paper_aligned` | `minecraft` / `container` + `codex` | 4-player + Observer on Codex CLI + `gpt-6.2-sol` |
+| `configs/paper/minecraft-paper-codex-deepseek-v41-flash.yaml` | `paper_aligned` | `minecraft` / `container` + `codex` | 4-player + Observer on Codex CLI + DeepSeek `v4.1-flash` (`openai_responses`) |
+| `configs/paper/minecraft-paper-dsh-deepseek-v41-flash.yaml` | `paper_aligned` | `minecraft` / `container` + `dsh` | 4-player + Observer on DSH `0.4.0-rc.1` + DeepSeek `v4.1-flash` |
+| `configs/paper/minecraft-paper-zhizengzeng-deepseek-v41-flash.yaml` | `paper_aligned` | `minecraft` / `container` + `pi` | 4-player + Observer on Pi + DeepSeek `v4.1-flash` (Podman) |
+| `configs/paper/minecraft-paper-runner-20261022.yaml` | `paper_aligned` | `minecraft` / `container` + `pi` | Primary 4-player + Pi Observer template (`run-paper.sh` & `prepare_deployment.py` default) |
+| `configs/paper/minecraft-paper-aligned.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | Minimal 4-player paper-aligned template (36 h, 30k calls, $1500 cap) |
+| `configs/paper/minecraft-paper-whole-session.yaml` | `paper_aligned` | `minecraft` / `process` + `python` | Process-mode Python fallback template |
+| `configs/smoke/offline-smoke.yaml` | `strict` | `fake` / `inprocess` + `python` | Zero-cost offline mechanism check |
+| `configs/smoke/deepseek-api-smoke.yaml` | `paper_aligned` | `fake` / `inprocess` + `python` | Paid DeepSeek API + synthetic game 3-turn smoke |
+| `configs/smoke/minecraft-smoke-zhizengzeng-deepseek-v41-flash.yaml` | `paper_aligned` | `minecraft` / `container` + `pi` | Short Podman/Pi DeepSeek `v4.1-flash` real-Minecraft smoke |
+| `configs/smoke/minecraft-paper-smoke-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | 8 min / 80-call short real-Minecraft smoke (`run-smoke.sh` default) |
+| `configs/strict/minecraft-longrun.yaml` | `strict` | `minecraft` / `inprocess` + `python` | 24 h strict long-run template |
+| `configs/strict/minecraft-example.yaml` | `strict` | `minecraft` / `inprocess` + `python` | Minimal `obtain_logs` strict example |
+| `configs/legacy/minecraft-paper-final-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | Legacy October 2026 inprocess paper snapshot (`max_web_calls: 2000`) |
+| `configs/legacy/minecraft-paper-replication-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | Legacy October 2026 36 h replication snapshot (web disabled) |
+| `configs/legacy/minecraft-paper-stable-20261022.yaml` | `paper_aligned` | `minecraft` / `inprocess` + `python` | Legacy October 2026 36 h stable snapshot (web disabled) |
 
 ---
 
@@ -279,6 +323,6 @@ docker compose --env-file infra/.env.example -f infra/compose.yaml config --quie
 docker compose --env-file infra/.env.example -f infra/compose.paper.yaml config --quiet
 ```
 
-See [LONG_RUN_VALIDATION.md](LONG_RUN_VALIDATION.md) and
-[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for detailed validation
-history and boundaries.
+See [docs/archive/LONG_RUN_VALIDATION.md](docs/archive/LONG_RUN_VALIDATION.md) and
+[docs/archive/IMPLEMENTATION_STATUS.md](docs/archive/IMPLEMENTATION_STATUS.md) for historical
+October 2026 validation logs.

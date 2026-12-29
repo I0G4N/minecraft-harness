@@ -100,7 +100,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--template-compose", default=str(ROOT / "infra" / "compose.paper.yaml"),
                         help="static four-player Compose template")
     parser.add_argument("--template-config",
-                        default=str(ROOT / "configs" / "minecraft-paper-runner-20261022.yaml"),
+                        default=str(ROOT / "configs" / "paper" / "minecraft-paper-runner-20261022.yaml"),
                         help="paper/container config template")
     parser.add_argument("--compose-output", default=None,
                         help="default: infra/compose.<project>.yaml")
