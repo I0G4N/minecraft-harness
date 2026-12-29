@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="minecraft-harness system architecture (light theme)">
+  <defs>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#4f46e5"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#64748b"/>
+    </marker>
+    <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="660" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="36" y="37" class="sans" font-size="18" font-weight="700" fill="#0f172a">minecraft-harness · System Architecture</text>
+  <text x="36" y="57" class="sans" font-size="12.5" fill="#475569">Hardened three-layer separation between the trusted control plane, isolated coding agents, and sandboxed Vanilla 1.20.4 runtime</text>
+  <rect x="974" y="23" width="190" height="26" rx="13" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="1069" y="40" class="mono" font-size="11" font-weight="600" fill="#4338ca" text-anchor="middle">arXiv:2610.22319v1</text>
+
+  <!-- Layer 1: Control Plane -->
+  <rect x="32" y="76" width="1136" height="140" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="48" y="88" width="12" height="12" rx="3" fill="#4f46e5"/>
+  <text x="68" y="99" class="mono" font-size="11" font-weight="700" fill="#3730a3" letter-spacing="0.4">LAYER 1 · TRUSTED CONTROL PLANE (HOST / DETACHED SUPERVISOR)</text>
+  <text x="1152" y="99" class="mono" font-size="10.5" fill="#64748b" text-anchor="end">owns secrets, ledger &amp; scoring</text>
+
+  <!-- Layer 1 Cards (5 x 208, gap 16, total 1104 -> x=48..1152) -->
+  <g filter="url(#shadow)">
+    <rect x="48" y="114" width="208" height="86" rx="9" fill="#ffffff" stroke="#e2e8f0"/>
+    <rect x="48" y="114" width="208" height="4" rx="2" fill="#4f46e5"/>
+    <text x="152" y="143" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">Supervisor</text>
+    <text x="152" y="163" class="mono" font-size="10.5" fill="#475569" text-anchor="middle">run-paper.sh / Slurm</text>
+    <text x="152" y="181" class="sans" font-size="11" fill="#64748b" text-anchor="middle">Lifecycle, checkpoints &amp; recovery</text>
+
+    <rect x="272" y="114" width="208" height="86" rx="9" fill="#ffffff" stroke="#e2e8f0"/>
+    <rect x="272" y="114" width="208" height="4" rx="2" fill="#4f46e5"/>
+    <text x="376" y="143" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">Event Ledger</text>
+    <text x="376" y="163" class="mono" font-size="10.5" fill="#475569" text-anchor="middle">events.sqlite3</text>
+    <text x="376" y="181" class="sans" font-size="11" fill="#64748b" text-anchor="middle">Single-writer tamper-evident log</text>
+
+    <rect x="496" y="114" width="208" height="86" rx="9" fill="#ffffff" stroke="#e2e8f0"/>
+    <rect x="496" y="114" width="208" height="4" rx="2" fill="#4f46e5"/>
+    <text x="600" y="143" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">Atomic Budget Gate</text>
+    <text x="600" y="163" class="mono" font-size="10.5" fill="#475569" text-anchor="middle">max_retries: 0</text>
+    <text x="600" y="181" class="sans" font-size="11" fill="#64748b" text-anchor="middle">Calls · USD · Web · Wall-clock caps</text>
+
+    <rect x="720" y="114" width="208" height="86" rx="9" fill="#ffffff" stroke="#e2e8f0"/>
+    <rect x="720" y="114" width="208" height="4" rx="2" fill="#7c3aed"/>
+    <text x="824" y="143" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">Evidence Collector</text>
+    <text x="824" y="163" class="mono" font-size="10.5" fill="#475569" text-anchor="middle">world/{stats,adv} + log</text>
+    <text x="824" y="181" class="sans" font-size="11" fill="#64748b" text-anchor="middle">Authoritative [Free the End]</text>
+
+    <rect x="944" y="114" width="208" height="86" rx="9" fill="#ffffff" stroke="#e2e8f0"/>
+    <rect x="944" y="114" width="208" height="4" rx="2" fill="#0284c7"/>
+    <text x="1048" y="143" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">Operator Dashboard</text>
+    <text x="1048" y="163" class="mono" font-size="10.5" fill="#475569" text-anchor="middle">127.0.0.1 · 9 views</text>
+    <text x="1048" y="181" class="sans" font-size="11" fill="#64748b" text-anchor="middle">3D map &amp; offline HTML exporter</text>
+  </g>
+
+  <!-- Connector Strip 1 -> 2 -->
+  <line x1="250" y1="216" x2="250" y2="258" stroke="#4f46e5" stroke-width="1.6" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+  <line x1="600" y1="216" x2="600" y2="258" stroke="#4f46e5" stroke-width="1.6" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+  <line x1="998" y1="216" x2="998" y2="258" stroke="#7c3aed" stroke-width="1.6" marker-start="url(#arr-violet)" marker-end="url(#arr-violet)"/>
+
+  <rect x="275" y="226" width="300" height="22" rx="11" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="425" y="241" class="mono" font-size="10" font-weight="600" fill="#3730a3" text-anchor="middle">AF_UNIX + SO_PEERCRED · ServiceHub RPC</text>
+
+  <rect x="625" y="226" width="348" height="22" rx="11" fill="#f5f3ff" stroke="#ddd6fe"/>
+  <text x="799" y="241" class="mono" font-size="10" font-weight="600" fill="#6d28d9" text-anchor="middle">Model Forwarder / OAuth Proxy · Host-Only Keys</text>
+
+  <!-- Layer 2: Agent Containers -->
+  <rect x="32" y="260" width="1136" height="168" rx="12" fill="#f0fdf4" stroke="#a7f3d0" stroke-width="1.2"/>
+  <rect x="48" y="272" width="12" height="12" rx="3" fill="#059669"/>
+  <text x="68" y="283" class="mono" font-size="11" font-weight="700" fill="#065f46" letter-spacing="0.4">LAYER 2 · ISOLATED AGENT CONTAINERS (--network none · --read-only · --cap-drop=ALL)</text>
+  <text x="1152" y="283" class="mono" font-size="10.5" fill="#047857" text-anchor="end">zero API keys on disk or argv</text>
+
+  <!-- 4 Peer Player Cards (w=178, gap=14 -> 4*178+3*14=754, x=48..802) -->
+  <g filter="url(#shadow)">
+    <rect x="48" y="296" width="178" height="82" rx="9" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="137" y="317" class="sans" font-size="13" font-weight="700" fill="#065f46" text-anchor="middle">player1</text>
+    <text x="137" y="335" class="mono" font-size="9.8" fill="#475569" text-anchor="middle">~/memory/private (RW)</text>
+    <text x="137" y="350" class="mono" font-size="9.8" fill="#059669" text-anchor="middle">~/memory/team (RW)</text>
+    <text x="137" y="366" class="sans" font-size="10.2" fill="#64748b" text-anchor="middle">mc CLI · git /workspace</text>
+
+    <rect x="240" y="296" width="178" height="82" rx="9" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="329" y="317" class="sans" font-size="13" font-weight="700" fill="#065f46" text-anchor="middle">player2</text>
+    <text x="329" y="335" class="mono" font-size="9.8" fill="#475569" text-anchor="middle">~/memory/private (RW)</text>
+    <text x="329" y="350" class="mono" font-size="9.8" fill="#059669" text-anchor="middle">~/memory/team (RW)</text>
+    <text x="329" y="366" class="sans" font-size="10.2" fill="#64748b" text-anchor="middle">mc CLI · git /workspace</text>
+
+    <rect x="432" y="296" width="178" height="82" rx="9" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="521" y="317" class="sans" font-size="13" font-weight="700" fill="#065f46" text-anchor="middle">player3</text>
+    <text x="521" y="335" class="mono" font-size="9.8" fill="#475569" text-anchor="middle">~/memory/private (RW)</text>
+    <text x="521" y="350" class="mono" font-size="9.8" fill="#059669" text-anchor="middle">~/memory/team (RW)</text>
+    <text x="521" y="366" class="sans" font-size="10.2" fill="#64748b" text-anchor="middle">mc CLI · git /workspace</text>
+
+    <rect x="624" y="296" width="178" height="82" rx="9" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="713" y="317" class="sans" font-size="13" font-weight="700" fill="#065f46" text-anchor="middle">player4</text>
+    <text x="713" y="335" class="mono" font-size="9.8" fill="#475569" text-anchor="middle">~/memory/private (RW)</text>
+    <text x="713" y="350" class="mono" font-size="9.8" fill="#059669" text-anchor="middle">~/memory/team (RW)</text>
+    <text x="713" y="366" class="sans" font-size="10.2" fill="#64748b" text-anchor="middle">mc CLI · git /workspace</text>
+
+    <!-- Observer Card -->
+    <rect x="830" y="296" width="322" height="82" rx="9" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+    <rect x="830" y="296" width="6" height="82" rx="3" fill="#7c3aed"/>
+    <text x="852" y="317" class="sans" font-size="13" font-weight="700" fill="#5b21b6">Observer (§2.1 Coding-Agent Parity)</text>
+    <text x="852" y="335" class="mono" font-size="9.8" fill="#475569">~/memory/private (RW) · ~/memory/team (RO)</text>
+    <text x="852" y="350" class="mono" font-size="9.8" fill="#6d28d9">records_read · evidence_read · report</text>
+    <text x="852" y="366" class="sans" font-size="10.2" font-weight="600" fill="#b91c1c">NO mc CLI · NO /run/mc-broker · NO tokens</text>
+  </g>
+
+  <!-- Pluggable Runtime Badge Bar -->
+  <text x="48" y="407" class="mono" font-size="10.5" font-weight="700" fill="#065f46">PLUGGABLE RUNTIMES:</text>
+  <rect x="200" y="391" width="178" height="24" rx="12" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="289" y="407" class="mono" font-size="10.2" font-weight="600" fill="#0f172a" text-anchor="middle">codex (app-server)</text>
+  <rect x="392" y="391" width="194" height="24" rx="12" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="489" y="407" class="mono" font-size="10.2" font-weight="600" fill="#0f172a" text-anchor="middle">dsh (0.4.0-rc.1 PTC)</text>
+  <rect x="600" y="391" width="206" height="24" rx="12" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="703" y="407" class="mono" font-size="10.2" font-weight="600" fill="#0f172a" text-anchor="middle">pi (RPC + prctl_guard)</text>
+  <rect x="820" y="391" width="194" height="24" rx="12" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="917" y="407" class="mono" font-size="10.2" font-weight="600" fill="#0f172a" text-anchor="middle">python (inprocess / proc)</text>
+  <text x="1152" y="407" class="mono" font-size="10" fill="#047857" text-anchor="end">scales 1..16 players</text>
+
+  <!-- Connector Strip 2 -> 3 -->
+  <line x1="168" y1="428" x2="168" y2="470" stroke="#d97706" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <line x1="1008" y1="470" x2="1008" y2="428" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-slate)"/>
+
+  <rect x="192" y="438" width="372" height="22" rx="11" fill="#fffbeb" stroke="#fde68a"/>
+  <text x="378" y="453" class="mono" font-size="10" font-weight="600" fill="#92400e" text-anchor="middle">Player-Scoped Unix Broker · mc exec / status / jobs</text>
+
+  <rect x="688" y="438" width="298" height="22" rx="11" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="837" y="453" class="mono" font-size="10" font-weight="600" fill="#334155" text-anchor="middle">Read-Only World Mount (/data/world:ro)</text>
+
+  <!-- Layer 3: Game Execution & World -->
+  <rect x="32" y="472" width="1136" height="150" rx="12" fill="#fffbeb" stroke="#fde68a" stroke-width="1.2"/>
+  <rect x="48" y="484" width="12" height="12" rx="3" fill="#d97706"/>
+  <text x="68" y="495" class="mono" font-size="11" font-weight="700" fill="#92400e" letter-spacing="0.4">LAYER 3 · EXECUTION &amp; SANDBOXED MINECRAFT 1.20.4 WORLD</text>
+  <text x="1152" y="495" class="mono" font-size="10.5" fill="#b45309" text-anchor="end">internal bridges · published Mineflayer unmodified</text>
+
+  <g filter="url(#shadow)">
+    <!-- Box 1: bot_runtime -->
+    <rect x="48" y="510" width="232" height="94" rx="9" fill="#ffffff" stroke="#fcd34d"/>
+    <text x="164" y="534" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">bot_runtime (×N)</text>
+    <text x="164" y="553" class="mono" font-size="10" fill="#475569" text-anchor="middle">Node 22+ · Mineflayer 4.39.1</text>
+    <text x="164" y="570" class="sans" font-size="10.8" fill="#64748b" text-anchor="middle">pathfinder@2.4.5 unmodified</text>
+    <text x="164" y="587" class="sans" font-size="10.5" fill="#b45309" text-anchor="middle">Toggleable stability airbags</text>
+
+    <!-- Arrow 1->2 -->
+    <line x1="280" y1="557" x2="310" y2="557" stroke="#d97706" stroke-width="1.8" marker-end="url(#arr-amber)"/>
+
+    <!-- Box 2: JS Worker Sandboxes -->
+    <rect x="312" y="510" width="260" height="94" rx="9" fill="#ffffff" stroke="#fcd34d"/>
+    <text x="442" y="534" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">JS Worker Sandboxes</text>
+    <text x="442" y="553" class="mono" font-size="10" fill="#475569" text-anchor="middle">gVisor runsc / Podman host</text>
+    <text x="442" y="570" class="sans" font-size="10.8" fill="#64748b" text-anchor="middle">sandbox.so seccomp filter</text>
+    <text x="442" y="587" class="sans" font-size="10.5" fill="#b91c1c" text-anchor="middle">Blocks exec · fork · file writes</text>
+
+    <!-- Arrow 2->3 -->
+    <line x1="572" y1="557" x2="602" y2="557" stroke="#d97706" stroke-width="1.8" marker-end="url(#arr-amber)"/>
+
+    <!-- Box 3: identity proxies -->
+    <rect x="604" y="510" width="232" height="94" rx="9" fill="#ffffff" stroke="#fcd34d"/>
+    <text x="720" y="534" class="sans" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">identity1..N Proxies</text>
+    <text x="720" y="553" class="mono" font-size="10" fill="#475569" text-anchor="middle">Private workerN ↔ world</text>
+    <text x="720" y="570" class="sans" font-size="10.8" fill="#64748b" text-anchor="middle">Pins ALLOWED_USERNAME</text>
+    <text x="720" y="587" class="sans" font-size="10.5" fill="#b45309" text-anchor="middle">Never joins control network</text>
+
+    <!-- Arrow 3->4 -->
+    <line x1="836" y1="557" x2="866" y2="557" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-violet)"/>
+
+    <!-- Box 4: Vanilla 1.20.4 -->
+    <rect x="868" y="510" width="284" height="94" rx="9" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.4"/>
+    <text x="1010" y="534" class="sans" font-size="13.5" font-weight="700" fill="#5b21b6" text-anchor="middle">Mojang Vanilla 1.20.4</text>
+    <text x="1010" y="553" class="mono" font-size="10" fill="#475569" text-anchor="middle">Survival · Easy · cheats=off</text>
+    <text x="1010" y="570" class="sans" font-size="10.8" fill="#64748b" text-anchor="middle">Random 64-bit seed · 5m save</text>
+    <text x="1010" y="587" class="mono" font-size="10" font-weight="600" fill="#6d28d9" text-anchor="middle">Opt-in: Fabric + ServerReplay .mcpr</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="36" y="644" class="sans" font-size="10.8" fill="#64748b">Solid arrows: authenticated RPC / execution flow · Dashed arrow: read-only server evidence collection · Viewer HTTP ports default OFF (viewer_ports: {})</text>
+  <text x="1164" y="644" class="mono" font-size="10.5" fill="#94a3b8" text-anchor="end">Podman 3.4.4+ &amp; Docker</text>
+</svg>

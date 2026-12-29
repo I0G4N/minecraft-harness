@@ -24,9 +24,10 @@ archived historical snapshots for `minecraft-harness`.
 | [`RESOURCE_PATHS.md`](operations/RESOURCE_PATHS.md) | Portable data-disk paths, memory/PID/nproc limits, and `podman-wt-env` slot conventions |
 | [`SEED_SCOUTING_NOTES.md`](operations/SEED_SCOUTING_NOTES.md) | Notes on random vs. fixed seeds and `.harness-world.json` provenance recording |
 
-### Component READMEs
+### Component READMEs & Assets
 
-- [`README.md`](../README.md) — Repository overview, quickstart, runtimes, configs, and verification
+- [`README.md`](../README.md) & [`README.zh-CN.md`](../README.zh-CN.md) — Repository homepages (English & 简体中文), quickstart, runtimes, configs, and verification
+- [`docs/assets/`](assets/) — Hero banner, dual-theme light/dark SVGs (architecture, trust boundaries, `s24` benchmark chart), and sanitized dashboard screenshots
 - [`configs/README.md`](../configs/README.md) — Config tiers (`paper/`, `smoke/`, `strict/`, `legacy/`) and relative path convention
 - [`scripts/README.md`](../scripts/README.md) — Entrypoints and `ops/`, `tools/`, `validation/` layout
 - [`infra/README.md`](../infra/README.md) — Mojang Vanilla 1.20.4 server, ServerReplay (`.mcpr`), Podman 3.4.4 stack, and Docker Compose

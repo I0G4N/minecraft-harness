@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" role="img" aria-label="Defense-in-depth trust boundaries (dark theme)">
+  <defs>
+    <marker id="arr-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#8b949e"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="390" rx="14" fill="#0d1117" stroke="#30363d"/>
+  <text x="36" y="36" class="sans" font-size="17" font-weight="700" fill="#e6edf3">Defense-in-Depth Trust Boundaries</text>
+  <text x="36" y="55" class="sans" font-size="12" fill="#8b949e">Four isolated privilege zones enforce zero-leak credentials, sandboxed code execution, and tamper-evident scoring</text>
+
+  <!-- Zone 1 -->
+  <rect x="32" y="76" width="262" height="278" rx="11" fill="#161b22" stroke="#4338ca" stroke-width="1.3"/>
+  <rect x="32" y="76" width="262" height="38" rx="11" fill="#1e1b4b"/>
+  <rect x="32" y="102" width="262" height="12" fill="#1e1b4b"/>
+  <text x="163" y="100" class="mono" font-size="11.5" font-weight="700" fill="#c7d2fe" text-anchor="middle">ZONE 1 · HOST CONTROL PLANE</text>
+
+  <rect x="48" y="128" width="230" height="20" rx="4" fill="#064e3b"/>
+  <text x="58" y="142" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">✓ ALLOWED</text>
+  <text x="50" y="166" class="sans" font-size="11.2" fill="#e6edf3">• Secrets via stdin envelope only</text>
+  <text x="50" y="186" class="sans" font-size="11.2" fill="#e6edf3">• Single-writer events.sqlite3</text>
+  <text x="50" y="206" class="sans" font-size="11.2" fill="#e6edf3">• Owner-only harness-control FIFO</text>
+  <text x="50" y="226" class="sans" font-size="11.2" fill="#e6edf3">• Atomic budget &amp; SHA-256 snaps</text>
+
+  <line x1="48" y1="244" x2="278" y2="244" stroke="#30363d"/>
+  <rect x="48" y="256" width="230" height="20" rx="4" fill="#450a0a"/>
+  <text x="58" y="270" class="mono" font-size="9.5" font-weight="700" fill="#fca5a5">✕ DENIED</text>
+  <text x="50" y="294" class="sans" font-size="11.2" fill="#9ca3af">• Running generated JS code</text>
+  <text x="50" y="314" class="sans" font-size="11.2" fill="#9ca3af">• Mounting host logs in runners</text>
+  <text x="50" y="334" class="sans" font-size="11.2" fill="#9ca3af">• Exposing dashboard off-loopback</text>
+
+  <line x1="294" y1="215" x2="322" y2="215" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arr-s)"/>
+  <line x1="308" y1="76" x2="308" y2="354" stroke="#30363d" stroke-dasharray="4 4"/>
+
+  <!-- Zone 2 -->
+  <rect x="322" y="76" width="262" height="278" rx="11" fill="#161b22" stroke="#1f6f54" stroke-width="1.3"/>
+  <rect x="322" y="76" width="262" height="38" rx="11" fill="#064e3b"/>
+  <rect x="322" y="102" width="262" height="12" fill="#064e3b"/>
+  <text x="453" y="100" class="mono" font-size="11.5" font-weight="700" fill="#a7f3d0" text-anchor="middle">ZONE 2 · AGENT CONTAINER</text>
+
+  <rect x="338" y="128" width="230" height="20" rx="4" fill="#064e3b"/>
+  <text x="348" y="142" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">✓ ALLOWED</text>
+  <text x="340" y="166" class="sans" font-size="11.2" fill="#e6edf3">• AF_UNIX + SO_PEERCRED IPC</text>
+  <text x="340" y="186" class="sans" font-size="11.2" fill="#e6edf3">• git inside own /workspace</text>
+  <text x="340" y="206" class="sans" font-size="11.2" fill="#e6edf3">• ~/memory/private &amp; team (RO Obs)</text>
+  <text x="340" y="226" class="sans" font-size="11.2" fill="#e6edf3">• mc CLI broker (players only)</text>
+
+  <line x1="338" y1="244" x2="568" y2="244" stroke="#30363d"/>
+  <rect x="338" y="256" width="230" height="20" rx="4" fill="#450a0a"/>
+  <text x="348" y="270" class="mono" font-size="9.5" font-weight="700" fill="#fca5a5">✕ DENIED</text>
+  <text x="340" y="294" class="sans" font-size="11.2" fill="#9ca3af">• API keys on disk, models.json, argv</text>
+  <text x="340" y="314" class="sans" font-size="11.2" fill="#9ca3af">• /proc/&lt;pi&gt;/environ (prctl_guard)</text>
+  <text x="340" y="334" class="sans" font-size="11.2" fill="#9ca3af">• Host network, CAP_* &amp; rootfs writes</text>
+
+  <line x1="584" y1="215" x2="612" y2="215" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arr-s)"/>
+  <line x1="598" y1="76" x2="598" y2="354" stroke="#30363d" stroke-dasharray="4 4"/>
+
+  <!-- Zone 3 -->
+  <rect x="612" y="76" width="262" height="278" rx="11" fill="#161b22" stroke="#b45309" stroke-width="1.3"/>
+  <rect x="612" y="76" width="262" height="38" rx="11" fill="#451a03"/>
+  <rect x="612" y="102" width="262" height="12" fill="#451a03"/>
+  <text x="743" y="100" class="mono" font-size="11.5" font-weight="700" fill="#fde68a" text-anchor="middle">ZONE 3 · JS WORKER SANDBOX</text>
+
+  <rect x="628" y="128" width="230" height="20" rx="4" fill="#064e3b"/>
+  <text x="638" y="142" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">✓ ALLOWED</text>
+  <text x="630" y="166" class="sans" font-size="11.2" fill="#e6edf3">• Persistent VM global / globalThis</text>
+  <text x="630" y="186" class="sans" font-size="11.2" fill="#e6edf3">• Published Mineflayer + Node 22</text>
+  <text x="630" y="206" class="sans" font-size="11.2" fill="#e6edf3">• Private workerN net to identityN</text>
+  <text x="630" y="226" class="sans" font-size="11.2" fill="#e6edf3">• Live read-only entity Proxies</text>
+
+  <line x1="628" y1="244" x2="858" y2="244" stroke="#30363d"/>
+  <rect x="628" y="256" width="230" height="20" rx="4" fill="#450a0a"/>
+  <text x="638" y="270" class="mono" font-size="9.5" font-weight="700" fill="#fca5a5">✕ DENIED</text>
+  <text x="630" y="294" class="sans" font-size="11.2" fill="#9ca3af">• execve / fork / write (sandbox.so)</text>
+  <text x="630" y="314" class="sans" font-size="11.2" fill="#9ca3af">• control network &amp; broker socket</text>
+  <text x="630" y="334" class="sans" font-size="11.2" fill="#9ca3af">• Direct Vanilla access or spoofing</text>
+
+  <line x1="874" y1="215" x2="902" y2="215" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arr-s)"/>
+  <line x1="888" y1="76" x2="888" y2="354" stroke="#30363d" stroke-dasharray="4 4"/>
+
+  <!-- Zone 4 -->
+  <rect x="902" y="76" width="266" height="278" rx="11" fill="#161b22" stroke="#7c3aed" stroke-width="1.3"/>
+  <rect x="902" y="76" width="266" height="38" rx="11" fill="#2e1065"/>
+  <rect x="902" y="102" width="266" height="12" fill="#2e1065"/>
+  <text x="1035" y="100" class="mono" font-size="11.5" font-weight="700" fill="#ddd6fe" text-anchor="middle">ZONE 4 · VANILLA 1.20.4 WORLD</text>
+
+  <rect x="918" y="128" width="234" height="20" rx="4" fill="#064e3b"/>
+  <text x="928" y="142" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">✓ ALLOWED</text>
+  <text x="920" y="166" class="sans" font-size="11.2" fill="#e6edf3">• Mojang Vanilla 1.20.4 (Survival)</text>
+  <text x="920" y="186" class="sans" font-size="11.2" fill="#e6edf3">• Fixed identityN proxy sessions</text>
+  <text x="920" y="206" class="sans" font-size="11.2" fill="#e6edf3">• Log-verified [Free the End]</text>
+  <text x="920" y="226" class="sans" font-size="11.2" fill="#e6edf3">• Opt-in passive ServerReplay .mcpr</text>
+
+  <line x1="918" y1="244" x2="1152" y2="244" stroke="#30363d"/>
+  <rect x="918" y="256" width="234" height="20" rx="4" fill="#450a0a"/>
+  <text x="928" y="270" class="mono" font-size="9.5" font-weight="700" fill="#fca5a5">✕ DENIED</text>
+  <text x="920" y="294" class="sans" font-size="11.2" fill="#9ca3af">• Command blocks, RCON, ops.json</text>
+  <text x="920" y="314" class="sans" font-size="11.2" fill="#9ca3af">• Bot console claims as win proof</text>
+  <text x="920" y="334" class="sans" font-size="11.2" fill="#9ca3af">• Adv-file-only win claims (no log)</text>
+
+  <text x="36" y="375" class="sans" font-size="10.8" fill="#8b949e">Every privilege escalation boundary is enforced independently by container namespaces, network isolation, seccomp, and kernel SO_PEERCRED checks.</text>
+</svg>
