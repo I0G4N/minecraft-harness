@@ -8,6 +8,7 @@
 
 <p>
   <a href="https://arxiv.org/abs/2610.22319"><img src="https://img.shields.io/badge/arXiv-2610.22319v1-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2610.22319v1" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red?style=flat-square" alt="License: MITNC-1.1" /></a>
   <a href="https://github.com/I0G4N/minecraft-harness/stargazers"><img src="https://img.shields.io/github/stars/I0G4N/minecraft-harness?style=flat-square&color=f59e0b" alt="GitHub Stars" /></a>
   <a href="https://github.com/I0G4N/minecraft-harness/commits/main"><img src="https://img.shields.io/github/last-commit/I0G4N/minecraft-harness?style=flat-square&color=6366f1" alt="Last Commit" /></a>
   <img src="https://img.shields.io/badge/Minecraft-1.20.4%20Vanilla-2ea043?style=flat-square" alt="Minecraft 1.20.4 Vanilla" />
@@ -437,7 +438,7 @@ Pass `--physics-guard 0 --pathfinder-rejection-guard 0 --soft-reset-enabled 0 --
 
 ```text
 minecraft-harness/
-├── README.md · README.zh-CN.md · Makefile · pyproject.toml · run-paper.sh · run-smoke.sh · setup.sh
+├── LICENSE · README.md · README.zh-CN.md · Makefile · pyproject.toml · run-paper.sh · run-smoke.sh · setup.sh
 ├── src/minecraft_harness/   # Control plane, Supervisor, Codex/DSH/Pi/Python runners, dashboard, 3D world
 │   ├── agents/              # Python agent loop, context engine, prompts, tools, web
 │   ├── evaluation/          # Server evidence collector, log parser, win verification
@@ -508,6 +509,13 @@ This harness independently implements the public methodology of:
   url     = {https://arxiv.org/abs/2610.22319}
 }
 ```
+
+## 📄 License
+
+This repository is licensed under the **MIT + No Capture License (`MITNC-1.1`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`) — see [`LICENSE`](LICENSE) and [`the-shop/mitnc`](https://github.com/the-shop/mitnc).
+
+- **Source-available (not OSI Open Source):** Commercial use, modification, and distribution remain free of charge for all non-Excluded parties; all text-and-data-mining (TDM) and training rights are expressly reserved against Excluded Parties as defined in Section 2 of [`LICENSE`](LICENSE).
+- **Third-party notices preserved:** Vendored third-party code (`bot_runtime/src/vendor/acorn.mjs`, MIT — see [`acorn.LICENSE.txt`](bot_runtime/src/vendor/acorn.LICENSE.txt)) and local dashboard assets (listed below) remain under their own original licenses.
 
 ## 🎨 Credits & Asset Attribution
 

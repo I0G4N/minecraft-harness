@@ -2,6 +2,7 @@
   "name": "minecraft-harness-bot-runtime",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",
   "description": "Independent Mineflayer program runtime; process isolation is not a security sandbox",
   "engines": {
