@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://arxiv.org/abs/2610.22319"><img src="https://img.shields.io/badge/arXiv-2610.22319v1-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2610.22319v1" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red?style=flat-square" alt="License: MITNC-1.1" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0" /></a>
   <a href="https://github.com/I0G4N/minecraft-harness/stargazers"><img src="https://img.shields.io/github/stars/I0G4N/minecraft-harness?style=flat-square&color=f59e0b" alt="GitHub Stars" /></a>
   <a href="https://github.com/I0G4N/minecraft-harness/commits/main"><img src="https://img.shields.io/github/last-commit/I0G4N/minecraft-harness?style=flat-square&color=6366f1" alt="Last Commit" /></a>
   <img src="https://img.shields.io/badge/Minecraft-1.20.4%20Vanilla-2ea043?style=flat-square" alt="Minecraft 1.20.4 Vanilla" />
@@ -512,9 +512,9 @@ docker compose --env-file infra/.env.example -f infra/compose.paper.yaml config 
 
 ## 📄 许可协议
 
-本仓库采用 **MIT + No Capture License（`MITNC-1.1`）**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），完整条款见 [`LICENSE`](LICENSE) 及上游仓库 [`the-shop/mitnc`](https://github.com/the-shop/mitnc)。
+本仓库采用 **MIT + NO CLAUDE License（`MITNC-1.0`）**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），完整条款见 [`LICENSE`](LICENSE) 及上游冻结版本 [`the-shop/mitnc`（`MITNC-1.0`）](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)。
 
-- **源码可用协议（非 OSI 开源协议）：** 对所有非 Excluded Party（排除方）免费允许商用、修改、分发与再许可；针对符合 [`LICENSE`](LICENSE) 第 2 条定义的排除方，明确保留全部文本与数据挖掘（TDM）及模型训练权利。
+- **源码可用协议（非 OSI 开源协议）：** 对所有非 Excluded Party（排除方）免费允许商用、修改、分发与再许可。依据 [`LICENSE`](LICENSE) 第 2 条，明确保留针对 `Anthropic, PBC`、其关联公司、代其行事的人员以及 Claude / Anthropic 相关爬虫、抓取器、训练管线与模型（含 `ClaudeBot`、`Claude-Web`、`Claude-User`、`Claude-SearchBot`、`anthropic-ai` 等）的全部访问、复制、抓取、训练、评测与使用权利。
 - **第三方许可保留：** 仓库内引入的第三方代码（`bot_runtime/src/vendor/acorn.mjs`，MIT — 见 [`acorn.LICENSE.txt`](bot_runtime/src/vendor/acorn.LICENSE.txt)）及本地观测台视觉素材（见下方致谢）仍遵循其各自原始许可协议。
 
 ## 🎨 致谢与素材许可
